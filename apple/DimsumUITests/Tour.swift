@@ -2,7 +2,8 @@ import XCTest
 
 /// Walks every screen against a test server and saves a screenshot of each.
 /// Run with a server at DIMSUM_TEST_SERVER (default http://localhost:18096) holding the
-/// test media described in the README; screenshots go to DIMSUM_SHOTS (default /tmp/dimsum-ui).
+/// test media described in the README, whose owner is "Owner" with code 123456;
+/// screenshots go to DIMSUM_SHOTS (default /tmp/dimsum-ui).
 final class Tour: XCTestCase {
     private let app = XCUIApplication()
     private var dir: URL!
@@ -27,6 +28,7 @@ final class Tour: XCTestCase {
     }
 
     func testTour() {
+        app.signInAsOwner()
         XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
         sleep(1)
         shot("01-watch")
@@ -94,11 +96,25 @@ final class Tour: XCTestCase {
     /// Plays the last episode of season 1 through; the first of season 2 should follow.
     /// Check the server afterwards: the first is watched and the second has a position.
     func testNextEpisodeFollows() {
+        app.signInAsOwner()
         XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
         sleep(1)
         tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Night Garden'")).firstMatch, "Roots in Continue Watching")
         tap(app.buttons["Play"].firstMatch, "Play")
         sleep(120)
         shot("11-next-episode")
+    }
+}
+
+extension XCUIApplication {
+    /// Past the viewer picker as the owner, unless this device is already signed in.
+    func signInAsOwner() {
+        let picker = staticTexts["Who's watching?"]
+        guard picker.waitForExistence(timeout: 8) else { return }
+        buttons.matching(NSPredicate(format: "label CONTAINS 'Owner'")).firstMatch.tap()
+        let field = secureTextFields["Owner code"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText("123456\n")
+        XCTAssertTrue(tabBars.firstMatch.waitForExistence(timeout: 10), "signed in")
     }
 }

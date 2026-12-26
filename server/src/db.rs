@@ -29,11 +29,31 @@ CREATE TABLE IF NOT EXISTS items (
     keyframes TEXT               -- JSON array, filled on first remux
 );
 CREATE INDEX IF NOT EXISTS items_library ON items(library);
-CREATE TABLE IF NOT EXISTS progress (
-    item_id INTEGER PRIMARY KEY,
+DROP TABLE IF EXISTS progress; -- replaced by per-viewer `watch`
+CREATE TABLE IF NOT EXISTS viewers (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    secret TEXT,                 -- argon2 hash of the owner's password or a viewer's PIN
+    owner INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS viewer_folders (
+    viewer_id INTEGER NOT NULL,
+    library TEXT NOT NULL,
+    path TEXT NOT NULL,          -- relative to the library, '' for all of it
+    PRIMARY KEY (viewer_id, library, path)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,      -- sha256 of the token the device holds
+    viewer_id INTEGER NOT NULL,
+    created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch (
+    viewer_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
     position REAL NOT NULL,      -- seconds; 0 when not started or finished
     watched INTEGER NOT NULL,
-    updated INTEGER NOT NULL     -- unix seconds
+    updated INTEGER NOT NULL,    -- unix seconds
+    PRIMARY KEY (viewer_id, item_id)
 );
 ";
 
@@ -69,7 +89,10 @@ pub struct Item {
 }
 
 const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0)";
-const FROM: &str = "items LEFT JOIN progress p ON p.item_id = items.id";
+/// Items with one viewer's progress; ids are integers, so formatting them in is safe.
+fn from(viewer: i64) -> String {
+    format!("items LEFT JOIN watch p ON p.item_id = items.id AND p.viewer_id = {viewer}")
+}
 
 fn row(r: &Row) -> rusqlite::Result<Item> {
     let info: String = r.get(16)?;
@@ -146,22 +169,24 @@ impl Db {
         for p in paths {
             st.execute([p])?;
         }
-        conn.execute("DELETE FROM progress WHERE item_id NOT IN (SELECT id FROM items)", [])?;
+        conn.execute("DELETE FROM watch WHERE item_id NOT IN (SELECT id FROM items)", [])?;
         Ok(())
     }
 
-    pub fn item(&self, id: i64) -> Result<Option<Item>> {
+    /// The item with `viewer`'s progress (0 for none).
+    pub fn item(&self, viewer: i64, id: i64) -> Result<Option<Item>> {
         let conn = self.conn();
         Ok(conn
-            .query_row(&format!("SELECT {COLUMNS} FROM {FROM} WHERE items.id = ?1"), [id], row)
+            .query_row(&format!("SELECT {COLUMNS} FROM {} WHERE items.id = ?1", from(viewer)), [id], row)
             .optional()?)
     }
 
-    pub fn items(&self, library: &str) -> Result<Vec<Item>> {
+    pub fn items(&self, viewer: i64, library: &str) -> Result<Vec<Item>> {
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM {FROM} WHERE library = ?1
-             ORDER BY coalesce(show, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE"
+            "SELECT {COLUMNS} FROM {} WHERE library = ?1
+             ORDER BY coalesce(show, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE",
+            from(viewer)
         ))?;
         let rows = st.query_map([library], row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -169,44 +194,47 @@ impl Db {
 
     /// Records where playback stopped. The last 8% (the credits) counts as
     /// watched and starts over next time.
-    pub fn set_progress(&self, id: i64, position: f64, duration: f64) -> Result<()> {
+    pub fn set_progress(&self, viewer: i64, id: i64, position: f64, duration: f64) -> Result<()> {
         let finished = duration > 0.0 && position >= duration * 0.92;
         let conn = self.conn();
         if finished {
             conn.execute(
-                "INSERT INTO progress (item_id, position, watched, updated) VALUES (?1, 0, 1, unixepoch())
-                 ON CONFLICT(item_id) DO UPDATE SET position = 0, watched = 1, updated = unixepoch()",
-                [id],
+                "INSERT INTO watch (viewer_id, item_id, position, watched, updated) VALUES (?1, ?2, 0, 1, unixepoch())
+                 ON CONFLICT(viewer_id, item_id) DO UPDATE SET position = 0, watched = 1, updated = unixepoch()",
+                [viewer, id],
             )?;
         } else if position >= 10.0 {
             conn.execute(
-                "INSERT INTO progress (item_id, position, watched, updated) VALUES (?1, ?2, 0, unixepoch())
-                 ON CONFLICT(item_id) DO UPDATE SET position = ?2, updated = unixepoch()",
-                params![id, position],
+                "INSERT INTO watch (viewer_id, item_id, position, watched, updated) VALUES (?1, ?2, ?3, 0, unixepoch())
+                 ON CONFLICT(viewer_id, item_id) DO UPDATE SET position = ?3, updated = unixepoch()",
+                params![viewer, id, position],
             )?;
         }
         Ok(())
     }
 
-    pub fn set_watched(&self, id: i64, watched: bool) -> Result<()> {
+    pub fn set_watched(&self, viewer: i64, id: i64, watched: bool) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO progress (item_id, position, watched, updated) VALUES (?1, 0, ?2, unixepoch())
-             ON CONFLICT(item_id) DO UPDATE SET position = 0, watched = ?2, updated = unixepoch()",
-            params![id, watched],
+            "INSERT INTO watch (viewer_id, item_id, position, watched, updated) VALUES (?1, ?2, 0, ?3, unixepoch())
+             ON CONFLICT(viewer_id, item_id) DO UPDATE SET position = 0, watched = ?3, updated = unixepoch()",
+            params![viewer, id, watched],
         )?;
         Ok(())
     }
 
     /// Videos to pick up again, most recent first: ones stopped part-way, and
     /// the next unwatched episode of each show whose last-played episode was finished.
-    pub fn continue_watching(&self, limit: usize) -> Result<Vec<Item>> {
+    /// `sees` filters out what the viewer may not see before the limit applies.
+    pub fn continue_watching(&self, viewer: i64, limit: usize, sees: impl Fn(&Item) -> bool) -> Result<Vec<Item>> {
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
-            "SELECT {COLUMNS}, p.updated FROM {FROM} WHERE p.item_id IS NOT NULL AND kind != 'track' ORDER BY p.updated DESC"
+            "SELECT {COLUMNS}, p.updated FROM {} WHERE p.item_id IS NOT NULL AND kind != 'track' ORDER BY p.updated DESC",
+            from(viewer)
         ))?;
         let recent: Vec<(Item, i64)> = st
             .query_map([], |r| Ok((row(r)?, r.get(19)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let recent = recent.into_iter().filter(|(it, _)| sees(it));
         let mut out = Vec::new();
         let mut shows = std::collections::HashSet::new();
         for (it, _) in recent {
@@ -224,13 +252,15 @@ impl Db {
                 out.push(it);
             } else if it.watched && let Some(show) = show {
                 let mut next = conn.prepare(&format!(
-                    "SELECT {COLUMNS} FROM {FROM} WHERE library = ?1 AND show = ?2 AND coalesce(p.watched, 0) = 0
+                    "SELECT {COLUMNS} FROM {} WHERE library = ?1 AND show = ?2 AND coalesce(p.watched, 0) = 0
                        AND (coalesce(season, 0), coalesce(episode, 0)) > (?3, ?4)
-                     ORDER BY coalesce(season, 0), coalesce(episode, 0) LIMIT 1"
+                     ORDER BY coalesce(season, 0), coalesce(episode, 0)",
+                    from(viewer)
                 ))?;
                 let found = next
-                    .query_row(params![it.library, show, it.season.unwrap_or(0), it.episode.unwrap_or(0)], row)
-                    .optional()?;
+                    .query_map(params![it.library, show, it.season.unwrap_or(0), it.episode.unwrap_or(0)], row)?
+                    .filter_map(|r| r.ok())
+                    .find(|ep| sees(ep));
                 out.extend(found);
             }
         }
@@ -238,16 +268,102 @@ impl Db {
     }
 
     /// Items whose title, show, artist or album contains `query`.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Item>> {
+    pub fn search(&self, viewer: i64, query: &str, limit: usize, sees: impl Fn(&Item) -> bool) -> Result<Vec<Item>> {
         let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM {FROM}
+            "SELECT {COLUMNS} FROM {}
              WHERE title LIKE ?1 ESCAPE '\\' OR show LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\'
-             ORDER BY (title LIKE ?1 ESCAPE '\\') DESC, title COLLATE NOCASE LIMIT ?2"
+             ORDER BY (title LIKE ?1 ESCAPE '\\') DESC, title COLLATE NOCASE",
+            from(viewer)
         ))?;
-        let rows = st.query_map(params![pattern, limit as i64], row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = st.query_map(params![pattern], row)?;
+        Ok(rows.filter_map(|r| r.ok()).filter(|it| sees(it)).take(limit).collect())
+    }
+
+    pub fn has_owner(&self) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM viewers WHERE owner = 1)", [], |r| r.get(0))?)
+    }
+
+    pub fn viewers(&self) -> Result<Vec<Viewer>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT id FROM viewers ORDER BY owner DESC, name COLLATE NOCASE")?;
+        let ids: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        drop(st);
+        drop(conn);
+        ids.into_iter().filter_map(|id| self.viewer(id).transpose()).collect()
+    }
+
+    pub fn viewer(&self, id: i64) -> Result<Option<Viewer>> {
+        let conn = self.conn();
+        let Some((name, secret, owner)) = conn
+            .query_row("SELECT name, secret, owner FROM viewers WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut st = conn.prepare("SELECT library, path FROM viewer_folders WHERE viewer_id = ?1 ORDER BY library, path")?;
+        let folders = st
+            .query_map([id], |r| Ok(Folder { library: r.get(0)?, path: r.get(1)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(Viewer { id, name, secret, owner, folders }))
+    }
+
+    pub fn create_viewer(&self, name: &str, secret: Option<&str>, owner: bool, folders: &[Folder]) -> Result<i64> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO viewers (name, secret, owner) VALUES (?1, ?2, ?3)", params![name, secret, owner])?;
+        let id = tx.last_insert_rowid();
+        set_folders(&tx, id, folders)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// `secret`: None keeps it, Some(None) removes it.
+    pub fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, folders: &[Folder]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE viewers SET name = ?2 WHERE id = ?1", params![id, name])?;
+        if let Some(secret) = secret {
+            tx.execute("UPDATE viewers SET secret = ?2 WHERE id = ?1", params![id, secret])?;
+            // A new PIN or password signs out the devices that used the old one.
+            tx.execute("DELETE FROM sessions WHERE viewer_id = ?1", [id])?;
+        }
+        set_folders(&tx, id, folders)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_viewer(&self, id: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["viewers WHERE id", "viewer_folders WHERE viewer_id", "sessions WHERE viewer_id", "watch WHERE viewer_id"] {
+            tx.execute(&format!("DELETE FROM {table} = ?1"), [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO sessions (token, viewer_id, created) VALUES (?1, ?2, unixepoch())",
+            params![token_hash, viewer],
+        )?;
+        Ok(())
+    }
+
+    pub fn session(&self, token_hash: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT viewer_id FROM sessions WHERE token = ?1", [token_hash], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM sessions WHERE token = ?1", [token_hash])?;
+        Ok(())
     }
 
     pub fn keyframes(&self, id: i64) -> Result<Option<Vec<f64>>> {
@@ -268,6 +384,33 @@ impl Db {
     }
 }
 
+fn set_folders(tx: &rusqlite::Transaction, viewer: i64, folders: &[Folder]) -> Result<()> {
+    tx.execute("DELETE FROM viewer_folders WHERE viewer_id = ?1", [viewer])?;
+    for f in folders {
+        tx.execute(
+            "INSERT OR IGNORE INTO viewer_folders (viewer_id, library, path) VALUES (?1, ?2, ?3)",
+            params![viewer, f.library, f.path],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct Folder {
+    pub library: String,
+    /// Relative to the library, with `/` between folders; empty for the whole library.
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Viewer {
+    pub id: i64,
+    pub name: String,
+    pub secret: Option<String>,
+    pub owner: bool,
+    pub folders: Vec<Folder>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,15 +420,15 @@ mod tests {
         let db = Db::memory();
         let mut it = Item { library: "M".into(), kind: "movie".into(), path: "/a.mkv".into(), title: "A".into(), ..Default::default() };
         db.upsert(&it).unwrap();
-        let id = db.items("M").unwrap()[0].id;
+        let id = db.items(0, "M").unwrap()[0].id;
         db.set_keyframes(id, &[0.0, 2.0]).unwrap();
         it.title = "A2".into();
         db.upsert(&it).unwrap();
-        let got = db.item(id).unwrap().unwrap();
+        let got = db.item(0, id).unwrap().unwrap();
         assert_eq!(got.title, "A2");
         assert_eq!(db.keyframes(id).unwrap(), None);
         db.remove_paths(&["/a.mkv".into()]).unwrap();
-        assert!(db.items("M").unwrap().is_empty());
+        assert!(db.items(0, "M").unwrap().is_empty());
     }
 
     fn episode(db: &Db, season: i64, episode: i64) -> i64 {
@@ -294,7 +437,7 @@ mod tests {
             title: format!("E{episode}"), show: Some("Show".into()), season: Some(season), episode: Some(episode),
             duration: 1000.0, ..Default::default()
         }).unwrap();
-        db.items("TV").unwrap().into_iter().find(|i| i.season == Some(season) && i.episode == Some(episode)).unwrap().id
+        db.items(0, "TV").unwrap().into_iter().find(|i| i.season == Some(season) && i.episode == Some(episode)).unwrap().id
     }
 
     #[test]
@@ -303,36 +446,36 @@ mod tests {
         let e1 = episode(&db, 1, 1);
         let e2 = episode(&db, 1, 2);
         let e3 = episode(&db, 2, 1);
-        assert!(db.continue_watching(10).unwrap().is_empty());
+        assert!(db.continue_watching(1, 10, |_| true).unwrap().is_empty());
 
-        db.set_progress(e1, 5.0, 1000.0).unwrap();
-        assert!(db.continue_watching(10).unwrap().is_empty(), "a few seconds is not progress");
+        db.set_progress(1, e1, 5.0, 1000.0).unwrap();
+        assert!(db.continue_watching(1, 10, |_| true).unwrap().is_empty(), "a few seconds is not progress");
 
-        db.set_progress(e1, 300.0, 1000.0).unwrap();
-        let got = db.continue_watching(10).unwrap();
+        db.set_progress(1, e1, 300.0, 1000.0).unwrap();
+        let got = db.continue_watching(1, 10, |_| true).unwrap();
         assert_eq!((got[0].id, got[0].position, got[0].watched), (e1, 300.0, false));
 
-        db.set_progress(e1, 950.0, 1000.0).unwrap();
-        let it = db.item(e1).unwrap().unwrap();
+        db.set_progress(1, e1, 950.0, 1000.0).unwrap();
+        let it = db.item(1, e1).unwrap().unwrap();
         assert_eq!((it.position, it.watched), (0.0, true));
-        assert_eq!(db.continue_watching(10).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e2]);
+        assert_eq!(db.continue_watching(1, 10, |_| true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e2]);
 
-        db.set_watched(e2, true).unwrap();
-        assert_eq!(db.continue_watching(10).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e3], "crosses into the next season");
+        db.set_watched(1, e2, true).unwrap();
+        assert_eq!(db.continue_watching(1, 10, |_| true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e3], "crosses into the next season");
 
-        db.set_watched(e3, true).unwrap();
-        assert!(db.continue_watching(10).unwrap().is_empty(), "show finished");
+        db.set_watched(1, e3, true).unwrap();
+        assert!(db.continue_watching(1, 10, |_| true).unwrap().is_empty(), "show finished");
 
         let short = episode(&db, 3, 1);
         db.conn().execute("UPDATE items SET duration = 90 WHERE id = ?1", [short]).unwrap();
-        db.set_progress(short, 40.0, 90.0).unwrap();
-        let it = db.item(short).unwrap().unwrap();
+        db.set_progress(1, short, 40.0, 90.0).unwrap();
+        let it = db.item(1, short).unwrap().unwrap();
         assert_eq!((it.position, it.watched), (40.0, false), "a short video isn't done halfway");
-        db.set_watched(short, false).unwrap();
+        db.set_watched(1, short, false).unwrap();
 
-        db.set_watched(e2, false).unwrap();
+        db.set_watched(1, e2, false).unwrap();
         db.remove_paths(&["/s1e2.mkv".into()]).unwrap();
-        let left: i64 = db.conn().query_row("SELECT count(*) FROM progress", [], |r| r.get(0)).unwrap();
+        let left: i64 = db.conn().query_row("SELECT count(*) FROM watch", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 3, "progress of removed items goes too");
     }
 
@@ -342,7 +485,7 @@ mod tests {
         for (path, title, artist) in [("/a", "Blue Train", Some("John Coltrane")), ("/b", "100% Pure", None), ("/c", "Giant Steps", Some("John Coltrane")), ("/d", "Above", Some("Blue Mitchell"))] {
             db.upsert(&Item { library: "L".into(), kind: "track".into(), path: path.into(), title: title.into(), artist: artist.map(Into::into), ..Default::default() }).unwrap();
         }
-        let titles = |q: &str| db.search(q, 10).unwrap().into_iter().map(|i| i.title).collect::<Vec<_>>();
+        let titles = |q: &str| db.search(0, q, 10, |_| true).unwrap().into_iter().map(|i| i.title).collect::<Vec<_>>();
         assert_eq!(titles("coltrane"), ["Blue Train", "Giant Steps"]);
         assert_eq!(titles("blue"), ["Blue Train", "Above"], "title matches before artist matches");
         assert_eq!(titles("mitchell blue"), Vec::<String>::new());

@@ -53,7 +53,25 @@ Subtitles: text ones inside the file, or `.srt`, `.vtt` and `.ass` files named l
 
 Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to the file; otherwise embedded cover art or a frame from the video.
 
+## Viewers
+
+The first app to connect creates the **owner**, who has a code (6+ characters), sees everything and manages viewers. Each **viewer** sees only the folders the owner picked for them (whole libraries or folders inside them), has their own watch progress, and can have a 4–8 digit PIN. Five wrong tries lock a viewer for a minute.
+
+Devices sign in and keep a token. Send it as `Authorization: Bearer <token>`, or as `?t=<token>` where a player can't send headers; the URLs from `/play` and the HLS playlists already carry it.
+
 ## API
+
+| | |
+|---|---|
+| `GET /api/server` | name, version; `setup: true` until there's an owner |
+| `POST /api/setup` | `{name, password}` creates the owner (only once); returns `{token, viewer}` |
+| `GET /api/viewers` | who can sign in: `[{id, name, owner, locked}]` |
+| `POST /api/login` | `{viewer, secret?}` returns `{token, viewer}` |
+| `POST /api/logout`, `GET /api/me` | |
+| `POST /api/viewers`, `GET/PUT/DELETE /api/viewers/{id}` | owner only: `{name, pin?, folders: [{library, path}]}`; `pin: ""` removes it |
+| `GET /api/libraries/{name}/folders?path=` | owner only: folders inside a library, to pick from |
+
+Everything below needs a signed-in viewer and only shows what they may see.
 
 | | |
 |---|---|
@@ -67,9 +85,9 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 | `GET /api/items/{id}/subtitles/{id}.vtt` | one of them as WebVTT |
 | `GET /api/continue` | videos stopped part-way, and the next episode of shows in progress |
 | `GET /api/search?q=` | items whose title, show, artist or album contains `q` |
-| `POST /api/scan` | rescan all libraries |
+| `POST /api/scan` | owner only: rescan all libraries |
 
-Remote access is up to you (Tailscale, a reverse proxy, ...). There is no sign-in yet, so don't expose the server to the internet.
+Remote access is up to you (Tailscale, a reverse proxy, ...). Sign-in is meant for a household, not the open internet: keep the server off it.
 
 ## License
 

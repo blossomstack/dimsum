@@ -10,9 +10,49 @@ final class AppModel {
         didSet {
             UserDefaults.standard.set(server?.absoluteString, forKey: Self.serverKey)
             music = nil
+            token = server.flatMap(Keychain.token(for:))
+            viewer = nil
         }
     }
-    var api: API? { server.map(API.init) }
+
+    /// This device's sign-in on `server`; nil shows the viewer picker.
+    private(set) var token: String?
+    /// Who is signed in, once the server has said.
+    var viewer: Viewer?
+
+    var api: API? {
+        server.map { base in
+            API(base: base, token: token, signedOut: { [weak self] in
+                Task { @MainActor in self?.forget() }
+            })
+        }
+    }
+
+    func signedIn(_ s: SignedIn) {
+        guard let server else { return }
+        Keychain.set(s.token, for: server)
+        token = s.token
+        viewer = s.viewer
+        music = nil
+        libraries = []
+        audio.stop()
+    }
+
+    /// Back to the viewer picker, ending the sign-in on the server too.
+    @MainActor func signOut() {
+        let api = api
+        Task { await api?.logout() }
+        forget()
+    }
+
+    /// The server dropped the token (PIN changed, viewer removed): pick again.
+    @MainActor func forget() {
+        if let server { Keychain.set(nil, for: server) }
+        token = nil
+        viewer = nil
+        music = nil
+        audio.stop()
+    }
 
     /// An item's picture. Views showing it can still be drawn once more after the
     /// server is cleared (Change Server), so this never assumes one.
@@ -35,6 +75,7 @@ final class AppModel {
 
     init() {
         server = UserDefaults.standard.string(forKey: Self.serverKey).flatMap(URL.init(string:))
+        token = server.flatMap(Keychain.token(for:))
         subtitleLanguage = UserDefaults.standard.string(forKey: Self.subtitleKey)
     }
 

@@ -246,21 +246,22 @@ impl Session {
         self.bounds[n] - self.bounds[next.min(self.segments())] > ahead
     }
 
-    pub fn master_playlist(&self) -> String {
+    /// `query` is appended to every URL in it (the viewer's token).
+    pub fn master_playlist(&self, query: &str) -> String {
         format!(
-            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH={},VIDEO-RANGE={}\nmain.m3u8\n",
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH={},VIDEO-RANGE={}\nmain.m3u8{query}\n",
             self.bandwidth, self.video_range
         )
     }
 
-    pub fn media_playlist(&self) -> String {
+    pub fn media_playlist(&self, query: &str) -> String {
         let durations: Vec<f64> = self.bounds.windows(2).map(|w| w[1] - w[0]).collect();
         let target = durations.iter().cloned().fold(1.0, f64::max).ceil() as u64;
         let mut out = format!(
-            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4{query}\"\n"
         );
         for (i, d) in durations.iter().enumerate() {
-            out.push_str(&format!("#EXTINF:{d:.6},\n{i}.m4s\n"));
+            out.push_str(&format!("#EXTINF:{d:.6},\n{i}.m4s{query}\n"));
         }
         out.push_str("#EXT-X-ENDLIST\n");
         out
