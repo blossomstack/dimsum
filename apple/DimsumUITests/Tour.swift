@@ -1,8 +1,8 @@
 import XCTest
 
 /// Walks every screen against a test server and saves a screenshot of each.
-/// Run with a server at DIMSUM_TEST_SERVER (default http://localhost:18096) holding the
-/// test media described in the README, whose owner is "Owner" with code 123456;
+/// Run with a server at DIMSUM_TEST_SERVER (default http://localhost:18096) started by
+/// apple/test-server.sh, whose owner is "Owner" with code 123456;
 /// screenshots go to DIMSUM_SHOTS (default /tmp/dimsum-ui).
 final class Tour: XCTestCase {
     private let app = XCUIApplication()

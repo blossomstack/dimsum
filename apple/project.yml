@@ -56,6 +56,17 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blossomstack.dimsum.uitests
         GENERATE_INFOPLIST_FILE: YES
+  DimsumTVUITests:
+    type: bundle.ui-testing
+    platform: tvOS
+    sources:
+      - path: DimsumTVUITests
+    dependencies:
+      - target: Dimsum
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blossomstack.dimsum.tvuitests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Dimsum:
     build:
@@ -64,3 +75,10 @@ schemes:
     test:
       targets:
         - DimsumUITests
+  DimsumTV:
+    build:
+      targets:
+        Dimsum: all
+    test:
+      targets:
+        - DimsumTVUITests
