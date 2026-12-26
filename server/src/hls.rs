@@ -1,0 +1,377 @@
+//! HLS sessions: one ffmpeg process per (item, output) writing fMP4 segments.
+//!
+//! The playlist is written up front for the whole file, so the player can seek
+//! anywhere. Segment boundaries are known in advance: a copied video is cut at
+//! every keyframe, a re-encoded one every `GOP` seconds with forced keyframes.
+//! A request far from what ffmpeg is producing restarts it at that segment;
+//! `-copyts` + `frag_discont` keep every run on the same timeline, so segments
+//! from different runs fit together and share one init segment. Each run
+//! writes to its own folder so a restart never overwrites a segment in flight.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use tokio::process::{Child, Command};
+
+use crate::db::Item;
+use crate::encoder::Encoder;
+use crate::playback::{AudioMode, HlsPlan, VideoMode};
+
+pub const GOP: u32 = 6;
+const IDLE: Duration = Duration::from_secs(120);
+const WAIT: Duration = Duration::from_secs(60);
+
+pub struct Hls {
+    root: PathBuf,
+    ffmpeg: String,
+    encoder: Encoder,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+}
+
+pub struct Session {
+    pub id: String,
+    path: PathBuf,
+    plan: HlsPlan,
+    video_index: Option<u32>,
+    /// Start of each segment, then the end of the last one.
+    bounds: Vec<f64>,
+    video_range: &'static str,
+    bandwidth: u64,
+    dir: PathBuf,
+    /// Finished segments and the run folder each one is in.
+    done: Mutex<BTreeMap<usize, PathBuf>>,
+    init: Mutex<Option<PathBuf>>,
+    runs: AtomicUsize,
+    run: tokio::sync::Mutex<Option<Run>>,
+    last_used: Mutex<Instant>,
+}
+
+struct Run {
+    child: Child,
+    first: usize,
+    dir: PathBuf,
+}
+
+impl Hls {
+    pub fn new(root: PathBuf, ffmpeg: String, encoder: Encoder) -> Result<Self> {
+        if root.exists() {
+            std::fs::remove_dir_all(&root).with_context(|| format!("clearing {}", root.display()))?;
+        }
+        std::fs::create_dir_all(&root)?;
+        Ok(Self { root, ffmpeg, encoder, sessions: Mutex::default() })
+    }
+
+    pub fn encoder(&self) -> &Encoder {
+        &self.encoder
+    }
+
+    /// The session for this item and output, creating it on first use.
+    /// `keyframes` is only consulted for a stream-copied video.
+    pub fn session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&[f64]>) -> Result<Arc<Session>> {
+        let id = format!("{}-{}", item.id, plan.key());
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(s) = sessions.get(&id) {
+            return Ok(s.clone());
+        }
+        let info = &item.info;
+        let bounds = match (&plan.video, keyframes) {
+            (Some(VideoMode::Copy { .. }), Some(kf)) => keyframe_bounds(kf, info.duration),
+            (Some(VideoMode::Copy { .. }), None) => bail!("stream copy needs keyframes"),
+            _ => fixed_bounds(info.duration, GOP as f64),
+        };
+        let video = info.video.as_ref();
+        let video_range = match (&plan.video, video.map(|v| v.color_transfer.as_str())) {
+            (Some(VideoMode::Copy { .. }), Some("smpte2084")) => "PQ",
+            (Some(VideoMode::Copy { .. }), Some("arib-std-b67")) => "HLG",
+            _ => "SDR",
+        };
+        let bandwidth = match &plan.video {
+            Some(VideoMode::Encode { bitrate, .. }) => bitrate + 640_000,
+            _ => info.bit_rate.unwrap_or(20_000_000),
+        };
+        let dir = self.root.join(&id);
+        std::fs::create_dir_all(&dir)?;
+        let session = Arc::new(Session {
+            id: id.clone(),
+            path: PathBuf::from(&item.path),
+            plan,
+            video_index: video.map(|v| v.index),
+            bounds,
+            video_range,
+            bandwidth,
+            dir,
+            done: Mutex::default(),
+            init: Mutex::default(),
+            runs: AtomicUsize::new(0),
+            run: tokio::sync::Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+        });
+        sessions.insert(id, session.clone());
+        Ok(session)
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Session>> {
+        let s = self.sessions.lock().unwrap().get(id).cloned()?;
+        *s.last_used.lock().unwrap() = Instant::now();
+        Some(s)
+    }
+
+    /// Stop and delete sessions nobody has asked for in a while.
+    pub async fn reap(&self) {
+        let idle: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let ids: Vec<String> = sessions.iter()
+                .filter(|(_, s)| s.last_used.lock().unwrap().elapsed() > IDLE)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| sessions.remove(id)).collect()
+        };
+        for s in idle {
+            if let Some(mut run) = s.run.lock().await.take() {
+                let _ = run.child.kill().await;
+            }
+            let _ = tokio::fs::remove_dir_all(&s.dir).await;
+            tracing::info!(session = %s.id, "session closed");
+        }
+    }
+
+    /// Path of a finished segment (`Some(n)`) or the init segment (`None`),
+    /// starting or restarting ffmpeg as needed and waiting for it.
+    pub async fn file(&self, s: &Session, segment: Option<usize>) -> Result<PathBuf> {
+        let n = segment.unwrap_or(0);
+        if n >= s.segments() {
+            bail!("no segment {n}");
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            {
+                let mut run = s.run.lock().await;
+                if let Some(r) = run.as_ref() {
+                    s.refresh(&r.dir);
+                }
+                let ready = match segment {
+                    Some(n) => s.done.lock().unwrap().get(&n).cloned(),
+                    None => s.init.lock().unwrap().clone(),
+                };
+                if let Some(path) = ready {
+                    return Ok(path);
+                }
+                let restart = match run.as_mut() {
+                    None => true,
+                    Some(r) => match r.child.try_wait()? {
+                        // It finished without what we want: fail, or go again from here.
+                        Some(status) if !status.success() => {
+                            run.take();
+                            bail!("ffmpeg failed ({status}) before segment {n}");
+                        }
+                        // Started right here and still didn't write it: our cut points are wrong.
+                        Some(_) if r.first == n => bail!("ffmpeg finished without segment {n}"),
+                        Some(_) => true,
+                        // The init segment comes from whichever run is going.
+                        None => segment.is_some() && s.far_from(r.first, n),
+                    },
+                };
+                if restart {
+                    if let Some(mut old) = run.take() {
+                        let _ = old.child.kill().await;
+                    }
+                    *run = Some(self.spawn(s, n)?);
+                }
+            }
+            if Instant::now() > deadline {
+                bail!("timed out waiting for segment {n}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn spawn(&self, s: &Session, first: usize) -> Result<Run> {
+        let dir = s.dir.join(format!("run{}", s.runs.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir)?;
+        let args = ffmpeg_args(s, &self.encoder, first, &dir);
+        tracing::info!(session = %s.id, first, "starting ffmpeg");
+        tracing::debug!("ffmpeg {}", args.join(" "));
+        let child = Command::new(&self.ffmpeg)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        Ok(Run { child, first, dir })
+    }
+}
+
+impl Session {
+    pub fn segments(&self) -> usize {
+        self.bounds.len().saturating_sub(1)
+    }
+
+    /// Record what a run has finished, from the playlist ffmpeg keeps in its folder.
+    fn refresh(&self, run_dir: &Path) {
+        let Ok(text) = std::fs::read_to_string(run_dir.join("ffmpeg.m3u8")) else { return };
+        let mut done = self.done.lock().unwrap();
+        for name in text.lines().filter(|l| l.ends_with(".m4s")) {
+            if let Ok(n) = name.trim_end_matches(".m4s").parse::<usize>() {
+                done.entry(n).or_insert_with(|| run_dir.join(name));
+            }
+        }
+        if !done.is_empty() {
+            self.init.lock().unwrap().get_or_insert_with(|| run_dir.join("init.mp4"));
+        }
+    }
+
+    /// True when segment `n` is behind this run's start or too far ahead of its progress.
+    fn far_from(&self, first: usize, n: usize) -> bool {
+        if n < first {
+            return true;
+        }
+        let done = self.done.lock().unwrap();
+        let mut next = first;
+        while done.contains_key(&next) {
+            next += 1;
+        }
+        let ahead = match self.plan.video {
+            Some(VideoMode::Copy { .. }) => 120.0,
+            _ => 30.0,
+        };
+        self.bounds[n] - self.bounds[next.min(self.segments())] > ahead
+    }
+
+    pub fn master_playlist(&self) -> String {
+        format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH={},VIDEO-RANGE={}\nmain.m3u8\n",
+            self.bandwidth, self.video_range
+        )
+    }
+
+    pub fn media_playlist(&self) -> String {
+        let durations: Vec<f64> = self.bounds.windows(2).map(|w| w[1] - w[0]).collect();
+        let target = durations.iter().cloned().fold(1.0, f64::max).ceil() as u64;
+        let mut out = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+        );
+        for (i, d) in durations.iter().enumerate() {
+            out.push_str(&format!("#EXTINF:{d:.6},\n{i}.m4s\n"));
+        }
+        out.push_str("#EXT-X-ENDLIST\n");
+        out
+    }
+}
+
+/// Copy mode: ffmpeg is told to cut at every keyframe (`-hls_time` ~0), so the
+/// segments are exactly the keyframe intervals whichever keyframe a run starts at.
+pub fn keyframe_bounds(keyframes: &[f64], duration: f64) -> Vec<f64> {
+    // The first keyframe opens segment 0; ffmpeg cuts at each one after it.
+    let mut bounds = vec![0.0];
+    for &k in keyframes.iter().skip(1) {
+        if k > *bounds.last().unwrap() + 1e-3 && k < duration {
+            bounds.push(k);
+        }
+    }
+    bounds.push(duration.max(*bounds.last().unwrap() + 1e-3));
+    bounds
+}
+
+pub fn fixed_bounds(duration: f64, step: f64) -> Vec<f64> {
+    let mut bounds: Vec<f64> = (0..).map(|i| i as f64 * step).take_while(|t| *t < duration).collect();
+    if bounds.is_empty() {
+        bounds.push(0.0);
+    }
+    bounds.push(duration.max(1e-3));
+    bounds
+}
+
+fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-nostdin", "-y"].map(String::from).to_vec();
+    let encoding = matches!(s.plan.video, Some(VideoMode::Encode { .. }));
+    if encoding {
+        a.extend(encoder.input_args());
+    }
+    a.extend(["-copyts", "-start_at_zero"].map(String::from));
+    // Seek even at 0: a run with no -ss lands on a slightly different timeline.
+    // A copied run must start on its keyframe; nudging past it keeps float
+    // rounding from landing on the previous one.
+    let start = s.bounds[first] + if encoding || first == 0 { 0.0 } else { 0.001 };
+    a.extend(["-ss".into(), format!("{start:.3}")]);
+    a.extend(["-i".into(), s.path.to_string_lossy().into_owned()]);
+    if let Some(v) = s.video_index {
+        a.extend(["-map".into(), format!("0:{v}")]);
+    }
+    if let Some((i, _)) = s.plan.audio {
+        a.extend(["-map".into(), format!("0:{i}")]);
+    }
+    match &s.plan.video {
+        Some(VideoMode::Copy { tag }) => {
+            a.extend(["-c:v", "copy"].map(String::from));
+            if let Some(tag) = tag {
+                a.extend(["-tag:v".into(), tag.to_string()]);
+            }
+        }
+        Some(VideoMode::Encode { height, bitrate }) => a.extend(encoder.video_args(*height, *bitrate, GOP)),
+        None => {}
+    }
+    match s.plan.audio.map(|(_, m)| m) {
+        Some(AudioMode::Copy) => a.extend(["-c:a", "copy"].map(String::from)),
+        Some(AudioMode::Aac) => a.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"].map(String::from)),
+        // E-AC-3 tops out at 5.1.
+        Some(AudioMode::Eac3) => a.extend(["-c:a", "eac3", "-b:a", "640k", "-ac", "6"].map(String::from)),
+        None => {}
+    }
+    let hls_time = if encoding { GOP.to_string() } else { "0.001".into() };
+    a.extend([
+        "-sn", "-dn", "-map_metadata", "-1",
+        "-f", "hls",
+        "-hls_time", &hls_time,
+        "-hls_playlist_type", "event",
+        "-hls_segment_type", "fmp4",
+        "-hls_segment_options", "movflags=+frag_discont",
+        "-hls_fmp4_init_filename", "init.mp4",
+        "-start_number", &first.to_string(),
+    ].map(String::from));
+    a.extend([
+        "-hls_segment_filename".into(),
+        dir.join("%d.m4s").to_string_lossy().into_owned(),
+        dir.join("ffmpeg.m3u8").to_string_lossy().into_owned(),
+    ]);
+    a
+}
+
+/// Convert an audio file Apple players can't open into AAC, once.
+pub async fn audio_aac(ffmpeg: &str, src: &Path, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        return Ok(());
+    }
+    let tmp = dest.with_extension("tmp.m4a");
+    let out = Command::new(ffmpeg)
+        .args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-i"])
+        .arg(src)
+        .args(["-vn", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+        .arg(&tmp)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !out.status.success() {
+        bail!("ffmpeg aac failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    tokio::fs::rename(&tmp, dest).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds() {
+        assert_eq!(keyframe_bounds(&[0.0, 1.5, 4.0, 4.0, 9.0], 10.0), vec![0.0, 1.5, 4.0, 9.0, 10.0]);
+        assert_eq!(keyframe_bounds(&[0.04, 2.0], 3.0), vec![0.0, 2.0, 3.0]);
+        assert_eq!(fixed_bounds(13.0, 6.0), vec![0.0, 6.0, 12.0, 13.0]);
+        assert_eq!(fixed_bounds(12.0, 6.0), vec![0.0, 6.0, 12.0]);
+    }
+}

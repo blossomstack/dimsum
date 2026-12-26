@@ -1,0 +1,60 @@
+mod api;
+mod art;
+mod config;
+mod db;
+mod encoder;
+mod hls;
+mod names;
+mod playback;
+mod probe;
+mod scan;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+use tower_http::trace::TraceLayer;
+
+/// Dimsum media server.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Path to the TOML config file.
+    #[arg(long, short, env = "DIMSUM_CONFIG", default_value = "dimsum.toml")]
+    config: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=warn".into()))
+        .init();
+    let args = Args::parse();
+    let config = config::Config::load(&args.config)?;
+    std::fs::create_dir_all(&config.data_dir)?;
+
+    let encoder = encoder::pick(&config.ffmpeg).await?;
+    tracing::info!(encoder = encoder.name(), "video encoder");
+    let db = db::Db::open(&config.data_dir.join("dimsum.db"))?;
+    let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
+    let app = Arc::new(api::App { config, db, hls, scanning: Default::default() });
+
+    let scanner = app.clone();
+    tokio::spawn(async move { api::rescan(&scanner).await });
+    let reaper = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            reaper.hls.reap().await;
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind(&app.config.listen).await?;
+    tracing::info!("listening on {}", app.config.listen);
+    axum::serve(listener, api::router(app).layer(TraceLayer::new_for_http()))
+        .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+        .await?;
+    Ok(())
+}

@@ -1,0 +1,15 @@
+# Copy to docker-compose.yml, point the volumes at your media, and write
+# config/dimsum.toml from dimsum.example.toml.
+services:
+  dimsum:
+    image: ghcr.io/blossomstack/dimsum:latest
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    volumes:
+      - ./config:/config
+      - ./data:/data
+      - /path/to/media:/media:ro
+    # Hardware video encoding (AMD or Intel). Remove on machines without a GPU.
+    devices:
+      - /dev/dri:/dev/dri

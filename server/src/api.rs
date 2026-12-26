@@ -1,0 +1,205 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Serialize;
+use serde_json::json;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+
+use crate::art;
+use crate::config::{Config, LibraryKind};
+use crate::db::{Db, Item};
+use crate::hls::{self, Hls};
+use crate::playback::{self, Plan, VideoMode};
+use crate::probe;
+
+pub struct App {
+    pub config: Config,
+    pub db: Db,
+    pub hls: Hls,
+    pub scanning: tokio::sync::Mutex<()>,
+}
+
+type Shared = State<Arc<App>>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/api/server", get(server))
+        .route("/api/scan", post(scan))
+        .route("/api/libraries", get(libraries))
+        .route("/api/libraries/{name}/items", get(library_items))
+        .route("/api/items/{id}", get(item))
+        .route("/api/items/{id}/play", get(play))
+        .route("/api/items/{id}/file", get(file))
+        .route("/api/items/{id}/audio.m4a", get(audio))
+        .route("/api/items/{id}/image", get(image))
+        .route("/api/hls/{session}/{file}", get(hls_file))
+        .with_state(app)
+}
+
+pub struct Error(StatusCode, String);
+
+impl<E: Into<anyhow::Error>> From<E> for Error {
+    fn from(e: E) -> Self {
+        Error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e.into()))
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        if self.0.is_server_error() {
+            tracing::error!("{}", self.1);
+        }
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn not_found(what: &str) -> Error {
+    Error(StatusCode::NOT_FOUND, format!("{what} not found"))
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+async fn server(State(app): Shared) -> Json<serde_json::Value> {
+    Json(json!({ "name": "dimsum", "version": env!("CARGO_PKG_VERSION"), "encoder": app.hls.encoder().name() }))
+}
+
+pub async fn rescan(app: &App) {
+    let _guard = app.scanning.lock().await;
+    for lib in &app.config.libraries {
+        match crate::scan::scan(&app.db, &app.config.ffmpeg.ffprobe, lib).await {
+            Ok(s) => tracing::info!(library = %lib.name, ?s, "scanned"),
+            Err(e) => tracing::error!(library = %lib.name, "scan failed: {e:#}"),
+        }
+    }
+}
+
+async fn scan(State(app): Shared) -> StatusCode {
+    tokio::spawn(async move { rescan(&app).await });
+    StatusCode::ACCEPTED
+}
+
+#[derive(Serialize)]
+struct LibraryOut {
+    name: String,
+    kind: LibraryKind,
+    count: usize,
+}
+
+async fn libraries(State(app): Shared) -> Result<Json<Vec<LibraryOut>>> {
+    let mut out = Vec::new();
+    for lib in &app.config.libraries {
+        out.push(LibraryOut { name: lib.name.clone(), kind: lib.kind, count: app.db.items(&lib.name)?.len() });
+    }
+    Ok(Json(out))
+}
+
+async fn library_items(State(app): Shared, Path(name): Path<String>) -> Result<Json<Vec<Item>>> {
+    if !app.config.libraries.iter().any(|l| l.name == name) {
+        return Err(not_found("library"));
+    }
+    Ok(Json(app.db.items(&name)?))
+}
+
+fn load(app: &App, id: i64) -> Result<Item> {
+    app.db.item(id)?.ok_or_else(|| not_found("item"))
+}
+
+async fn item(State(app): Shared, Path(id): Path<i64>) -> Result<Json<serde_json::Value>> {
+    let it = load(&app, id)?;
+    let mut v = serde_json::to_value(&it)?;
+    v["media"] = serde_json::to_value(&it.info)?;
+    Ok(Json(v))
+}
+
+/// Where the player should load this item from.
+async fn play(State(app): Shared, Path(id): Path<i64>, Query(req): Query<playback::Request>) -> Result<Json<serde_json::Value>> {
+    let it = load(&app, id)?;
+    let out = match playback::plan(&it.info, &req) {
+        Plan::Direct => json!({ "mode": "direct", "url": format!("/api/items/{id}/file") }),
+        Plan::AudioAac => json!({ "mode": "direct", "url": format!("/api/items/{id}/audio.m4a") }),
+        Plan::Hls(plan) => {
+            let keyframes = match plan.video {
+                Some(VideoMode::Copy { .. }) => Some(keyframes(&app, &it).await?),
+                _ => None,
+            };
+            let session = app.hls.session(&it, plan, keyframes.as_deref())?;
+            json!({ "mode": "hls", "url": format!("/api/hls/{}/master.m3u8", session.id) })
+        }
+    };
+    Ok(Json(out))
+}
+
+async fn keyframes(app: &App, it: &Item) -> Result<Vec<f64>> {
+    if let Some(k) = app.db.keyframes(it.id)? {
+        return Ok(k);
+    }
+    let started = std::time::Instant::now();
+    let k: Vec<f64> = probe::keyframes(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path))
+        .await?
+        .into_iter()
+        .map(|t| t - it.info.start_time)
+        .collect();
+    tracing::info!(id = it.id, count = k.len(), secs = started.elapsed().as_secs_f32(), "read keyframes");
+    app.db.set_keyframes(it.id, &k)?;
+    Ok(k)
+}
+
+async fn serve(path: PathBuf, req: Request) -> Result<Response> {
+    Ok(ServeFile::new(path).oneshot(req).await?.map(Body::new))
+}
+
+async fn file(State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
+    serve(PathBuf::from(load(&app, id)?.path), req).await
+}
+
+async fn audio(State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
+    let it = load(&app, id)?;
+    let dest = cache_dir(&app, "audio")?.join(format!("{id}-{}.m4a", it.mtime));
+    hls::audio_aac(&app.config.ffmpeg.ffmpeg, std::path::Path::new(&it.path), &dest).await?;
+    serve(dest, req).await
+}
+
+async fn image(State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
+    let it = load(&app, id)?;
+    let path = match art::local(&it) {
+        Some(p) => p,
+        None => {
+            let dest = cache_dir(&app, "images")?.join(format!("{id}-{}.jpg", it.mtime));
+            art::extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
+            dest
+        }
+    };
+    serve(path, req).await
+}
+
+fn cache_dir(app: &App, name: &str) -> Result<PathBuf> {
+    let dir = app.config.data_dir.join("cache").join(name);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+async fn hls_file(State(app): Shared, Path((session, name)): Path<(String, String)>, req: Request) -> Result<Response> {
+    let s = app.hls.get(&session).ok_or_else(|| not_found("session"))?;
+    let playlist = |body: String| ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], body).into_response();
+    match name.as_str() {
+        "master.m3u8" => Ok(playlist(s.master_playlist())),
+        "main.m3u8" => Ok(playlist(s.media_playlist())),
+        "init.mp4" => serve(app.hls.file(&s, None).await?, req).await,
+        other => {
+            let n: usize = other.strip_suffix(".m4s").and_then(|n| n.parse().ok()).ok_or_else(|| not_found("file"))?;
+            if n >= s.segments() {
+                return Err(not_found("segment"));
+            }
+            serve(app.hls.file(&s, Some(n)).await?, req).await
+        }
+    }
+}
