@@ -1,0 +1,2 @@
+// Account-specific settings (DEVELOPMENT_TEAM) live in Local.xcconfig, which git ignores.
+#include? "Local.xcconfig"
