@@ -167,10 +167,10 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records where playback stopped. Close to the end counts as watched
-    /// and starts over next time.
+    /// Records where playback stopped. The last 8% (the credits) counts as
+    /// watched and starts over next time.
     pub fn set_progress(&self, id: i64, position: f64, duration: f64) -> Result<()> {
-        let finished = duration > 0.0 && (position >= duration * 0.92 || duration - position < 60.0);
+        let finished = duration > 0.0 && position >= duration * 0.92;
         let conn = self.conn();
         if finished {
             conn.execute(
@@ -323,10 +323,17 @@ mod tests {
         db.set_watched(e3, true).unwrap();
         assert!(db.continue_watching(10).unwrap().is_empty(), "show finished");
 
+        let short = episode(&db, 3, 1);
+        db.conn().execute("UPDATE items SET duration = 90 WHERE id = ?1", [short]).unwrap();
+        db.set_progress(short, 40.0, 90.0).unwrap();
+        let it = db.item(short).unwrap().unwrap();
+        assert_eq!((it.position, it.watched), (40.0, false), "a short video isn't done halfway");
+        db.set_watched(short, false).unwrap();
+
         db.set_watched(e2, false).unwrap();
         db.remove_paths(&["/s1e2.mkv".into()]).unwrap();
         let left: i64 = db.conn().query_row("SELECT count(*) FROM progress", [], |r| r.get(0)).unwrap();
-        assert_eq!(left, 2, "progress of removed items goes too");
+        assert_eq!(left, 3, "progress of removed items goes too");
     }
 
     #[test]
