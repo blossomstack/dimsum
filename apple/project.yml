@@ -29,6 +29,8 @@ targets:
       path: Dimsum/Info.plist
       properties:
         CFBundleDisplayName: Dimsum
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes: [audio]
