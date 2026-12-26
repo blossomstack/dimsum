@@ -18,10 +18,11 @@ struct ConnectView: View {
                     HStack {
                         Text("On this network").font(.headline)
                         Spacer()
-                        if discovery.servers.isEmpty { ProgressView() }
+                        if discovery.searching { ProgressView() }
                     }
                     if discovery.servers.isEmpty {
-                        Text("Looking for servers…").foregroundStyle(.secondary)
+                        Text(discovery.searching ? "Looking for servers…" : "None found. Is this phone on the same Wi-Fi as the server?")
+                            .foregroundStyle(.secondary)
                     }
                     ForEach(discovery.servers) { server in
                         Button { Task { await connect(server) } } label: {
@@ -29,7 +30,7 @@ struct ConnectView: View {
                                 Image(systemName: "server.rack")
                                 Text(server.name)
                                 Spacer()
-                                if checking == server.name { ProgressView() } else { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
+                                if checking == server.url.absoluteString { ProgressView() } else { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
                             }
                             .padding()
                             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
@@ -69,10 +70,9 @@ struct ConnectView: View {
     }
 
     private func connect(_ server: Discovery.Server) async {
-        checking = server.name
+        checking = server.url.absoluteString
         defer { checking = nil }
-        do { await check(try await Discovery.resolve(server)) }
-        catch { self.error = "Couldn't reach \(server.name): \(error.localizedDescription)" }
+        await check(server.url)
     }
 
     private func connect(_ text: String) async {
