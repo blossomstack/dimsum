@@ -40,10 +40,10 @@ pub async fn extract(ffmpeg: &str, item: &Item, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension("tmp.jpg");
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-v", "error", "-nostdin", "-y"]);
-    if item.info.video.is_some() {
+    if let Some(video) = &item.info.video {
         let at = (item.duration * 0.1).min(300.0);
         cmd.args(["-ss", &format!("{at:.1}"), "-i"]).arg(&item.path)
-            .args(["-map", &format!("0:{}", item.info.video.as_ref().unwrap().index)]);
+            .args(["-map", &format!("0:{}", video.index)]);
     } else if item.info.has_cover {
         cmd.arg("-i").arg(&item.path).args(["-map", "0:v:0"]);
     } else {
