@@ -1,12 +1,10 @@
 //! Viewers and what they may see. The owner sees everything and manages viewers;
-//! a viewer sees only items under their allowed folders.
+//! a viewer sees only the registered folders the owner picked for them.
 //!
 //! A device signs in once and keeps a token. Players and image loaders can't add
 //! headers, so the token is also accepted as `?t=`, and HLS playlists carry it on.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +18,7 @@ use axum::http::request::Parts;
 use sha2::{Digest, Sha256};
 
 use crate::api::{App, Error};
-use crate::config::Config;
-use crate::db::{Folder, Item};
+use crate::db::Item;
 
 pub fn hash_secret(secret: &str) -> Result<String> {
     Ok(Argon2::default().hash_password(secret.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
@@ -80,32 +77,23 @@ impl Throttle {
 pub struct Access {
     pub viewer: i64,
     pub owner: bool,
-    folders: Vec<Folder>,
+    libraries: Vec<String>,
     pub token: String,
 }
 
 impl Access {
-    pub fn sees(&self, item: &Item, config: &Config) -> bool {
-        self.owner || self.folders.iter().any(|f| f.library == item.library && within(item, f, config))
+    pub fn sees(&self, item: &Item) -> bool {
+        self.sees_library(&item.library)
     }
 
     pub fn sees_library(&self, library: &str) -> bool {
-        self.owner || self.folders.iter().any(|f| f.library == library)
+        self.owner || self.libraries.iter().any(|l| l == library)
     }
 
     /// Appended to URLs the server hands out, for players that can't send headers.
     pub fn query(&self) -> String {
         format!("?t={}", self.token)
     }
-}
-
-fn within(item: &Item, folder: &Folder, config: &Config) -> bool {
-    let Some(lib) = config.libraries.iter().find(|l| l.name == folder.library) else { return false };
-    let Ok(rel) = Path::new(&item.path).strip_prefix(&lib.path) else { return false };
-    let want: Vec<&str> = folder.path.split('/').filter(|p| !p.is_empty()).collect();
-    let have: Vec<&OsStr> = rel.iter().collect();
-    // The last part is the file itself, so the folder must sit strictly above it.
-    have.len() > want.len() && want.iter().zip(&have).all(|(w, h)| OsStr::new(w) == *h)
 }
 
 fn token_of(parts: &Parts) -> Option<String> {
@@ -125,7 +113,7 @@ impl FromRequestParts<Arc<App>> for Access {
         let token = token_of(parts).ok_or_else(unauthorized)?;
         let viewer_id = app.db.session(&token_hash(&token))?.ok_or_else(unauthorized)?;
         let viewer = app.db.viewer(viewer_id)?.ok_or_else(unauthorized)?;
-        Ok(Access { viewer: viewer.id, owner: viewer.owner, folders: viewer.folders, token })
+        Ok(Access { viewer: viewer.id, owner: viewer.owner, libraries: viewer.libraries, token })
     }
 }
 
@@ -147,48 +135,16 @@ impl FromRequestParts<Arc<App>> for Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Library, LibraryKind};
-
-    fn config() -> Config {
-        let mut c: Config = toml::from_str("data_dir = \"/tmp\"").unwrap();
-        c.libraries.push(Library { name: "Videos".into(), kind: LibraryKind::Movies, path: "/media/videos".into() });
-        c
-    }
-
-    fn item(path: &str) -> Item {
-        Item { library: "Videos".into(), path: path.into(), ..Default::default() }
-    }
-
-    fn viewer(folders: &[&str]) -> Access {
-        Access {
-            viewer: 2,
-            owner: false,
-            folders: folders.iter().map(|p| Folder { library: "Videos".into(), path: p.to_string() }).collect(),
-            token: "t".into(),
-        }
-    }
 
     #[test]
-    fn folders_cover_their_contents_only() {
-        let c = config();
-        let kids = viewer(&["Kids"]);
-        assert!(kids.sees(&item("/media/videos/Kids/Cartoon.mkv"), &c));
-        assert!(kids.sees(&item("/media/videos/Kids/Show/S01E01.mkv"), &c));
-        assert!(!kids.sees(&item("/media/videos/Kids Extra/x.mkv"), &c), "a sibling with the same prefix");
-        assert!(!kids.sees(&item("/media/videos/Adults/x.mkv"), &c));
-        assert!(!kids.sees(&item("/media/videos/Kids.mkv"), &c));
-        assert!(!kids.sees(&Item { library: "Music".into(), path: "/media/videos/Kids/a.mkv".into(), ..Default::default() }, &c));
-
-        let nested = viewer(&["Kids/Show"]);
-        assert!(nested.sees(&item("/media/videos/Kids/Show/S01E01.mkv"), &c));
-        assert!(!nested.sees(&item("/media/videos/Kids/Cartoon.mkv"), &c));
-
-        let whole = viewer(&[""]);
-        assert!(whole.sees(&item("/media/videos/anything/at/all.mkv"), &c));
-        assert!(whole.sees_library("Videos") && !whole.sees_library("Music"));
-
-        assert!(!viewer(&[]).sees(&item("/media/videos/Kids/a.mkv"), &c));
-        assert!(Access { owner: true, ..viewer(&[]) }.sees(&item("/media/videos/Adults/x.mkv"), &c));
+    fn viewers_see_their_registered_folders_only() {
+        let access = |owner: bool, libs: &[&str]| Access { viewer: 2, owner, libraries: libs.iter().map(|l| l.to_string()).collect(), token: "t".into() };
+        let item = |lib: &str| Item { library: lib.into(), ..Default::default() };
+        let kids = access(false, &["Kids", "Music"]);
+        assert!(kids.sees(&item("Kids")) && kids.sees(&item("Music")));
+        assert!(!kids.sees(&item("Films")) && !kids.sees_library("Films"));
+        assert!(!access(false, &[]).sees(&item("Kids")));
+        assert!(access(true, &[]).sees(&item("Films")));
     }
 
     #[test]

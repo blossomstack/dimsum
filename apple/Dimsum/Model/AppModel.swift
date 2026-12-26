@@ -83,8 +83,8 @@ final class AppModel {
     func loadMusic(force: Bool = false) async {
         guard let api, force || music == nil else { return }
         var tracks: [Item] = []
-        for lib in libraries where lib.kind == .music {
-            tracks += (try? await api.items(in: lib)) ?? []
+        for lib in libraries where lib.tracks > 0 {
+            tracks += ((try? await api.items(in: lib)) ?? []).filter { $0.kind == "track" }
         }
         music = MusicCatalog(tracks: tracks)
     }

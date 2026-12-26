@@ -1,11 +1,11 @@
 # Copy to docker-compose.yml, point the volumes at your media, and write
-# config/dimsum.toml from dimsum.example.toml.
+# config/dimsum.json from dimsum.example.json.
 services:
   dimsum:
     image: ghcr.io/blossomstack/dimsum:latest
     restart: unless-stopped
     # The host's network, so apps on the same Wi-Fi find the server by itself.
-    # The port comes from `listen` in dimsum.toml.
+    # The port comes from `listen` in dimsum.json.
     network_mode: host
     volumes:
       - ./config:/config

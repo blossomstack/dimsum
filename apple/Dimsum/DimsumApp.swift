@@ -48,8 +48,8 @@ struct RootView: View {
     }
 
     private func tabs(_ libraries: [Library]) -> some View {
-        let video = libraries.filter { $0.kind != .music }
-        let music = libraries.filter { $0.kind == .music }
+        let video = libraries.filter { $0.videos > 0 }
+        let music = libraries.filter { $0.tracks > 0 }
         return TabView {
             if !video.isEmpty {
                 WatchView(libraries: video).tabItem { Label("Watch", systemImage: "play.tv") }
@@ -83,6 +83,9 @@ struct RootView: View {
             let found = try await api.libraries()
             model.libraries = found
             libraries = found
+        }
+        catch let failure as API.Failure where failure.code == 401 {
+            // The sign-in expired; the picker takes over once the token is dropped.
         }
         catch { self.error = "Couldn't reach \(api.base.absoluteString).\n\(error.localizedDescription)" }
     }

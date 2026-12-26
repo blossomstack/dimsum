@@ -30,7 +30,7 @@ HDR video is never re-encoded (the encoders above produce 8-bit SDR), so HDR fil
 ## Run it
 
 ```sh
-cp dimsum.example.toml config/dimsum.toml   # set your library folders
+cp dimsum.example.json config/dimsum.json   # list your media folders
 cp docker-compose.example.yml docker-compose.yml
 docker compose up -d
 ```
@@ -38,16 +38,18 @@ docker compose up -d
 Or build and run the binary (needs `ffmpeg` and `ffprobe` on `PATH`):
 
 ```sh
-cd server && cargo run --release -- --config ../dimsum.example.toml
+cd server && cargo run --release -- --config ../dimsum.example.json
 ```
 
 Apps find the server on the local network by itself (Bonjour, `_dimsum._tcp`). That needs the container on the host's network, as in the example compose file; with port mapping instead, type the address in the app.
 
 ### Library layout
 
-- **Movies**: any folder layout; titles and years come from file names like `Blade Runner 2049 (2017).mkv`.
-- **Shows**: `Show Name/…/Show.Name.S01E02.Title.mkv`; the first folder under the library is the show.
-- **Music**: tags first (artist, album, track), else `Artist/Album/track.flac`.
+Register any folders under `libraries` in the config; any folder can hold anything, and each file is sorted by itself:
+
+- **Music**: audio files. Tags first (artist, album, track), else `Artist/Album/track.flac`.
+- **Episodes**: videos named like `Show.Name.S01E02.Title.mkv` or `1x02`. The show comes from the file name, or for a bare `S01E02.mkv` from the nearest folder that isn't `Season 1`, `S01` or `Specials`.
+- **Films**: every other video; titles and years from names like `Blade Runner 2049 (2017).mkv`.
 
 Subtitles: text ones inside the file, or `.srt`, `.vtt` and `.ass` files named like the video (`Film.srt`, `Film.en.srt`, `Film.en.forced.srt`). Picture subtitles (PGS, VobSub) aren't supported.
 
@@ -55,7 +57,7 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 
 ## Viewers
 
-The first app to connect creates the **owner**, who has a code (6+ characters), sees everything and manages viewers. Each **viewer** sees only the folders the owner picked for them (whole libraries or folders inside them), has their own watch progress, and can have a 4–8 digit PIN. Five wrong tries lock a viewer for a minute.
+The first app to connect creates the **owner**, who has a code (6+ characters), sees everything and manages viewers. Each **viewer** sees only the registered folders the owner ticked for them, has their own watch progress, and can have a 4–8 digit PIN (none by default). Five wrong tries lock a viewer for a minute.
 
 Devices sign in and keep a token. Send it as `Authorization: Bearer <token>`, or as `?t=<token>` where a player can't send headers; the URLs from `/play` and the HLS playlists already carry it.
 
@@ -68,15 +70,14 @@ Devices sign in and keep a token. Send it as `Authorization: Bearer <token>`, or
 | `GET /api/viewers` | who can sign in: `[{id, name, owner, locked}]` |
 | `POST /api/login` | `{viewer, secret?}` returns `{token, viewer}` |
 | `POST /api/logout`, `GET /api/me` | |
-| `POST /api/viewers`, `GET/PUT/DELETE /api/viewers/{id}` | owner only: `{name, pin?, folders: [{library, path}]}`; `pin: ""` removes it |
-| `GET /api/libraries/{name}/folders?path=` | owner only: folders inside a library, to pick from |
+| `POST /api/viewers`, `GET/PUT/DELETE /api/viewers/{id}` | owner only: `{name, pin?, libraries: [name]}`; `pin: ""` removes it |
 
 Everything below needs a signed-in viewer and only shows what they may see.
 
 | | |
 |---|---|
-| `GET /api/libraries` | libraries and item counts |
-| `GET /api/libraries/{name}/items` | items in a library |
+| `GET /api/libraries` | registered folders: `[{name, videos, tracks}]` |
+| `GET /api/libraries/{name}/items` | items in a folder (`kind`: movie, episode or track) |
 | `GET /api/items/{id}` | one item with its media details |
 | `GET /api/items/{id}/play?max_height=&max_bitrate=&audio=` | `{mode, url}` to hand to the player |
 | `GET /api/items/{id}/image` | poster, cover or a video frame |
