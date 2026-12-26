@@ -158,7 +158,7 @@ struct VideoCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Artwork(url: model.api!.image(item))
+            Artwork(url: model.image(item))
                 .overlay(alignment: .bottom) { ProgressStripe(item: item) }
                 .overlay(alignment: .topTrailing) { WatchedBadge(item: item) }
             Text(title).font(.headline).lineLimit(2)
@@ -225,7 +225,7 @@ struct ShowView: View {
                     ForEach(episodes.filter { $0.season == season }) { ep in
                         NavigationLink(value: ep) {
                             HStack(spacing: 16) {
-                                Artwork(url: model.api!.image(ep))
+                                Artwork(url: model.image(ep))
                                     .overlay(alignment: .bottom) { ProgressStripe(item: ep) }
                                     .frame(width: cardWidth * 0.8)
                                 VStack(alignment: .leading, spacing: 4) {

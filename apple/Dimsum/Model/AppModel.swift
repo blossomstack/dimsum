@@ -13,6 +13,12 @@ final class AppModel {
         }
     }
     var api: API? { server.map(API.init) }
+
+    /// An item's picture. Views showing it can still be drawn once more after the
+    /// server is cleared (Change Server), so this never assumes one.
+    func image(_ item: Item) -> URL {
+        api?.image(item) ?? URL(string: "about:blank")!
+    }
     let audio = AudioPlayer()
     var libraries: [Library] = []
 

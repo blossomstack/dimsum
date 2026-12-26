@@ -65,7 +65,7 @@ struct AlbumCard: View {
     var body: some View {
         NavigationLink(value: album) {
             VStack(alignment: .leading, spacing: 6) {
-                Artwork(url: model.api!.image(album.tracks[0]), aspect: 1, symbol: "music.note")
+                Artwork(url: model.image(album.tracks[0]), aspect: 1, symbol: "music.note")
                 Text(album.title).font(.headline).lineLimit(2)
                 if showArtist {
                     Text(album.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -85,7 +85,7 @@ struct ArtistList: View {
             ForEach(artists) { artist in
                 NavigationLink(value: artist) {
                     HStack(spacing: 12) {
-                        Artwork(url: model.api!.image(artist.albums[0].tracks[0]), aspect: 1, symbol: "music.mic")
+                        Artwork(url: model.image(artist.albums[0].tracks[0]), aspect: 1, symbol: "music.mic")
                             .frame(width: 52)
                             .clipShape(Circle())
                         VStack(alignment: .leading) {
@@ -164,7 +164,7 @@ struct AlbumView: View {
             } header: {
                 VStack(spacing: 16) {
                     HStack(spacing: 20) {
-                        Artwork(url: model.api!.image(album.tracks[0]), aspect: 1, symbol: "music.note").frame(width: cardWidth)
+                        Artwork(url: model.image(album.tracks[0]), aspect: 1, symbol: "music.note").frame(width: cardWidth)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(album.title).font(.title2.bold()).foregroundStyle(Color.primary)
                             NavigationLink(value: model.music?.artists.first { $0.name == album.artist }) {

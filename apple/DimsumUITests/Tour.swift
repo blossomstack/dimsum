@@ -76,6 +76,19 @@ final class Tour: XCTestCase {
         field.typeText("night")
         XCTAssertTrue(app.staticTexts["Shows"].waitForExistence(timeout: 10))
         shot("10-search")
+
+        // Changing server with screens and music still loaded used to crash.
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
+        tap(app.tabBars.buttons["Listen"], "Listen tab")
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Quiet Hours'")).firstMatch, "album")
+        tap(app.buttons["Play"].firstMatch, "Play album")
+        tap(app.tabBars.buttons["Settings"], "Settings tab")
+        tap(app.buttons["Change server"], "Change server")
+        XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Dimsum'")).firstMatch.waitForExistence(timeout: 15), "found server")
+        shot("12-change-server")
     }
 
     /// Plays the last episode of season 1 through; the first of season 2 should follow.

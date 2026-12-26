@@ -18,7 +18,7 @@ struct ItemDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Artwork(url: model.api!.image(item))
+                Artwork(url: model.image(item))
                     .overlay(alignment: .bottom) { ProgressStripe(item: item) }
                 VStack(alignment: .leading, spacing: 4) {
                     if item.kind == "episode", let show = item.show {
@@ -40,7 +40,7 @@ struct ItemDetailView: View {
                         Text("Next Episode").font(.headline)
                         NavigationLink(value: next) {
                             HStack(spacing: 12) {
-                                Artwork(url: model.api!.image(next)).frame(width: cardWidth * 0.8)
+                                Artwork(url: model.image(next)).frame(width: cardWidth * 0.8)
                                 VStack(alignment: .leading) {
                                     Text(next.title).font(.subheadline.bold()).lineLimit(2)
                                     Text(next.subtitle ?? "").font(.caption).foregroundStyle(.secondary)
