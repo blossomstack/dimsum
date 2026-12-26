@@ -25,7 +25,7 @@ use tower_http::trace::TraceLayer;
 #[command(version)]
 struct Args {
     /// Path to the TOML config file.
-    #[arg(long, short, env = "DIMSUM_CONFIG", default_value = "dimsum.toml")]
+    #[arg(long, short, env = "DIMSUM_CONFIG", default_value = "dimsum.json")]
     config: PathBuf,
 }
 
@@ -44,6 +44,13 @@ async fn main() -> Result<()> {
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
     let app = Arc::new(api::App { config, db, hls, scanning: Default::default(), throttle: Default::default() });
 
+    // Files are described by newer rules than the catalog was built with: redo it from what's stored.
+    const CATALOG: i64 = 2;
+    if app.db.catalog_version()? < CATALOG {
+        let n = scan::redescribe(&app.db, &app.config.libraries)?;
+        app.db.set_catalog_version(CATALOG)?;
+        tracing::info!(items = n, "re-described the catalog");
+    }
     let scanner = app.clone();
     tokio::spawn(async move { api::rescan(&scanner).await });
     let reaper = app.clone();

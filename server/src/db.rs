@@ -36,11 +36,11 @@ CREATE TABLE IF NOT EXISTS viewers (
     secret TEXT,                 -- argon2 hash of the owner's password or a viewer's PIN
     owner INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS viewer_folders (
+DROP TABLE IF EXISTS viewer_folders; -- replaced by whole registered folders
+CREATE TABLE IF NOT EXISTS viewer_libraries (
     viewer_id INTEGER NOT NULL,
-    library TEXT NOT NULL,
-    path TEXT NOT NULL,          -- relative to the library, '' for all of it
-    PRIMARY KEY (viewer_id, library, path)
+    library TEXT NOT NULL,       -- a registered folder's name
+    PRIMARY KEY (viewer_id, library)
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,      -- sha256 of the token the device holds
@@ -281,6 +281,16 @@ impl Db {
         Ok(rows.filter_map(|r| r.ok()).filter(|it| sees(it)).take(limit).collect())
     }
 
+    /// Bumped when the rules that describe files change, so the catalog is redone once.
+    pub fn catalog_version(&self) -> Result<i64> {
+        Ok(self.conn().query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    pub fn set_catalog_version(&self, v: i64) -> Result<()> {
+        self.conn().execute_batch(&format!("PRAGMA user_version = {v}"))?;
+        Ok(())
+    }
+
     pub fn has_owner(&self) -> Result<bool> {
         Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM viewers WHERE owner = 1)", [], |r| r.get(0))?)
     }
@@ -304,25 +314,23 @@ impl Db {
         else {
             return Ok(None);
         };
-        let mut st = conn.prepare("SELECT library, path FROM viewer_folders WHERE viewer_id = ?1 ORDER BY library, path")?;
-        let folders = st
-            .query_map([id], |r| Ok(Folder { library: r.get(0)?, path: r.get(1)? }))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(Some(Viewer { id, name, secret, owner, folders }))
+        let mut st = conn.prepare("SELECT library FROM viewer_libraries WHERE viewer_id = ?1 ORDER BY library")?;
+        let libraries = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Some(Viewer { id, name, secret, owner, libraries }))
     }
 
-    pub fn create_viewer(&self, name: &str, secret: Option<&str>, owner: bool, folders: &[Folder]) -> Result<i64> {
+    pub fn create_viewer(&self, name: &str, secret: Option<&str>, owner: bool, libraries: &[String]) -> Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("INSERT INTO viewers (name, secret, owner) VALUES (?1, ?2, ?3)", params![name, secret, owner])?;
         let id = tx.last_insert_rowid();
-        set_folders(&tx, id, folders)?;
+        set_libraries(&tx, id, libraries)?;
         tx.commit()?;
         Ok(id)
     }
 
     /// `secret`: None keeps it, Some(None) removes it.
-    pub fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, folders: &[Folder]) -> Result<()> {
+    pub fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, libraries: &[String]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("UPDATE viewers SET name = ?2 WHERE id = ?1", params![id, name])?;
@@ -331,7 +339,7 @@ impl Db {
             // A new PIN or password signs out the devices that used the old one.
             tx.execute("DELETE FROM sessions WHERE viewer_id = ?1", [id])?;
         }
-        set_folders(&tx, id, folders)?;
+        set_libraries(&tx, id, libraries)?;
         tx.commit()?;
         Ok(())
     }
@@ -339,7 +347,7 @@ impl Db {
     pub fn delete_viewer(&self, id: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for table in ["viewers WHERE id", "viewer_folders WHERE viewer_id", "sessions WHERE viewer_id", "watch WHERE viewer_id"] {
+        for table in ["viewers WHERE id", "viewer_libraries WHERE viewer_id", "sessions WHERE viewer_id", "watch WHERE viewer_id"] {
             tx.execute(&format!("DELETE FROM {table} = ?1"), [id])?;
         }
         tx.commit()?;
@@ -384,22 +392,12 @@ impl Db {
     }
 }
 
-fn set_folders(tx: &rusqlite::Transaction, viewer: i64, folders: &[Folder]) -> Result<()> {
-    tx.execute("DELETE FROM viewer_folders WHERE viewer_id = ?1", [viewer])?;
-    for f in folders {
-        tx.execute(
-            "INSERT OR IGNORE INTO viewer_folders (viewer_id, library, path) VALUES (?1, ?2, ?3)",
-            params![viewer, f.library, f.path],
-        )?;
+fn set_libraries(tx: &rusqlite::Transaction, viewer: i64, libraries: &[String]) -> Result<()> {
+    tx.execute("DELETE FROM viewer_libraries WHERE viewer_id = ?1", [viewer])?;
+    for l in libraries {
+        tx.execute("INSERT OR IGNORE INTO viewer_libraries (viewer_id, library) VALUES (?1, ?2)", params![viewer, l])?;
     }
     Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
-pub struct Folder {
-    pub library: String,
-    /// Relative to the library, with `/` between folders; empty for the whole library.
-    pub path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -408,7 +406,8 @@ pub struct Viewer {
     pub name: String,
     pub secret: Option<String>,
     pub owner: bool,
-    pub folders: Vec<Folder>,
+    /// Registered folders this viewer sees; the owner sees all.
+    pub libraries: Vec<String>,
 }
 
 #[cfg(test)]

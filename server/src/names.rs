@@ -20,15 +20,24 @@ pub fn movie(stem: &str) -> (String, Option<i64>) {
     }
 }
 
-/// "Show.Name.S01E02.Pilot" -> (1, 2, "Pilot").
-pub fn episode(stem: &str) -> Option<(i64, i64, String)> {
+/// "Show.Name.S01E02.Pilot" -> (1, 2, "Pilot", Some("Show Name")).
+pub fn episode(stem: &str) -> Option<(i64, i64, String, Option<String>)> {
     let c = EPISODE.captures(stem)?;
     let (s, e) = match (c.get(1), c.get(2)) {
         (Some(s), Some(e)) => (s, e),
         _ => (c.get(3)?, c.get(4)?),
     };
-    let rest = tidy(&stem[c.get(0)?.end()..]);
-    Some((s.as_str().parse().ok()?, e.as_str().parse().ok()?, strip_release_junk(&rest)))
+    let whole = c.get(0)?;
+    let rest = tidy(&stem[whole.end()..]);
+    let show = Some(tidy(&stem[..whole.start()])).filter(|s| !s.is_empty());
+    Some((s.as_str().parse().ok()?, e.as_str().parse().ok()?, strip_release_junk(&rest), show))
+}
+
+static SEASON_FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(season\s*\d+|s\d{1,2}|specials|extras)$").unwrap());
+
+/// "Season 1", "S02", "Specials": folders inside a show, not the show itself.
+pub fn is_season_folder(name: &str) -> bool {
+    SEASON_FOLDER.is_match(name.trim())
 }
 
 fn strip_release_junk(s: &str) -> String {
@@ -61,9 +70,12 @@ mod tests {
 
     #[test]
     fn episodes() {
-        assert_eq!(episode("Show.Name.S01E02.Pilot.1080p.WEB-DL"), Some((1, 2, "Pilot".into())));
-        assert_eq!(episode("Show - s3e10"), Some((3, 10, "".into())));
-        assert_eq!(episode("Show 2x05 The Return"), Some((2, 5, "The Return".into())));
+        assert_eq!(episode("Show.Name.S01E02.Pilot.1080p.WEB-DL"), Some((1, 2, "Pilot".into(), Some("Show Name".into()))));
+        assert_eq!(episode("Show - s3e10"), Some((3, 10, "".into(), Some("Show".into()))));
+        assert_eq!(episode("Show 2x05 The Return"), Some((2, 5, "The Return".into(), Some("Show".into()))));
+        assert_eq!(episode("S01E04"), Some((1, 4, "".into(), None)));
         assert_eq!(episode("Not an episode"), None);
+        assert!(is_season_folder("Season 1") && is_season_folder("s02") && is_season_folder("Specials"));
+        assert!(!is_season_folder("Seasonal Specials") && !is_season_folder("Good Show"));
     }
 }

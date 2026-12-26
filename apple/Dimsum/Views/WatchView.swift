@@ -60,14 +60,14 @@ struct WatchView: View {
                     if libraries.count == 1, let only = libraries.first {
                         VideoGrid(library: only)
                     } else {
-                        Text("Libraries").font(.title2.bold()).padding(.horizontal)
+                        Text("Folders").font(.title2.bold()).padding(.horizontal)
                         VStack(spacing: 0) {
                             ForEach(libraries) { lib in
                                 NavigationLink(value: lib) {
                                     HStack {
-                                        Label(lib.name, systemImage: lib.kind == .shows ? "tv" : "film")
+                                        Label(lib.name, systemImage: "folder")
                                         Spacer()
-                                        Text("\(lib.count)").foregroundStyle(.secondary)
+                                        Text("\(lib.videos)").foregroundStyle(.secondary)
                                         Image(systemName: "chevron.right").foregroundStyle(.tertiary)
                                     }
                                     .padding()
@@ -112,17 +112,16 @@ struct VideoGrid: View {
 
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: cardWidth), spacing: gridSpacing)], spacing: gridSpacing) {
-            if library.kind == .shows {
-                ForEach(shows, id: \.name) { show in
-                    NavigationLink(value: ShowRef(library: library.name, name: show.name)) {
-                        let left = show.episodes.filter { !$0.watched }.count
-                        VideoCard(item: show.episodes[0], title: show.name,
-                                  subtitle: left == 0 ? "All watched" : "\(left) of \(show.episodes.count) to watch")
+            ForEach(cards, id: \.id) { card in
+                switch card {
+                case .show(let name, let episodes):
+                    NavigationLink(value: ShowRef(library: library.name, name: name)) {
+                        let left = episodes.filter { !$0.watched }.count
+                        VideoCard(item: episodes[0], title: name,
+                                  subtitle: left == 0 ? "All watched" : "\(left) of \(episodes.count) to watch")
                     }
                     .cardButtonStyle()
-                }
-            } else {
-                ForEach(items) { item in
+                case .film(let item):
                     NavigationLink(value: item) { VideoCard(item: item, title: item.title, subtitle: item.subtitle) }
                         .cardButtonStyle()
                 }
@@ -131,15 +130,37 @@ struct VideoGrid: View {
         .padding(.horizontal)
         .overlay {
             if loading { ProgressView() }
-            else if items.isEmpty { Text("Nothing here yet").foregroundStyle(.secondary).padding(.top, 80) }
+            else if cards.isEmpty { Text("Nothing here yet").foregroundStyle(.secondary).padding(.top, 80) }
         }
         .task(id: model.progressVersion) { await load() }
     }
 
-    private var shows: [(name: String, episodes: [Item])] {
-        Dictionary(grouping: items, by: { $0.show ?? "Other" })
-            .map { (name: $0.key, episodes: $0.value) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    enum Card {
+        case show(String, [Item])
+        case film(Item)
+
+        var id: String {
+            switch self {
+            case .show(let name, _): "show:" + name
+            case .film(let item): "film:\(item.id)"
+            }
+        }
+
+        var sortName: String {
+            switch self {
+            case .show(let name, _): name
+            case .film(let item): item.title
+            }
+        }
+    }
+
+    /// Films, and one card per show, in a single alphabetical grid: a folder can hold both.
+    private var cards: [Card] {
+        let videos = items.filter(\.isVideo)
+        let shows = Dictionary(grouping: videos.filter { $0.kind == "episode" }, by: { $0.show ?? "Unknown show" })
+            .map { Card.show($0.key, $0.value) }
+        let films = videos.filter { $0.kind != "episode" }.map(Card.film)
+        return (shows + films).sorted { $0.sortName.localizedStandardCompare($1.sortName) == .orderedAscending }
     }
 
     private func load() async {

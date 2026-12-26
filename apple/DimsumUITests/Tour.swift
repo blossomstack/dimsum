@@ -107,10 +107,20 @@ final class Tour: XCTestCase {
 }
 
 extension XCUIApplication {
-    /// Past the viewer picker as the owner, unless this device is already signed in.
+    /// Signed in as the owner, switching viewer if someone else is.
     func signInAsOwner() {
         let picker = staticTexts["Who's watching?"]
-        guard picker.waitForExistence(timeout: 8) else { return }
+        let tabs = tabBars.firstMatch
+        for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
+        if !picker.exists {
+            tabs.buttons["Settings"].tap()
+            if staticTexts["Owner"].waitForExistence(timeout: 3) {
+                tabs.buttons.firstMatch.tap()
+                return
+            }
+            buttons["Switch Viewer"].tap()
+            XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        }
         buttons.matching(NSPredicate(format: "label CONTAINS 'Owner'")).firstMatch.tap()
         let field = secureTextFields["Owner code"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))

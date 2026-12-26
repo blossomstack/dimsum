@@ -13,7 +13,7 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends ffmpeg mesa-va-drivers vainfo ca-certificates $extra; \
     rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/dimsum /usr/local/bin/dimsum
-ENV DIMSUM_CONFIG=/config/dimsum.toml
+ENV DIMSUM_CONFIG=/config/dimsum.json
 EXPOSE 8096
 VOLUME ["/config", "/data"]
 CMD ["dimsum"]

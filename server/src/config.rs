@@ -18,7 +18,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub ffmpeg: Ffmpeg,
-    #[serde(default, rename = "library")]
+    /// The registered folders. What's in them (films, episodes, music) is worked out per file.
+    #[serde(default)]
     pub libraries: Vec<Library>,
 }
 
@@ -47,19 +48,10 @@ impl Default for Ffmpeg {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LibraryKind {
-    Movies,
-    Shows,
-    Music,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Library {
     pub name: String,
-    pub kind: LibraryKind,
     pub path: PathBuf,
 }
 
@@ -92,7 +84,7 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
         let config: Config =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         let mut names = std::collections::HashSet::new();
         for lib in &config.libraries {
             anyhow::ensure!(names.insert(&lib.name), "duplicate library name {:?}", lib.name);
@@ -107,9 +99,9 @@ mod tests {
 
     #[test]
     fn parses_example() {
-        let c: Config = toml::from_str(include_str!("../../dimsum.example.toml")).unwrap();
-        assert_eq!(c.libraries.len(), 3);
-        assert_eq!(c.libraries[2].kind, LibraryKind::Music);
+        let c: Config = serde_json::from_str(include_str!("../../dimsum.example.json")).unwrap();
+        assert_eq!(c.libraries.len(), 2);
+        assert_eq!(c.libraries[1].name, "Music");
         assert_eq!(c.ffmpeg.hwaccel, "auto");
     }
 }

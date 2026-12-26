@@ -1,10 +1,10 @@
 import Foundation
 
 struct Library: Decodable, Identifiable, Hashable {
-    enum Kind: String, Decodable { case movies, shows, music }
     let name: String
-    let kind: Kind
-    let count: Int
+    /// Films and episodes in it.
+    let videos: Int
+    let tracks: Int
     var id: String { name }
 }
 
@@ -79,13 +79,8 @@ struct Viewer: Codable, Identifiable, Hashable {
     let owner: Bool
     /// Signing in asks for a PIN (or the owner's code).
     let locked: Bool
-    var folders: [Folder]?
-}
-
-struct Folder: Codable, Hashable {
-    let library: String
-    /// Inside the library, folders joined with "/"; empty for all of it.
-    let path: String
+    /// Registered folders this viewer sees; only in the owner's editor.
+    var libraries: [String]?
 }
 
 struct SignedIn: Decodable {
@@ -188,7 +183,7 @@ struct API {
         let name: String
         /// nil keeps the PIN; "" removes it. For the owner, a new code.
         let pin: String?
-        let folders: [Folder]
+        let libraries: [String]
     }
 
     func createViewer(_ change: ViewerChange) async throws -> Viewer {
@@ -205,12 +200,6 @@ struct API {
         _ = try await send(request)
     }
 
-    /// Folders directly inside `path` of a library.
-    func folders(in library: String, path: String) async throws -> [String] {
-        var parts = URLComponents()
-        parts.queryItems = [URLQueryItem(name: "path", value: path)]
-        return try await get("/api/libraries/\(escape(library))/folders?\(parts.percentEncodedQuery ?? "")")
-    }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
         try JSONDecoder().decode(T.self, from: await send(URLRequest(url: url(path))))

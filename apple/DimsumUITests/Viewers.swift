@@ -1,6 +1,6 @@
 import XCTest
 
-/// The owner limits a viewer to one show; that viewer sees only it.
+/// The owner lets a viewer see one registered folder; that viewer sees only it.
 final class Viewers: XCTestCase {
     private let app = XCUIApplication()
 
@@ -12,7 +12,8 @@ final class Viewers: XCTestCase {
     }
 
     private func tap(_ e: XCUIElement, _ what: String) {
-        XCTAssertTrue(e.waitForExistence(timeout: 10), "missing \(what)")
+        if !e.waitForExistence(timeout: 10) { shot("fail-\(what)") }
+        XCTAssertTrue(e.exists, "missing \(what)")
         e.tap()
     }
 
@@ -26,7 +27,7 @@ final class Viewers: XCTestCase {
         XCTAssertTrue(app.staticTexts[landmark].waitForExistence(timeout: 3) || app.buttons[landmark].exists, "back to \(landmark)")
     }
 
-    func testOwnerLimitsAViewerToOneShow() {
+    func testOwnerLimitsAViewerToOneFolder() {
         continueAfterFailure = false
         app.launchArguments = ["-server", ProcessInfo.processInfo.environment["DIMSUM_TEST_SERVER"] ?? "http://localhost:18096"]
         app.launch()
@@ -38,16 +39,8 @@ final class Viewers: XCTestCase {
         let name = app.textFields["Name"]
         tap(name, "name field")
         name.typeText("Kid")
-        tap(app.buttons["Choose Folders"], "Choose Folders")
-        tap(app.buttons["Shows"], "Shows library")
-        tap(app.buttons["Night Garden"], "Night Garden folder")
-        shot("v1-folder-picker")
-        tap(app.buttons["All of this folder"], "All of this folder")
-        back(to: "Libraries")
-        back(to: "Choose Folders")
-        let listed = app.staticTexts["Shows › Night Garden"].waitForExistence(timeout: 5)
+        tap(app.buttons["Shows"], "Shows folder")
         shot("v2-new-viewer")
-        XCTAssertTrue(listed, "folder listed")
         tap(app.buttons["Save"], "Save")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Kid'")).firstMatch.waitForExistence(timeout: 10))
         shot("v3-viewers")

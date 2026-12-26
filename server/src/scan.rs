@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::Result;
 use walkdir::WalkDir;
 
-use crate::config::{Library, LibraryKind};
+use crate::config::Library;
 use crate::db::{Db, Item};
 use crate::names;
 use crate::probe::{self, MediaInfo};
@@ -22,7 +22,6 @@ pub struct Summary {
 }
 
 pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
-    let wanted = if lib.kind == LibraryKind::Music { AUDIO_EXT } else { VIDEO_EXT };
     let mut known = db.stamps(&lib.name)?;
     let mut summary = Summary::default();
 
@@ -34,7 +33,7 @@ pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter(|e| {
             e.path().extension().and_then(|x| x.to_str())
-                .is_some_and(|x| wanted.contains(&x.to_lowercase().as_str()))
+                .is_some_and(|x| kind_of_extension(x).is_some())
         })
         .collect();
 
@@ -70,12 +69,30 @@ pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
     Ok(summary)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Media {
+    Video,
+    Audio,
+}
+
+fn kind_of_extension(ext: &str) -> Option<Media> {
+    let ext = ext.to_lowercase();
+    if VIDEO_EXT.contains(&ext.as_str()) {
+        Some(Media::Video)
+    } else if AUDIO_EXT.contains(&ext.as_str()) {
+        Some(Media::Audio)
+    } else {
+        None
+    }
+}
+
 /// Catalog fields for one file: tags first, then the file and folder names.
+/// Any folder can hold anything: audio is a track, a video named like `S01E02`
+/// is an episode, any other video a film.
 pub fn describe(lib: &Library, path: &Path, info: MediaInfo) -> Item {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let tag = |k: &str| info.tags.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let number = |k: &str| tag(k).and_then(|v| v.split('/').next()?.trim().parse::<i64>().ok());
-    // The first folder under the library root names a show; parents name albums and artists.
     let rel = path.strip_prefix(&lib.path).unwrap_or(path);
     let dirs: Vec<String> = rel.parent().map(|p| p.iter().map(|c| c.to_string_lossy().into_owned()).collect()).unwrap_or_default();
 
@@ -85,64 +102,103 @@ pub fn describe(lib: &Library, path: &Path, info: MediaInfo) -> Item {
         duration: info.duration,
         ..Default::default()
     };
-    match lib.kind {
-        LibraryKind::Movies => {
-            let (title, year) = names::movie(&stem);
-            item.kind = "movie".into();
-            item.title = tag("title").unwrap_or(title);
-            item.year = year.or_else(|| tag("date").and_then(|d| d.get(..4)?.parse().ok()));
-        }
-        LibraryKind::Shows => {
-            item.kind = "episode".into();
-            item.show = Some(dirs.first().cloned().unwrap_or_else(|| names::movie(&stem).0));
-            match names::episode(&stem) {
-                Some((s, e, title)) => {
-                    item.season = Some(s);
-                    item.episode = Some(e);
-                    item.title = if title.is_empty() { format!("Episode {e}") } else { title };
-                }
-                None => item.title = names::movie(&stem).0,
-            }
-        }
-        LibraryKind::Music => {
-            item.kind = "track".into();
-            item.title = tag("title").unwrap_or_else(|| stem.clone());
-            item.artist = tag("album_artist").or_else(|| tag("artist")).or_else(|| dirs.iter().rev().nth(1).cloned());
-            item.album = tag("album").or_else(|| dirs.last().cloned());
-            item.track = number("track");
-            item.disc = number("disc");
-            item.year = tag("date").and_then(|d| d.get(..4)?.parse().ok());
-        }
+    let audio = path.extension().and_then(|x| x.to_str()).and_then(kind_of_extension) == Some(Media::Audio)
+        || (info.video.is_none() && !info.audio.is_empty());
+    if audio {
+        item.kind = "track".into();
+        item.title = tag("title").unwrap_or_else(|| stem.clone());
+        item.artist = tag("album_artist").or_else(|| tag("artist")).or_else(|| dirs.iter().rev().nth(1).cloned());
+        item.album = tag("album").or_else(|| dirs.last().cloned());
+        item.track = number("track");
+        item.disc = number("disc");
+        item.year = tag("date").and_then(|d| d.get(..4)?.parse().ok());
+    } else if let Some((s, e, title, show)) = names::episode(&stem) {
+        item.kind = "episode".into();
+        item.season = Some(s);
+        item.episode = Some(e);
+        item.title = if title.is_empty() { format!("Episode {e}") } else { title };
+        // "Show.Name.S01E02" names the show; a bare "S01E02" leaves it to the folders.
+        item.show = Some(show.filter(|s| !s.is_empty()).or_else(|| show_folder(&dirs)).unwrap_or_else(|| "Unknown show".into()));
+    } else {
+        let (title, year) = names::movie(&stem);
+        item.kind = "movie".into();
+        item.title = tag("title").unwrap_or(title);
+        item.year = year.or_else(|| tag("date").and_then(|d| d.get(..4)?.parse().ok()));
     }
     item.info = info;
     item
 }
 
+/// The nearest folder that isn't a season folder ("Season 2", "S02", "Specials").
+fn show_folder(dirs: &[String]) -> Option<String> {
+    dirs.iter().rev().find(|d| !names::is_season_folder(d)).cloned()
+}
+
+/// Describes every catalogued item again from what's stored, after the rules change.
+pub fn redescribe(db: &Db, libraries: &[Library]) -> Result<usize> {
+    let mut n = 0;
+    for lib in libraries {
+        for old in db.items(0, &lib.name)? {
+            let mut item = describe(lib, Path::new(&old.path), old.info.clone());
+            item.mtime = old.mtime;
+            item.size = old.size;
+            db.upsert(&item)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::{AudioStream, VideoStream};
 
-    fn lib(kind: LibraryKind) -> Library {
-        Library { name: "L".into(), kind, path: "/media".into() }
+    fn lib() -> Library {
+        Library { name: "L".into(), path: "/media".into() }
+    }
+
+    fn video() -> MediaInfo {
+        MediaInfo {
+            video: Some(VideoStream {
+                index: 0, codec: "h264".into(), tag: String::new(), width: 1920, height: 1080,
+                pix_fmt: String::new(), color_transfer: String::new(), dv_profile: None,
+            }),
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn episode_takes_show_from_first_folder() {
-        let it = describe(&lib(LibraryKind::Shows), Path::new("/media/Good Show/Season 1/Good.Show.S01E03.Bad.Day.mkv"), MediaInfo::default());
-        assert_eq!(it.show.as_deref(), Some("Good Show"));
-        assert_eq!((it.season, it.episode), (Some(1), Some(3)));
-        assert_eq!(it.title, "Bad Day");
+    fn episodes_name_their_show_from_the_file_or_the_folders() {
+        let it = describe(&lib(), Path::new("/media/TV/Good Show/Season 1/Good.Show.S01E03.Bad.Day.mkv"), video());
+        assert_eq!((it.kind.as_str(), it.show.as_deref()), ("episode", Some("Good Show")));
+        assert_eq!((it.season, it.episode, it.title.as_str()), (Some(1), Some(3), "Bad Day"));
+
+        let bare = describe(&lib(), Path::new("/media/Other Show/Season 02/S02E01.mkv"), video());
+        assert_eq!((bare.show.as_deref(), bare.title.as_str()), (Some("Other Show"), "Episode 1"));
     }
 
     #[test]
-    fn track_prefers_tags_then_folders() {
+    fn other_videos_are_films_and_audio_is_music_in_the_same_folder() {
+        let film = describe(&lib(), Path::new("/media/Mixed/Blade Runner 2049 (2017).mkv"), video());
+        assert_eq!((film.kind.as_str(), film.title.as_str(), film.year), ("movie", "Blade Runner 2049", Some(2017)));
+
         let mut info = MediaInfo::default();
+        info.audio.push(AudioStream { index: 0, codec: "flac".into(), channels: 2, language: None });
         info.tags.insert("title".into(), "Song".into());
         info.tags.insert("track".into(), "4/12".into());
-        let it = describe(&lib(LibraryKind::Music), Path::new("/media/Artist X/Album Y/04 song.flac"), info);
-        assert_eq!(it.title, "Song");
-        assert_eq!(it.track, Some(4));
-        assert_eq!(it.artist.as_deref(), Some("Artist X"));
-        assert_eq!(it.album.as_deref(), Some("Album Y"));
+        let it = describe(&lib(), Path::new("/media/Mixed/Artist X/Album Y/04 song.flac"), info);
+        assert_eq!((it.kind.as_str(), it.title.as_str(), it.track), ("track", "Song", Some(4)));
+        assert_eq!((it.artist.as_deref(), it.album.as_deref()), (Some("Artist X"), Some("Album Y")));
+    }
+
+    #[test]
+    fn redescribe_reclassifies_and_keeps_ids() {
+        let db = Db::memory();
+        db.upsert(&Item { library: "L".into(), kind: "movie".into(), path: "/media/Show/Show.S01E02.mkv".into(), title: "Show S01E02".into(), info: video(), ..Default::default() }).unwrap();
+        let id = db.items(0, "L").unwrap()[0].id;
+        assert_eq!(redescribe(&db, &[lib()]).unwrap(), 1);
+        let it = db.item(0, id).unwrap().unwrap();
+        assert_eq!((it.kind.as_str(), it.show.as_deref(), it.episode), ("episode", Some("Show"), Some(2)));
     }
 }

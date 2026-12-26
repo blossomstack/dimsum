@@ -242,7 +242,7 @@ struct ManageViewersView: View {
     }
 }
 
-/// Name, PIN and folders of a viewer; for the owner, name and code.
+/// Name, PIN and the registered folders of a viewer; for the owner, name and code.
 struct ViewerEditor: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -251,7 +251,7 @@ struct ViewerEditor: View {
     @State private var name = ""
     @State private var usePin = false
     @State private var pin = ""
-    @State private var folders: [Folder] = []
+    @State private var libraries: Set<String> = []
     @State private var loaded = false
     @State private var busy = false
     @State private var error: String?
@@ -279,23 +279,23 @@ struct ViewerEditor: View {
                     Text("Without a PIN, anyone with the app can pick this viewer.")
                 }
                 Section {
-                    if folders.isEmpty {
-                        Text("Nothing yet").foregroundStyle(.secondary)
-                    }
-                    ForEach(folders, id: \.self) { f in
-                        Label(f.path.isEmpty ? "All of \(f.library)" : "\(f.library) › \(f.path.replacingOccurrences(of: "/", with: " › "))",
-                              systemImage: f.path.isEmpty ? "square.stack" : "folder")
-                    }
-                    .onDelete { folders.remove(atOffsets: $0) }
-                    NavigationLink {
-                        LibraryPicker(selected: $folders)
-                    } label: {
-                        Label("Choose Folders", systemImage: "plus.circle")
+                    ForEach(model.libraries) { lib in
+                        Button {
+                            if libraries.contains(lib.name) { libraries.remove(lib.name) } else { libraries.insert(lib.name) }
+                        } label: {
+                            HStack {
+                                Label(lib.name, systemImage: "folder")
+                                    .foregroundStyle(Color.primary)
+                                Spacer()
+                                if libraries.contains(lib.name) { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                            }
+                            .contentShape(Rectangle())
+                        }
                     }
                 } header: {
                     Text("Can see")
                 } footer: {
-                    Text("Everything inside these folders, and nothing else.")
+                    Text("Everything in the ticked folders, and nothing else.")
                 }
             }
             if let error { Text(error).foregroundStyle(.red) }
@@ -331,7 +331,7 @@ struct ViewerEditor: View {
         name = viewer.name
         usePin = viewer.locked
         if let api = model.api, let full = try? await api.viewer(viewer.id) {
-            folders = full.folders ?? []
+            libraries = Set(full.libraries ?? [])
         }
     }
 
@@ -348,7 +348,9 @@ struct ViewerEditor: View {
             error = "Type a PIN, or turn off Require a PIN."
             return
         }
-        let change = API.ViewerChange(name: name.trimmingCharacters(in: .whitespaces), pin: pinChange, folders: folders)
+        // Kept in the server's order, so it reads the same everywhere.
+        let ordered = model.libraries.map(\.name).filter(libraries.contains)
+        let change = API.ViewerChange(name: name.trimmingCharacters(in: .whitespaces), pin: pinChange, libraries: ordered)
         busy = true
         defer { busy = false }
         do {
@@ -368,88 +370,5 @@ struct ViewerEditor: View {
             saved()
             dismiss()
         } catch { self.error = error.localizedDescription }
-    }
-}
-
-/// Libraries, then the folders inside them, to add to a viewer.
-struct LibraryPicker: View {
-    @Environment(AppModel.self) private var model
-    @Binding var selected: [Folder]
-
-    var body: some View {
-        List(model.libraries) { lib in
-            NavigationLink {
-                FolderPicker(library: lib.name, path: "", selected: $selected)
-            } label: {
-                Label(lib.name, systemImage: lib.kind == .music ? "music.note" : (lib.kind == .shows ? "tv" : "film"))
-            }
-        }
-        .navigationTitle("Libraries")
-    }
-}
-
-struct FolderPicker: View {
-    @Environment(AppModel.self) private var model
-    let library: String
-    let path: String
-    @Binding var selected: [Folder]
-    @State private var children: [String]?
-    @State private var error: String?
-
-    private var here: Folder { Folder(library: library, path: path) }
-
-    /// Already covered by this folder or one above it.
-    private func covered(_ f: Folder) -> Bool {
-        selected.contains { s in s.library == f.library && (s.path.isEmpty || f.path == s.path || f.path.hasPrefix(s.path + "/")) }
-    }
-
-    var body: some View {
-        List {
-            Section {
-                Button {
-                    if selected.contains(here) { selected.removeAll { $0 == here } }
-                    else {
-                        // A folder replaces any already chosen inside it.
-                        selected.removeAll { $0.library == library && (path.isEmpty || $0.path.hasPrefix(path + "/")) }
-                        selected.append(here)
-                    }
-                } label: {
-                    HStack {
-                        Text(path.isEmpty ? "All of \(library)" : "All of this folder")
-                        Spacer()
-                        if selected.contains(here) { Image(systemName: "checkmark").foregroundStyle(.tint) }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .disabled(covered(here) && !selected.contains(here))
-            }
-            Section("Folders") {
-                if let children {
-                    if children.isEmpty { Text("No folders inside").foregroundStyle(.secondary) }
-                    ForEach(children, id: \.self) { name in
-                        let sub = path.isEmpty ? name : "\(path)/\(name)"
-                        NavigationLink {
-                            FolderPicker(library: library, path: sub, selected: $selected)
-                        } label: {
-                            HStack {
-                                Label(name, systemImage: "folder")
-                                Spacer()
-                                if covered(Folder(library: library, path: sub)) { Image(systemName: "checkmark").foregroundStyle(.tint) }
-                            }
-                        }
-                    }
-                } else if let error {
-                    Text(error).foregroundStyle(.red)
-                } else {
-                    ProgressView()
-                }
-            }
-        }
-        .navigationTitle(path.isEmpty ? library : String(path.split(separator: "/").last ?? ""))
-        .task {
-            guard children == nil, let api = model.api else { return }
-            do { children = try await api.folders(in: library, path: path) }
-            catch { self.error = error.localizedDescription }
-        }
     }
 }

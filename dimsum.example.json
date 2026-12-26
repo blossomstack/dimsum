@@ -1,0 +1,13 @@
+{
+  "listen": "0.0.0.0:8096",
+  "name": "Dimsum",
+  "data_dir": "/data",
+  "ffmpeg": {
+    "hwaccel": "auto",
+    "vaapi_device": "/dev/dri/renderD128"
+  },
+  "libraries": [
+    { "name": "Videos", "path": "/media/videos" },
+    { "name": "Music", "path": "/media/music" }
+  ]
+}
