@@ -21,7 +21,7 @@ struct ConnectView: View {
                         if discovery.searching { ProgressView() }
                     }
                     if discovery.servers.isEmpty {
-                        Text(discovery.searching ? "Looking for servers…" : "None found. Is this phone on the same Wi-Fi as the server?")
+                        Text(discovery.searching ? "Looking for servers…" : "None found. Is this device on the same network as the server?")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(discovery.servers) { server in
@@ -32,10 +32,15 @@ struct ConnectView: View {
                                 Spacer()
                                 if checking == server.url.absoluteString { ProgressView() } else { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
                             }
+                            #if !os(tvOS)
                             .padding()
                             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+                            #endif
                         }
+                        #if !os(tvOS)
+                        // tvOS keeps its own button, which shows which row has focus.
                         .buttonStyle(.plain)
+                        #endif
                     }
                 }
 
@@ -62,12 +67,18 @@ struct ConnectView: View {
                 if let error { Text(error).foregroundStyle(.red).multilineTextAlignment(.center) }
             }
             .padding()
-            .frame(maxWidth: 520)
+            .frame(maxWidth: Self.width)
             .frame(maxWidth: .infinity)
         }
         .onAppear { discovery.start() }
         .onDisappear { discovery.stop() }
     }
+
+    #if os(tvOS)
+    private static let width: CGFloat = 800
+    #else
+    private static let width: CGFloat = 520
+    #endif
 
     private func connect(_ server: Discovery.Server) async {
         checking = server.url.absoluteString

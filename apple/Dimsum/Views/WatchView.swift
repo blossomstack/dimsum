@@ -19,6 +19,17 @@ extension View {
     }
 }
 
+extension View {
+    /// Rows that are buttons: tvOS keeps its own button, which shows focus; iOS draws them flat.
+    @ViewBuilder func rowButtonStyle() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        buttonStyle(.plain)
+        #endif
+    }
+}
+
 struct ShowRef: Hashable {
     let library: String
     let name: String
@@ -73,8 +84,10 @@ struct WatchView: View {
                                     .padding()
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .rowButtonStyle()
+                                #if !os(tvOS)
                                 Divider().padding(.leading)
+                                #endif
                             }
                         }
                     }

@@ -101,7 +101,7 @@ struct SettingsView: View {
                 Section("Watching as") {
                     if let viewer = model.viewer {
                         HStack(spacing: 12) {
-                            ViewerBadge(viewer: viewer, size: 36).frame(width: 44)
+                            ViewerBadge(viewer: viewer, size: rowBadge, named: false)
                             Text(viewer.name)
                         }
                         if viewer.owner {
