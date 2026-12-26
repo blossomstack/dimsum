@@ -38,6 +38,7 @@ pub struct Session {
     path: PathBuf,
     plan: HlsPlan,
     video_index: Option<u32>,
+    audio_codec: Option<String>,
     /// Start of each segment, then the end of the last one.
     bounds: Vec<f64>,
     video_range: &'static str,
@@ -96,11 +97,13 @@ impl Hls {
         };
         let dir = self.root.join(&id);
         std::fs::create_dir_all(&dir)?;
+        let audio_codec = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i)).map(|a| a.codec.clone());
         let session = Arc::new(Session {
             id: id.clone(),
             path: PathBuf::from(&item.path),
             plan,
             video_index: video.map(|v| v.index),
+            audio_codec,
             bounds,
             video_range,
             bandwidth,
@@ -317,7 +320,13 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
         None => {}
     }
     match s.plan.audio.map(|(_, m)| m) {
-        Some(AudioMode::Copy) => a.extend(["-c:a", "copy"].map(String::from)),
+        Some(AudioMode::Copy) => {
+            a.extend(["-c:a", "copy"].map(String::from));
+            // AAC from MPEG-TS carries ADTS headers, which MP4 can't hold.
+            if s.audio_codec.as_deref() == Some("aac") {
+                a.extend(["-bsf:a", "aac_adtstoasc"].map(String::from));
+            }
+        }
         Some(AudioMode::Aac) => a.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"].map(String::from)),
         // E-AC-3 tops out at 5.1.
         Some(AudioMode::Eac3) => a.extend(["-c:a", "eac3", "-b:a", "640k", "-ac", "6"].map(String::from)),
@@ -373,5 +382,30 @@ mod tests {
         assert_eq!(keyframe_bounds(&[0.04, 2.0], 3.0), vec![0.0, 2.0, 3.0]);
         assert_eq!(fixed_bounds(13.0, 6.0), vec![0.0, 6.0, 12.0, 13.0]);
         assert_eq!(fixed_bounds(12.0, 6.0), vec![0.0, 6.0, 12.0]);
+    }
+
+    /// AAC copied from MPEG-TS, starting mid-file: the case that failed on a real library.
+    #[tokio::test]
+    async fn copies_ts_aac_from_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.ts");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=20", "-f", "lavfi", "-i", "sine=d=20",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-c:a", "aac"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let info = crate::probe::probe("ffprobe", &src).await.unwrap();
+        let keyframes = crate::probe::keyframes("ffprobe", &src).await.unwrap();
+        let item = Item { id: 1, path: src.to_string_lossy().into(), duration: info.duration, info: info.clone(), ..Default::default() };
+        let crate::playback::Plan::Hls(plan) = crate::playback::plan(&info, &Default::default()) else { panic!("expected HLS") };
+        assert_eq!(plan.audio.map(|(_, m)| m), Some(AudioMode::Copy));
+
+        let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
+        let s = hls.session(&item, plan, Some(&keyframes)).unwrap();
+        let last = s.segments() - 2;
+        hls.file(&s, Some(last)).await.unwrap();
+        hls.file(&s, None).await.unwrap();
     }
 }
