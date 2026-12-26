@@ -7,8 +7,8 @@ use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use serde::Serialize;
+use axum::routing::{get, post, put};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -19,6 +19,7 @@ use crate::db::{Db, Item};
 use crate::hls::{self, Hls};
 use crate::playback::{self, Plan, VideoMode};
 use crate::probe;
+use crate::subs;
 
 pub struct App {
     pub config: Config,
@@ -41,6 +42,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/file", get(file))
         .route("/api/items/{id}/audio.m4a", get(audio))
         .route("/api/items/{id}/image", get(image))
+        .route("/api/items/{id}/progress", put(progress))
+        .route("/api/items/{id}/subtitles", get(subtitles))
+        .route("/api/items/{id}/subtitles/{sub}", get(subtitle))
+        .route("/api/continue", get(continue_watching))
+        .route("/api/search", get(search))
         .route("/api/hls/{session}/{file}", get(hls_file))
         .with_state(app)
 }
@@ -153,6 +159,71 @@ async fn keyframes(app: &App, it: &Item) -> Result<Vec<f64>> {
     Ok(k)
 }
 
+#[derive(Deserialize)]
+struct ProgressIn {
+    /// Seconds into the item; near the end marks it watched.
+    position: Option<f64>,
+    /// Set explicitly, which also clears the position.
+    watched: Option<bool>,
+}
+
+async fn progress(State(app): Shared, Path(id): Path<i64>, Json(body): Json<ProgressIn>) -> Result<Json<Item>> {
+    let it = load(&app, id)?;
+    match (body.watched, body.position) {
+        (Some(w), _) => app.db.set_watched(id, w)?,
+        (None, Some(p)) => app.db.set_progress(id, p, it.duration)?,
+        (None, None) => return Err(Error(StatusCode::BAD_REQUEST, "send position or watched".into())),
+    }
+    Ok(Json(load(&app, id)?))
+}
+
+async fn continue_watching(State(app): Shared) -> Result<Json<Vec<Item>>> {
+    Ok(Json(app.db.continue_watching(20)?))
+}
+
+#[derive(Deserialize)]
+struct SearchIn {
+    q: String,
+}
+
+async fn search(State(app): Shared, Query(q): Query<SearchIn>) -> Result<Json<Vec<Item>>> {
+    let q = q.q.trim();
+    if q.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    Ok(Json(app.db.search(q, 100)?))
+}
+
+async fn subtitles(State(app): Shared, Path(id): Path<i64>) -> Result<Json<Vec<subs::Subtitle>>> {
+    let it = load(&app, id)?;
+    if it.info.video.is_none() {
+        return Ok(Json(Vec::new()));
+    }
+    Ok(Json(subs::list(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path)).await?))
+}
+
+async fn subtitle(State(app): Shared, Path((id, sub)): Path<(i64, String)>) -> Result<Response> {
+    let it = load(&app, id)?;
+    let sub = sub.strip_suffix(".vtt").unwrap_or(&sub);
+    if !(sub.len() > 1 && sub[1..].bytes().all(|b| b.is_ascii_digit()) && matches!(&sub[..1], "e" | "x")) {
+        return Err(not_found("subtitle"));
+    }
+    let video = std::path::Path::new(&it.path);
+    let body = if sub.starts_with('e') {
+        let dest = cache_dir(&app, "subtitles")?.join(format!("{id}-{}-{sub}.vtt", it.mtime));
+        subs::vtt(&app.config.ffmpeg.ffmpeg, video, sub, &dest).await?;
+        std::fs::read(dest)?
+    } else {
+        // Files beside the video can change or shift position, so never cached.
+        let tmp = tempfile_in(&cache_dir(&app, "subtitles")?)?;
+        subs::vtt(&app.config.ffmpeg.ffmpeg, video, sub, &tmp).await?;
+        let body = std::fs::read(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        body
+    };
+    Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body).into_response())
+}
+
 async fn serve(path: PathBuf, req: Request) -> Result<Response> {
     Ok(ServeFile::new(path).oneshot(req).await?.map(Body::new))
 }
@@ -179,6 +250,12 @@ async fn image(State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<
         }
     };
     serve(path, req).await
+}
+
+fn tempfile_in(dir: &std::path::Path) -> Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(dir.join(format!("tmp-{}-{n}.vtt", std::process::id())))
 }
 
 fn cache_dir(app: &App, name: &str) -> Result<PathBuf> {

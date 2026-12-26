@@ -8,6 +8,12 @@ use serde::Deserialize;
 pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Shown in apps that find the server on the local network.
+    #[serde(default = "default_name")]
+    pub name: String,
+    /// Announce the server on the local network (Bonjour).
+    #[serde(default = "default_true")]
+    pub announce: bool,
     /// Catalog database and the transcode cache live here.
     pub data_dir: PathBuf,
     #[serde(default)]
@@ -55,6 +61,14 @@ pub struct Library {
     pub name: String,
     pub kind: LibraryKind,
     pub path: PathBuf,
+}
+
+fn default_name() -> String {
+    "Dimsum".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_listen() -> String {

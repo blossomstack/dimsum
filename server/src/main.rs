@@ -1,6 +1,7 @@
 mod api;
 mod art;
 mod config;
+mod discover;
 mod db;
 mod encoder;
 mod hls;
@@ -8,6 +9,7 @@ mod names;
 mod playback;
 mod probe;
 mod scan;
+mod subs;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,6 +55,16 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&app.config.listen).await?;
     tracing::info!("listening on {}", app.config.listen);
+    let _announced = match discover::port(&app.config.listen).filter(|_| app.config.announce) {
+        Some(port) => match discover::announce(&app.config.name, port) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!("not announcing on the local network: {e:#}");
+                None
+            }
+        },
+        None => None,
+    };
     axum::serve(listener, api::router(app).layer(TraceLayer::new_for_http()))
         .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
         .await?;

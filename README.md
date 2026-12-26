@@ -41,11 +41,15 @@ Or build and run the binary (needs `ffmpeg` and `ffprobe` on `PATH`):
 cd server && cargo run --release -- --config ../dimsum.example.toml
 ```
 
+Apps find the server on the local network by itself (Bonjour, `_dimsum._tcp`). That needs the container on the host's network, as in the example compose file; with port mapping instead, type the address in the app.
+
 ### Library layout
 
 - **Movies**: any folder layout; titles and years come from file names like `Blade Runner 2049 (2017).mkv`.
 - **Shows**: `Show Name/…/Show.Name.S01E02.Title.mkv`; the first folder under the library is the show.
 - **Music**: tags first (artist, album, track), else `Artist/Album/track.flac`.
+
+Subtitles: text ones inside the file, or `.srt`, `.vtt` and `.ass` files named like the video (`Film.srt`, `Film.en.srt`, `Film.en.forced.srt`). Picture subtitles (PGS, VobSub) aren't supported.
 
 Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to the file; otherwise embedded cover art or a frame from the video.
 
@@ -58,6 +62,11 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 | `GET /api/items/{id}` | one item with its media details |
 | `GET /api/items/{id}/play?max_height=&max_bitrate=&audio=` | `{mode, url}` to hand to the player |
 | `GET /api/items/{id}/image` | poster, cover or a video frame |
+| `PUT /api/items/{id}/progress` | `{"position": s}` saves where playback stopped (near the end marks it watched); `{"watched": bool}` sets it |
+| `GET /api/items/{id}/subtitles` | text subtitles inside the file and beside it (`Film.en.srt`) |
+| `GET /api/items/{id}/subtitles/{id}.vtt` | one of them as WebVTT |
+| `GET /api/continue` | videos stopped part-way, and the next episode of shows in progress |
+| `GET /api/search?q=` | items whose title, show, artist or album contains `q` |
 | `POST /api/scan` | rescan all libraries |
 
 Remote access is up to you (Tailscale, a reverse proxy, ...). There is no sign-in yet, so don't expose the server to the internet.
