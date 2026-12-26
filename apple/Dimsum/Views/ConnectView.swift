@@ -8,7 +8,7 @@ struct ConnectView: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            Image(systemName: "play.square.stack").font(.system(size: 64)).foregroundStyle(.tint)
+            Image("Logo").resizable().frame(width: 96, height: 96).clipShape(.rect(cornerRadius: 22))
             Text("Connect to your Dimsum server").font(.title2.bold())
             TextField("Server address, e.g. 192.168.1.20:8096", text: $address)
                 .textContentType(.URL)
