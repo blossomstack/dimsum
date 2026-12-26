@@ -100,7 +100,7 @@ mod tests {
             album: Some(album.into()), album_artist: Some(album_artist.into()), artist: Some(artist.into()),
             quality: Some(Quality {
                 codec: codec.into(), lossless: crate::probe::is_lossless(codec), sample_rate: Some(rate),
-                bit_depth: Some(depth).filter(|_| crate::probe::is_lossless(codec)), bitrate: Some(1000), channels: 2,
+                bit_depth: crate::probe::is_lossless(codec).then_some(depth), bitrate: Some(1000), channels: 2,
             }),
             ..Default::default()
         }
