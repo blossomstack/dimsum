@@ -67,7 +67,7 @@ struct SearchView: View {
 
     private func row(_ item: Item, symbol: String) -> some View {
         HStack(spacing: 12) {
-            Artwork(url: model.api!.image(item), aspect: item.isVideo ? 16 / 9 : 1, symbol: symbol)
+            Artwork(url: model.image(item), aspect: item.isVideo ? 16 / 9 : 1, symbol: symbol)
                 .frame(width: item.isVideo ? 80 : 44)
             VStack(alignment: .leading) {
                 Text(item.title).lineLimit(1)
