@@ -87,6 +87,8 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/items/{id}/subtitles/{id}.vtt` | one of them as WebVTT |
 | `GET /api/continue` | videos stopped part-way, and the next episode of shows in progress |
 | `GET /api/search?q=` | items whose title, show, artist, album artist or album contains `q` |
+| `GET /api/favorites` | the viewer's favorites in their folders, newest first: `{movies, episodes, tracks: [item], shows: [{library, name, episodes, cover}], albums: [album], artists: [{name, albums, tracks, cover}]}` |
+| `PUT /api/favorites`, `DELETE /api/favorites` | mark or unmark one: `{"type": "item", "id"}`, `{"type": "show", library, name}`, `{"type": "album", library?, album_artist, album}` (no `library`: in any folder) or `{"type": "artist", name}`. Items and albums carry `favorite: bool` |
 | `POST /api/scan` | owner only: rescan all libraries |
 
 Remote access is up to you (Tailscale, a reverse proxy, ...). Sign-in is meant for a household, not the open internet: keep the server off it.
