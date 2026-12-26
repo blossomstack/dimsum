@@ -173,6 +173,26 @@ impl Db {
         Ok(())
     }
 
+    /// Forgets folders no longer in the config: their items (and progress on
+    /// them), and viewers' grants, so a folder added later under an old name
+    /// isn't shown to viewers who were given the old one.
+    pub fn forget_unregistered(&self, registered: &[String]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS registered (name TEXT PRIMARY KEY); DELETE FROM temp.registered;")?;
+        for name in registered {
+            tx.execute("INSERT OR IGNORE INTO temp.registered (name) VALUES (?1)", [name])?;
+        }
+        tx.execute_batch(
+            "DELETE FROM items WHERE library NOT IN (SELECT name FROM temp.registered);
+             DELETE FROM watch WHERE item_id NOT IN (SELECT id FROM items);
+             DELETE FROM viewer_libraries WHERE library NOT IN (SELECT name FROM temp.registered);
+             DROP TABLE temp.registered;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The item with `viewer`'s progress (0 for none).
     pub fn item(&self, viewer: i64, id: i64) -> Result<Option<Item>> {
         let conn = self.conn();

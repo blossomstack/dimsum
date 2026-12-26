@@ -178,15 +178,16 @@ struct LoginIn {
 
 async fn login(State(app): Shared, Json(body): Json<LoginIn>) -> Result<Json<SignedIn>> {
     let v = app.db.viewer(body.viewer)?.ok_or_else(|| not_found("viewer"))?;
-    if app.throttle.locked(v.id) {
+    if !app.throttle.attempt(v.id) {
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "too many wrong tries; wait a minute".into()));
     }
     let ok = match &v.secret {
         None => true,
         Some(hash) => body.secret.as_deref().is_some_and(|s| auth::check_secret(s, hash)),
     };
-    app.throttle.record(v.id, ok);
-    if !ok {
+    if ok {
+        app.throttle.succeeded(v.id);
+    } else {
         return Err(Error(StatusCode::UNAUTHORIZED, if v.owner { "wrong code" } else { "wrong PIN" }.into()));
     }
     sign_in(&app, v.id)
@@ -304,7 +305,7 @@ async fn libraries(access: Access, State(app): Shared) -> Result<Json<Vec<Librar
 }
 
 async fn library_items(access: Access, State(app): Shared, Path(name): Path<String>) -> Result<Json<Vec<Item>>> {
-    if !app.config.libraries.iter().any(|l| l.name == name) || !access.sees_library(&name) {
+    if !access.sees_library(&name) {
         return Err(not_found("library"));
     }
     Ok(Json(app.db.items(access.viewer, &name)?))
@@ -598,6 +599,166 @@ mod tests {
         assert_eq!(libs, json!([{"name": "Adults", "videos": 1, "tracks": 0}]));
         assert_eq!(s.call("POST", "/api/logout", k, null.clone()).await.0, StatusCode::NO_CONTENT);
         assert_eq!(s.call("GET", "/api/libraries", k, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The owner's token and a viewer who sees `libraries`, signed in.
+    async fn owner_and_viewer(s: &Server, libraries: &[&str]) -> (String, i64, String) {
+        let (_, owner) = s.call("POST", "/api/setup", None, json!({"name": "Mum", "password": "123456"})).await;
+        let owner_token = owner["token"].as_str().unwrap().to_string();
+        let (_, v) = s.call("POST", "/api/viewers", Some(&owner_token), json!({"name": "Kid", "libraries": libraries})).await;
+        let id = v["id"].as_i64().unwrap();
+        let (_, signed) = s.call("POST", "/api/login", None, json!({"viewer": id})).await;
+        (owner_token, id, signed["token"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn every_item_route_hides_other_folders() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (owner_token, kid_id, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let k = Some(kid_token.as_str());
+        let thriller = s.id("Thriller");
+        let routes = [
+            ("GET", format!("/api/items/{thriller}")),
+            ("GET", format!("/api/items/{thriller}/play")),
+            ("GET", format!("/api/items/{thriller}/file")),
+            ("GET", format!("/api/items/{thriller}/audio.m4a")),
+            ("GET", format!("/api/items/{thriller}/image")),
+            ("GET", format!("/api/items/{thriller}/subtitles")),
+            ("GET", format!("/api/items/{thriller}/subtitles/e0.vtt")),
+            ("GET", format!("/api/items/{thriller}/subtitles/x0.vtt")),
+            ("GET", format!("/api/hls/{thriller}-copy-x.none/master.m3u8")),
+            ("GET", format!("/api/hls/{thriller}-copy-x.none/main.m3u8")),
+            ("GET", format!("/api/hls/{thriller}-copy-x.none/init.mp4")),
+            ("GET", format!("/api/hls/{thriller}-copy-x.none/0.m4s")),
+            ("GET", "/api/libraries/Adults/items".to_string()),
+        ];
+        for (method, uri) in &routes {
+            assert_eq!(s.call(method, uri, k, null.clone()).await.0, StatusCode::NOT_FOUND, "{uri}");
+            // Players send the token in the URL instead.
+            let sep = if uri.contains('?') { '&' } else { '?' };
+            assert_eq!(s.call(method, &format!("{uri}{sep}t={kid_token}"), None, null.clone()).await.0, StatusCode::NOT_FOUND, "{uri} with ?t=");
+        }
+        let put = format!("/api/items/{thriller}/progress");
+        assert_eq!(s.call("PUT", &put, k, json!({"position": 300.0})).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call("PUT", &put, k, json!({"watched": true})).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.app.db.item(kid_id, thriller).unwrap().unwrap().position, 0.0, "nothing was recorded");
+
+        // What the viewer may see does answer.
+        let cartoon = s.id("Cartoon");
+        assert_eq!(s.call("GET", &format!("/api/items/{cartoon}?t={kid_token}"), None, null.clone()).await.0, StatusCode::OK);
+        assert_eq!(s.call("GET", &format!("/api/items/{cartoon}/subtitles"), k, null.clone()).await.0, StatusCode::OK);
+        assert_eq!(s.call("PUT", &format!("/api/items/{cartoon}/progress"), k, json!({"position": 300.0})).await.0, StatusCode::OK);
+
+        // Not signed in, or a made-up token: nothing.
+        for (method, uri) in &routes {
+            assert_eq!(s.call(method, uri, None, null.clone()).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(s.call(method, uri, Some("nope"), null.clone()).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        // The owner sees it.
+        assert_eq!(s.call("GET", &format!("/api/items/{thriller}"), Some(&owner_token), null.clone()).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn owner_routes_turn_viewers_away() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (_, kid_id, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let k = Some(kid_token.as_str());
+        let me = format!("/api/viewers/{kid_id}");
+        for (method, uri, body) in [
+            ("POST", "/api/viewers", json!({"name": "Sneaky", "libraries": ["Adults"]})),
+            ("GET", me.as_str(), null.clone()),
+            ("PUT", me.as_str(), json!({"name": "Kid", "libraries": ["Kids", "Adults"]})),
+            ("DELETE", me.as_str(), null.clone()),
+            ("POST", "/api/scan", null.clone()),
+        ] {
+            assert_eq!(s.call(method, uri, k, body.clone()).await.0, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(s.call(method, uri, None, body).await.0, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+        assert_eq!(s.app.db.viewer(kid_id).unwrap().unwrap().libraries, ["Kids"], "nothing changed");
+    }
+
+    #[tokio::test]
+    async fn losing_a_folder_hides_its_progress_and_search_at_once() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (owner_token, kid_id, kid_token) = owner_and_viewer(&s, &["Kids", "Adults"]).await;
+        let k = Some(kid_token.as_str());
+        let thriller = s.id("Thriller");
+        s.call("PUT", &format!("/api/items/{thriller}/progress"), k, json!({"position": 300.0})).await;
+        assert_eq!(titles(&s.call("GET", "/api/continue", k, null.clone()).await.1), ["Thriller"]);
+
+        // The same token, after the owner unticks Adults.
+        s.call("PUT", &format!("/api/viewers/{kid_id}"), Some(&owner_token), json!({"name": "Kid", "libraries": ["Kids"]})).await;
+        assert!(titles(&s.call("GET", "/api/continue", k, null.clone()).await.1).is_empty());
+        assert!(titles(&s.call("GET", "/api/search?q=thriller", k, null.clone()).await.1).is_empty());
+        assert_eq!(s.call("GET", &format!("/api/items/{thriller}"), k, null.clone()).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call("GET", "/api/libraries", k, null.clone()).await.1, json!([{"name": "Kids", "videos": 1, "tracks": 1}]));
+
+        // Deleting the viewer ends their token.
+        s.call("DELETE", &format!("/api/viewers/{kid_id}"), Some(&owner_token), null.clone()).await;
+        assert_eq!(s.call("GET", "/api/libraries", k, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn folders_gone_from_the_config_are_shown_to_no_one() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (owner_token, _, _) = owner_and_viewer(&s, &["Kids"]).await;
+        // Left in the catalog from a folder since removed from (or renamed in) the
+        // config, and a viewer still holding a grant for it.
+        let path = s._dir.path().join("Old/Ghost.mp4").to_string_lossy().into_owned();
+        s.app.db.upsert(&Item { library: "Old".into(), kind: "movie".into(), path, title: "Ghost".into(), duration: 1000.0, ..Default::default() }).unwrap();
+        let ghost = s.app.db.items(0, "Old").unwrap()[0].id;
+        let old_id = s.app.db.create_viewer("Old", None, false, &["Old".into(), "Kids".into()]).unwrap();
+        s.app.db.set_progress(old_id, ghost, 300.0, 1000.0).unwrap();
+        let (_, signed) = s.call("POST", "/api/login", None, json!({"viewer": old_id})).await;
+        let old_token = signed["token"].as_str().unwrap().to_string();
+
+        for token in [old_token.as_str(), owner_token.as_str()] {
+            let t = Some(token);
+            for uri in [format!("/api/items/{ghost}"), format!("/api/items/{ghost}/file"), format!("/api/items/{ghost}/image"), "/api/libraries/Old/items".into()] {
+                assert_eq!(s.call("GET", &uri, t, null.clone()).await.0, StatusCode::NOT_FOUND, "{uri}");
+            }
+            assert!(titles(&s.call("GET", "/api/search?q=ghost", t, null.clone()).await.1).is_empty());
+            assert!(!titles(&s.call("GET", "/api/continue", t, null.clone()).await.1).contains(&"Ghost"));
+            let (_, libs) = s.call("GET", "/api/libraries", t, null.clone()).await;
+            assert!(libs.as_array().unwrap().iter().all(|l| l["name"] != "Old"), "{libs}");
+        }
+
+        // On the next start the leftovers and the stale grant are forgotten.
+        s.app.db.forget_unregistered(&["Kids".into(), "Adults".into()]).unwrap();
+        assert!(s.app.db.item(old_id, ghost).unwrap().is_none());
+        assert_eq!(s.app.db.viewer(old_id).unwrap().unwrap().libraries, ["Kids"]);
+        assert_eq!(titles(&json!(s.app.db.items(0, "Kids").unwrap())), ["Cartoon", "Song"], "registered folders are kept");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guesses_sent_at_once_still_stop_at_five() {
+        let s = Server::new();
+        let (owner_token, _, _) = owner_and_viewer(&s, &["Kids"]).await;
+        let (_, teen) = s.call("POST", "/api/viewers", Some(&owner_token), json!({"name": "Teen", "pin": "4321"})).await;
+        let teen_id = teen["id"].as_i64().unwrap();
+        let tries: Vec<_> = (0..16)
+            .map(|n| {
+                let app = s.app.clone();
+                tokio::spawn(async move {
+                    let body = json!({"viewer": teen_id, "secret": format!("{:04}", 1000 + n)}).to_string();
+                    let req = HttpRequest::post("/api/login").header("content-type", "application/json").body(Body::from(body)).unwrap();
+                    router(app).oneshot(req).await.unwrap().status()
+                })
+            })
+            .collect();
+        let mut checked = 0;
+        for t in tries {
+            match t.await.unwrap() {
+                StatusCode::UNAUTHORIZED => checked += 1,
+                StatusCode::TOO_MANY_REQUESTS => {}
+                other => panic!("{other}"),
+            }
+        }
+        assert_eq!(checked, 5, "only five guesses were checked");
     }
 
     #[tokio::test]

@@ -53,23 +53,25 @@ impl Throttle {
     const TRIES: u32 = 5;
     const LOCK: Duration = Duration::from_secs(60);
 
-    pub fn locked(&self, viewer: i64) -> bool {
-        let map = self.0.lock().unwrap();
-        map.get(&viewer).is_some_and(|(n, at)| *n >= Self::TRIES && at.elapsed() < Self::LOCK)
-    }
-
-    pub fn record(&self, viewer: i64, ok: bool) {
-        let mut map = self.0.lock().unwrap();
-        if ok {
-            map.remove(&viewer);
-            return;
-        }
+    /// Counts a try before the code is checked, so tries sent at once can't all
+    /// slip past the lock while the slow check runs. False while locked.
+    pub fn attempt(&self, viewer: i64) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let e = map.entry(viewer).or_insert((0, Instant::now()));
         if e.1.elapsed() >= Self::LOCK {
             *e = (0, Instant::now());
         }
+        if e.0 >= Self::TRIES {
+            return false;
+        }
         e.0 += 1;
         e.1 = Instant::now();
+        true
+    }
+
+    /// The right code: forget the misses.
+    pub fn succeeded(&self, viewer: i64) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&viewer);
     }
 }
 
@@ -77,6 +79,8 @@ impl Throttle {
 pub struct Access {
     pub viewer: i64,
     pub owner: bool,
+    /// Registered folders this request may see: all of them for the owner, the
+    /// ticked ones still in the config for a viewer.
     libraries: Vec<String>,
     pub token: String,
 }
@@ -87,7 +91,7 @@ impl Access {
     }
 
     pub fn sees_library(&self, library: &str) -> bool {
-        self.owner || self.libraries.iter().any(|l| l == library)
+        self.libraries.iter().any(|l| l == library)
     }
 
     /// Appended to URLs the server hands out, for players that can't send headers.
@@ -113,7 +117,16 @@ impl FromRequestParts<Arc<App>> for Access {
         let token = token_of(parts).ok_or_else(unauthorized)?;
         let viewer_id = app.db.session(&token_hash(&token))?.ok_or_else(unauthorized)?;
         let viewer = app.db.viewer(viewer_id)?.ok_or_else(unauthorized)?;
-        Ok(Access { viewer: viewer.id, owner: viewer.owner, libraries: viewer.libraries, token })
+        // Items of a folder no longer in the config aren't served to anyone, and a
+        // grant for such a folder means nothing.
+        let libraries = app
+            .config
+            .libraries
+            .iter()
+            .map(|l| l.name.clone())
+            .filter(|l| viewer.owner || viewer.libraries.contains(l))
+            .collect();
+        Ok(Access { viewer: viewer.id, owner: viewer.owner, libraries, token })
     }
 }
 
@@ -144,7 +157,7 @@ mod tests {
         assert!(kids.sees(&item("Kids")) && kids.sees(&item("Music")));
         assert!(!kids.sees(&item("Films")) && !kids.sees_library("Films"));
         assert!(!access(false, &[]).sees(&item("Kids")));
-        assert!(access(true, &[]).sees(&item("Films")));
+        assert!(access(true, &["Films"]).sees(&item("Films")));
     }
 
     #[test]
@@ -160,13 +173,13 @@ mod tests {
     #[test]
     fn throttle_locks_after_five_misses() {
         let t = Throttle::default();
-        for _ in 0..4 {
-            t.record(1, false);
+        for _ in 0..5 {
+            assert!(t.attempt(1), "tries 1-5 go through");
         }
-        assert!(!t.locked(1));
-        t.record(1, false);
-        assert!(t.locked(1) && !t.locked(2));
-        t.record(1, true);
-        assert!(!t.locked(1));
+        assert!(!t.attempt(1) && t.attempt(2), "the sixth is refused, before any check");
+        t.succeeded(1);
+        assert!(t.attempt(1));
+        t.0.lock().unwrap().insert(3, (5, Instant::now() - Throttle::LOCK));
+        assert!(t.attempt(3), "the lock lifts after a minute");
     }
 }
