@@ -40,10 +40,25 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: Dimsum connects to your media server on your home network.
+        NSBonjourServices: [_dimsum._tcp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+  DimsumUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: DimsumUITests
+    dependencies:
+      - target: Dimsum
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blossomstack.dimsum.uitests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Dimsum:
     build:
       targets:
         Dimsum: all
+    test:
+      targets:
+        - DimsumUITests

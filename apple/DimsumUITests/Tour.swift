@@ -1,0 +1,91 @@
+import XCTest
+
+/// Walks every screen against a test server and saves a screenshot of each.
+/// Run with a server at DIMSUM_TEST_SERVER (default http://localhost:18096) holding the
+/// test media described in the README; screenshots go to DIMSUM_SHOTS (default /tmp/dimsum-ui).
+final class Tour: XCTestCase {
+    private let app = XCUIApplication()
+    private var dir: URL!
+
+    override func setUp() {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        dir = URL(fileURLWithPath: env["DIMSUM_SHOTS"] ?? "/tmp/dimsum-ui")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        app.launchArguments = ["-server", env["DIMSUM_TEST_SERVER"] ?? "http://localhost:18096", "-subtitleLanguage", ""]
+        app.launch()
+    }
+
+    private func shot(_ name: String) {
+        sleep(1)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: dir.appendingPathComponent("\(name).png"))
+    }
+
+    private func tap(_ element: XCUIElement, _ what: String = "") {
+        XCTAssertTrue(element.waitForExistence(timeout: 10), "missing \(what.isEmpty ? element.debugDescription : what)")
+        element.tap()
+    }
+
+    func testTour() {
+        XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
+        sleep(1)
+        shot("01-watch")
+
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats'")).firstMatch, "Paper Boats card")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == 'Resume'")).firstMatch.waitForExistence(timeout: 10))
+        shot("02-detail")
+
+        tap(app.buttons["Subtitles"].firstMatch, "Subtitles picker")
+        tap(app.buttons["English"].firstMatch, "English subtitles")
+        tap(app.buttons["From Start"], "From Start")
+        sleep(5)
+        shot("03-player-subtitles")
+        app.terminate()
+
+        app.launch()
+        // The Continue Watching row loads after launch and moves everything below it.
+        XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
+        sleep(1)
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Shows'")).firstMatch, "Shows library")
+        let inShows = app.navigationBars["Shows"].waitForExistence(timeout: 10)
+        XCTAssertTrue(inShows, "Shows library page")
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Night Garden'")).firstMatch, "Night Garden")
+        let season2 = app.staticTexts["Season 2"].waitForExistence(timeout: 10)
+        shot("04-show")
+        XCTAssertTrue(season2, "show page")
+
+        tap(app.tabBars.buttons["Listen"], "Listen tab")
+        XCTAssertTrue(app.staticTexts["Quiet Hours"].waitForExistence(timeout: 10))
+        shot("05-albums")
+        tap(app.buttons["Artists"], "Artists")
+        shot("06-artists")
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Lumen'")).firstMatch, "Lumen")
+        shot("07-artist")
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Quiet Hours'")).firstMatch, "album")
+        tap(app.buttons["Shuffle"].firstMatch, "Shuffle")
+        sleep(2)
+        shot("08-album-playing")
+        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Track'")).firstMatch, "now playing bar")
+        XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 10))
+        shot("09-now-playing")
+        app.swipeDown(velocity: .fast)
+
+        tap(app.tabBars.buttons["Search"], "Search tab")
+        let field = app.searchFields.firstMatch
+        tap(field, "search field")
+        field.typeText("night")
+        XCTAssertTrue(app.staticTexts["Shows"].waitForExistence(timeout: 10))
+        shot("10-search")
+    }
+
+    /// Plays the last episode of season 1 through; the first of season 2 should follow.
+    /// Check the server afterwards: the first is watched and the second has a position.
+    func testNextEpisodeFollows() {
+        XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
+        sleep(1)
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Night Garden'")).firstMatch, "Roots in Continue Watching")
+        tap(app.buttons["Play"].firstMatch, "Play")
+        sleep(120)
+        shot("11-next-episode")
+    }
+}

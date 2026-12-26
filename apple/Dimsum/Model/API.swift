@@ -22,6 +22,55 @@ struct Item: Decodable, Identifiable, Hashable {
     let disc: Int?
     let track: Int?
     let duration: Double
+    /// Seconds where playback stopped; 0 when not started or finished.
+    var position: Double
+    var watched: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, library, kind, title, year, show, season, episode, artist, album, disc, track, duration, position, watched
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        library = try c.decode(String.self, forKey: .library)
+        kind = try c.decode(String.self, forKey: .kind)
+        title = try c.decode(String.self, forKey: .title)
+        year = try c.decodeIfPresent(Int.self, forKey: .year)
+        show = try c.decodeIfPresent(String.self, forKey: .show)
+        season = try c.decodeIfPresent(Int.self, forKey: .season)
+        episode = try c.decodeIfPresent(Int.self, forKey: .episode)
+        artist = try c.decodeIfPresent(String.self, forKey: .artist)
+        album = try c.decodeIfPresent(String.self, forKey: .album)
+        disc = try c.decodeIfPresent(Int.self, forKey: .disc)
+        track = try c.decodeIfPresent(Int.self, forKey: .track)
+        duration = try c.decode(Double.self, forKey: .duration)
+        position = try c.decodeIfPresent(Double.self, forKey: .position) ?? 0
+        watched = try c.decodeIfPresent(Bool.self, forKey: .watched) ?? false
+    }
+}
+
+struct AudioTrack: Decodable, Hashable, Identifiable {
+    let index: Int
+    let codec: String
+    let channels: Int
+    let language: String?
+    var id: Int { index }
+}
+
+struct Media: Decodable {
+    let audio: [AudioTrack]
+}
+
+private struct WithMedia: Decodable {
+    let media: Media
+}
+
+struct Subtitle: Decodable, Hashable, Identifiable {
+    let id: String
+    let language: String?
+    let title: String?
+    let forced: Bool
 }
 
 struct PlayInfo: Decodable {
@@ -46,14 +95,26 @@ struct API {
         URL(string: path, relativeTo: base)!.absoluteURL
     }
 
-    private func get<T: Decodable>(_ path: String) async throws -> T {
-        var request = URLRequest(url: url(path))
-        request.timeoutInterval = 20
+    private func send(_ request: URLRequest) async throws -> Data {
+        var request = request
+        request.timeoutInterval = 30
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw Failure.status(http.statusCode)
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        return data
+    }
+
+    private func get<T: Decodable>(_ path: String) async throws -> T {
+        try JSONDecoder().decode(T.self, from: await send(URLRequest(url: url(path))))
+    }
+
+    private func put<T: Decodable>(_ path: String, _ body: [String: Any]) async throws -> T {
+        var request = URLRequest(url: url(path))
+        request.httpMethod = "PUT"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return try JSONDecoder().decode(T.self, from: await send(request))
     }
 
     func libraries() async throws -> [Library] {
@@ -61,21 +122,71 @@ struct API {
     }
 
     func items(in library: Library) async throws -> [Item] {
-        let name = library.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? library.name
-        return try await get("/api/libraries/\(name)/items")
+        try await get("/api/libraries/\(escape(library.name))/items")
     }
 
-    func play(_ item: Item) async throws -> URL {
-        let info: PlayInfo = try await get("/api/items/\(item.id)/play")
+    /// The item as the server has it now, with its audio tracks.
+    func detail(_ id: Int) async throws -> (Item, Media) {
+        let data = try await send(URLRequest(url: url("/api/items/\(id)")))
+        let decoder = JSONDecoder()
+        return (try decoder.decode(Item.self, from: data), try decoder.decode(WithMedia.self, from: data).media)
+    }
+
+    func play(_ item: Item, audio: Int? = nil) async throws -> URL {
+        let query = audio.map { "?audio=\($0)" } ?? ""
+        let info: PlayInfo = try await get("/api/items/\(item.id)/play\(query)")
         return url(info.url)
     }
 
     func image(_ item: Item) -> URL {
         url("/api/items/\(item.id)/image")
     }
+
+    @discardableResult
+    func saveProgress(_ item: Item, position: Double) async throws -> Item {
+        try await put("/api/items/\(item.id)/progress", ["position": position])
+    }
+
+    @discardableResult
+    func setWatched(_ item: Item, _ watched: Bool) async throws -> Item {
+        try await put("/api/items/\(item.id)/progress", ["watched": watched])
+    }
+
+    /// Starts a rescan of every library; it runs on after this returns.
+    func scan() async throws {
+        var request = URLRequest(url: url("/api/scan"))
+        request.httpMethod = "POST"
+        _ = try await send(request)
+    }
+
+    func continueWatching() async throws -> [Item] {
+        try await get("/api/continue")
+    }
+
+    func search(_ query: String) async throws -> [Item] {
+        var parts = URLComponents()
+        parts.queryItems = [URLQueryItem(name: "q", value: query)]
+        let q = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
+        return try await get("/api/search?\(q)")
+    }
+
+    func subtitles(_ item: Item) async throws -> [Subtitle] {
+        try await get("/api/items/\(item.id)/subtitles")
+    }
+
+    func subtitleText(_ item: Item, _ sub: Subtitle) async throws -> String {
+        let data = try await send(URLRequest(url: url("/api/items/\(item.id)/subtitles/\(sub.id).vtt")))
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func escape(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? s
+    }
 }
 
 extension Item {
+    var isVideo: Bool { kind != "track" }
+
     var subtitle: String? {
         switch kind {
         case "episode":
@@ -88,9 +199,51 @@ extension Item {
         }
     }
 
-    var durationText: String {
-        let total = Int(duration.rounded())
+    /// "Show · S1 E2" for an episode, "Artist · Album" for a track, the year for a film.
+    var context: String? {
+        switch kind {
+        case "episode": [show, subtitle].compactMap { $0 }.joined(separator: " · ")
+        case "track": [artist, album].compactMap { $0 }.joined(separator: " · ")
+        default: year.map(String.init)
+        }
+    }
+
+    var durationText: String { Self.clock(duration) }
+
+    /// Fraction watched, for progress bars; nil when not started.
+    var progress: Double? {
+        position > 0 && duration > 0 ? min(position / duration, 1) : nil
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
         let (h, m, s) = (total / 3600, total / 60 % 60, total % 60)
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+}
+
+private func languageName(_ code: String?) -> String? {
+    code.flatMap { Locale.current.localizedString(forLanguageCode: $0) }
+}
+
+extension AudioTrack {
+    var label: String {
+        let layout = switch channels {
+        case 1: "Mono"
+        case 2: "Stereo"
+        case 6: "5.1"
+        case 8: "7.1"
+        default: "\(channels) ch"
+        }
+        return [languageName(language) ?? "Audio \(index)", layout, codec.uppercased()].joined(separator: " · ")
+    }
+}
+
+extension Subtitle {
+    var label: String {
+        var parts = [languageName(language) ?? title ?? "Subtitles"]
+        if let title, language != nil { parts.append(title) }
+        if forced { parts.append("Forced") }
+        return parts.joined(separator: " · ")
     }
 }

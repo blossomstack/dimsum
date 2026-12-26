@@ -13,6 +13,9 @@ final class AudioPlayer {
     private(set) var index = 0
     private(set) var isPlaying = false
     private(set) var elapsed: Double = 0
+    private(set) var shuffled = false
+    /// The queue in the order it was given, to undo shuffling.
+    @ObservationIgnored private var original: [Item] = []
 
     @ObservationIgnored private let player = AVPlayer()
     @ObservationIgnored private var api: API?
@@ -21,6 +24,7 @@ final class AudioPlayer {
     @ObservationIgnored private var artwork: MPMediaItemArtwork?
 
     var current: Item? { queue.indices.contains(index) ? queue[index] : nil }
+    var upNext: ArraySlice<Item> { queue.indices.contains(index) ? queue[(index + 1)...] : [] }
 
     init() {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 2), queue: .main) { [weak self] t in
@@ -46,9 +50,47 @@ final class AudioPlayer {
 
     func play(_ tracks: [Item], from start: Int, api: API) {
         self.api = api
+        original = tracks
         queue = tracks
         index = start
+        shuffled = false
         load()
+    }
+
+    /// Plays everything in a random order.
+    func shuffle(_ tracks: [Item], api: API) {
+        guard !tracks.isEmpty else { return }
+        self.api = api
+        original = tracks
+        queue = tracks.shuffled()
+        index = 0
+        shuffled = true
+        load()
+    }
+
+    /// Shuffles or restores what is left after the current track.
+    func toggleShuffle() {
+        guard let now = current else { return }
+        if shuffled {
+            queue = original
+            index = queue.firstIndex(of: now) ?? 0
+        } else {
+            queue = [now] + original.filter { $0 != now }.shuffled()
+            index = 0
+        }
+        shuffled.toggle()
+    }
+
+    func jump(to i: Int) {
+        guard queue.indices.contains(i) else { return }
+        index = i
+        load()
+    }
+
+    func seek(to seconds: Double) {
+        elapsed = seconds
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        updateNowPlaying()
     }
 
     func toggle() { isPlaying ? pause() : resume() }
@@ -85,6 +127,7 @@ final class AudioPlayer {
     func stop() {
         player.replaceCurrentItem(with: nil)
         queue = []
+        original = []
         isPlaying = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
