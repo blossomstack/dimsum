@@ -47,7 +47,7 @@ Apps find the server on the local network by itself (Bonjour, `_dimsum._tcp`). T
 
 Register any folders under `libraries` in the config; any folder can hold anything, and each file is sorted by itself:
 
-- **Music**: audio files. Tags first (artist, album, track), else `Artist/Album/track.flac`.
+- **Music**: audio files. Tags first (artist, album artist, album, track, release date, genre, label, composer), else `Artist/Album/track.flac`. Albums group on album artist and album; a compilation without an album artist is by "Various Artists".
 - **Episodes**: videos named like `Show.Name.S01E02.Title.mkv` or `1x02`. The show comes from the file name, or for a bare `S01E02.mkv` from the nearest folder that isn't `Season 1`, `S01` or `Specials`.
 - **Films**: every other video; titles and years from names like `Blade Runner 2049 (2017).mkv`.
 
@@ -77,7 +77,8 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | | |
 |---|---|
 | `GET /api/libraries` | registered folders: `[{name, videos, tracks}]` |
-| `GET /api/libraries/{name}/items` | items in a folder (`kind`: movie, episode or track) |
+| `GET /api/libraries/{name}/items` | items in a folder (`kind`: movie, episode or track). Tracks also have `artist`, `album_artist`, `release_date` (`YYYY[-MM[-DD]]`), `genre`, `label`, `composer` and `quality: {codec, lossless, sample_rate, bit_depth, bitrate, channels}` |
+| `GET /api/albums?library=` | albums in the viewer's folders (or one of them): `[{library, album, album_artist, cover, year, release_date, genre, label, tracks, duration, quality, track_ids}]`; `cover` is an item id for `/image` |
 | `GET /api/items/{id}` | one item with its media details |
 | `GET /api/items/{id}/play?max_height=&max_bitrate=&audio=` | `{mode, url}` to hand to the player |
 | `GET /api/items/{id}/image` | poster, cover or a video frame |
@@ -85,7 +86,7 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/items/{id}/subtitles` | text subtitles inside the file and beside it (`Film.en.srt`) |
 | `GET /api/items/{id}/subtitles/{id}.vtt` | one of them as WebVTT |
 | `GET /api/continue` | videos stopped part-way, and the next episode of shows in progress |
-| `GET /api/search?q=` | items whose title, show, artist or album contains `q` |
+| `GET /api/search?q=` | items whose title, show, artist, album artist or album contains `q` |
 | `POST /api/scan` | owner only: rescan all libraries |
 
 Remote access is up to you (Tailscale, a reverse proxy, ...). Sign-in is meant for a household, not the open internet: keep the server off it.

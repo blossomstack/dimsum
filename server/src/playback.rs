@@ -150,7 +150,7 @@ mod tests {
                 index: 0, codec: codec.into(), tag: tag.into(), width: 3840, height: 2160,
                 pix_fmt: "yuv420p10le".into(), color_transfer: "smpte2084".into(), dv_profile: None,
             }),
-            audio: vec![AudioStream { index: 1, codec: audio.into(), channels: 6, language: None }],
+            audio: vec![AudioStream { index: 1, codec: audio.into(), channels: 6, language: None, ..Default::default() }],
             ..Default::default()
         }
     }
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn music() {
         let mut flac = MediaInfo { container: "flac".into(), ..Default::default() };
-        flac.audio.push(AudioStream { index: 0, codec: "flac".into(), channels: 2, language: None });
+        flac.audio.push(AudioStream { index: 0, codec: "flac".into(), channels: 2, language: None, ..Default::default() });
         assert_eq!(plan(&flac, &Request::default()), Plan::Direct);
         flac.audio[0].codec = "vorbis".into();
         assert_eq!(plan(&flac, &Request::default()), Plan::AudioAac);

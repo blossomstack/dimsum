@@ -13,6 +13,7 @@ use serde_json::json;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
+use crate::albums;
 use crate::art;
 use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
@@ -45,6 +46,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/scan", post(scan))
         .route("/api/libraries", get(libraries))
         .route("/api/libraries/{name}/items", get(library_items))
+        .route("/api/albums", get(albums))
         .route("/api/items/{id}", get(item))
         .route("/api/items/{id}/play", get(play))
         .route("/api/items/{id}/file", get(file))
@@ -308,6 +310,26 @@ async fn library_items(access: Access, State(app): Shared, Path(name): Path<Stri
         return Err(not_found("library"));
     }
     Ok(Json(app.db.items(access.viewer, &name)?))
+}
+
+#[derive(Deserialize)]
+struct AlbumsIn {
+    /// Only this registered folder's albums.
+    library: Option<String>,
+}
+
+/// Albums in the folders this viewer sees.
+async fn albums(access: Access, State(app): Shared, Query(q): Query<AlbumsIn>) -> Result<Json<Vec<albums::Album>>> {
+    if let Some(name) = &q.library
+        && (!app.config.libraries.iter().any(|l| &l.name == name) || !access.sees_library(name))
+    {
+        return Err(not_found("library"));
+    }
+    let mut tracks = Vec::new();
+    for lib in app.config.libraries.iter().filter(|l| access.sees_library(&l.name) && q.library.as_ref().is_none_or(|n| n == &l.name)) {
+        tracks.extend(app.db.items(access.viewer, &lib.name)?.into_iter().filter(|it| it.kind == "track" && access.sees(it)));
+    }
+    Ok(Json(albums::group(tracks)))
 }
 
 /// The item, if this viewer may see it; otherwise it doesn't exist for them.
@@ -579,6 +601,7 @@ mod tests {
         let (_, found) = s.call("GET", "/api/search?q=r", k, null.clone()).await;
         assert_eq!(titles(&found), ["Cartoon"], "search hides the thriller");
         assert_eq!(s.call("POST", "/api/scan", k, null.clone()).await.0, StatusCode::FORBIDDEN);
+
         assert_eq!(s.call("POST", "/api/viewers", k, json!({"name": "Sneaky"})).await.0, StatusCode::FORBIDDEN);
 
         // Progress is per viewer.
@@ -598,6 +621,46 @@ mod tests {
         assert_eq!(libs, json!([{"name": "Adults", "videos": 1, "tracks": 0}]));
         assert_eq!(s.call("POST", "/api/logout", k, null.clone()).await.0, StatusCode::NO_CONTENT);
         assert_eq!(s.call("GET", "/api/libraries", k, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn albums_come_only_from_the_viewers_folders() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        // Two albums by the same artist, one in each folder.
+        for (lib, file, title, album) in [("Kids", "Lullaby.flac", "Lullaby", "Sleepy"), ("Kids", "Hush.flac", "Hush", "Sleepy"), ("Adults", "Blues.flac", "Blues", "Late")] {
+            let path = s._dir.path().join(lib).join(file).to_string_lossy().into_owned();
+            s.app.db.upsert(&Item {
+                library: lib.into(), kind: "track".into(), path, title: title.into(), duration: 200.0,
+                album: Some(album.into()), album_artist: Some("Band".into()), artist: Some("Band feat. Guest".into()),
+                release_date: Some("2020-02-29".into()), year: Some(2020), genre: Some("Folk".into()), label: Some("Indie".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let (_, owner) = s.call("POST", "/api/setup", None, json!({"name": "Mum", "password": "123456"})).await;
+        let owner_token = owner["token"].as_str().unwrap().to_string();
+        let (_, kid) = s.call("POST", "/api/viewers", Some(&owner_token), json!({"name": "Kid", "libraries": ["Kids"]})).await;
+        let (_, signed) = s.call("POST", "/api/login", None, json!({"viewer": kid["id"]})).await;
+        let kid_token = signed["token"].as_str().unwrap().to_string();
+        let k = Some(kid_token.as_str());
+
+        // Albums come only from the viewer's folders.
+        let (status, albums) = s.call("GET", "/api/albums", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let lullaby = s.id("Lullaby");
+        assert_eq!(albums, json!([{
+            "library": "Kids", "album": "Sleepy", "album_artist": "Band", "cover": s.id("Hush"), "year": 2020,
+            "release_date": "2020-02-29", "genre": "Folk", "label": "Indie", "tracks": 2, "duration": 400.0,
+            "quality": null, "track_ids": [s.id("Hush"), lullaby],
+        }]));
+        assert_eq!(s.call("GET", "/api/albums?library=Adults", k, null.clone()).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call("GET", "/api/albums?library=Kids", k, null.clone()).await.1, albums);
+        let (_, all) = s.call("GET", "/api/albums", Some(&owner_token), null.clone()).await;
+        assert_eq!(all.as_array().unwrap().iter().map(|a| a["album"].as_str().unwrap()).collect::<Vec<_>>(), ["Late", "Sleepy"]);
+        let (_, it) = s.call("GET", &format!("/api/items/{lullaby}"), k, null.clone()).await;
+        assert_eq!((it["artist"].as_str(), it["album_artist"].as_str(), it["release_date"].as_str()), (Some("Band feat. Guest"), Some("Band"), Some("2020-02-29")));
+        assert_eq!(s.call("GET", "/api/albums", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

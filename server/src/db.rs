@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS items (
     show TEXT,
     season INTEGER,
     episode INTEGER,
-    artist TEXT,
+    artist TEXT,                 -- a track's own artist
     album TEXT,
     disc INTEGER,
     track INTEGER,
@@ -57,6 +57,27 @@ CREATE TABLE IF NOT EXISTS watch (
 );
 ";
 
+/// Columns added after the first release, created on catalogs that predate them.
+const ADDED: &[(&str, &str)] = &[
+    ("album_artist", "TEXT"),
+    ("release_date", "TEXT"), // YYYY, YYYY-MM or YYYY-MM-DD
+    ("genre", "TEXT"),
+    ("label", "TEXT"),
+    ("composer", "TEXT"),
+];
+
+fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    let mut st = conn.prepare("SELECT name FROM pragma_table_info('items')")?;
+    let have: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for (name, ty) in ADDED {
+        if !have.iter().any(|h| h == name) {
+            conn.execute_batch(&format!("ALTER TABLE items ADD COLUMN {name} {ty}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
@@ -76,8 +97,18 @@ pub struct Item {
     pub show: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    /// The track's own artist, featured artists included.
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// Who the album is by; albums group on this. "Various Artists" for compilations.
+    pub album_artist: Option<String>,
+    /// As precise as the tags say: YYYY, YYYY-MM or YYYY-MM-DD.
+    pub release_date: Option<String>,
+    pub genre: Option<String>,
+    pub label: Option<String>,
+    pub composer: Option<String>,
+    /// Audio quality of a track.
+    pub quality: Option<crate::probe::Quality>,
     pub disc: Option<i64>,
     pub track: Option<i64>,
     pub duration: f64,
@@ -88,18 +119,20 @@ pub struct Item {
     pub watched: bool,
 }
 
-const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0)";
+const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0), album_artist, release_date, genre, label, composer";
 /// Items with one viewer's progress; ids are integers, so formatting them in is safe.
 fn from(viewer: i64) -> String {
     format!("items LEFT JOIN watch p ON p.item_id = items.id AND p.viewer_id = {viewer}")
 }
 
 fn row(r: &Row) -> rusqlite::Result<Item> {
-    let info: String = r.get(16)?;
+    let info: MediaInfo = serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default();
+    let kind: String = r.get(2)?;
     Ok(Item {
+        quality: if kind == "track" { info.quality() } else { None },
         id: r.get(0)?,
         library: r.get(1)?,
-        kind: r.get(2)?,
+        kind,
         path: r.get(3)?,
         mtime: r.get(4)?,
         size: r.get(5)?,
@@ -113,9 +146,14 @@ fn row(r: &Row) -> rusqlite::Result<Item> {
         disc: r.get(13)?,
         track: r.get(14)?,
         duration: r.get(15)?,
-        info: serde_json::from_str(&info).unwrap_or_default(),
+        info,
         position: r.get(17)?,
         watched: r.get(18)?,
+        album_artist: r.get(19)?,
+        release_date: r.get(20)?,
+        genre: r.get(21)?,
+        label: r.get(22)?,
+        composer: r.get(23)?,
     })
 }
 
@@ -123,14 +161,14 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
     #[cfg(test)]
     pub fn memory() -> Self {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        migrate(&conn).unwrap();
         Self(Arc::new(Mutex::new(conn)))
     }
 
@@ -149,18 +187,28 @@ impl Db {
     /// Insert or refresh by path; the id of an existing path is kept.
     pub fn upsert(&self, it: &Item) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO items (library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO items (library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info,
+                                album_artist, release_date, genre, label, composer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(path) DO UPDATE SET library=excluded.library, kind=excluded.kind, mtime=excluded.mtime,
                size=excluded.size, title=excluded.title, year=excluded.year, show=excluded.show, season=excluded.season,
                episode=excluded.episode, artist=excluded.artist, album=excluded.album, disc=excluded.disc,
-               track=excluded.track, duration=excluded.duration, info=excluded.info, keyframes=NULL",
+               track=excluded.track, duration=excluded.duration, info=excluded.info, keyframes=NULL,
+               album_artist=excluded.album_artist, release_date=excluded.release_date, genre=excluded.genre,
+               label=excluded.label, composer=excluded.composer",
             params![
                 it.library, it.kind, it.path, it.mtime, it.size, it.title, it.year, it.show, it.season, it.episode,
-                it.artist, it.album, it.disc, it.track, it.duration, serde_json::to_string(&it.info)?
+                it.artist, it.album, it.disc, it.track, it.duration, serde_json::to_string(&it.info)?,
+                it.album_artist, it.release_date, it.genre, it.label, it.composer
             ],
         )?;
         Ok(())
+    }
+
+    /// Makes the next scan probe every track again, e.g. after probing learns new fields.
+    /// Ids, and so watch data, stay.
+    pub fn reprobe_tracks(&self) -> Result<usize> {
+        Ok(self.conn().execute("UPDATE items SET mtime = -1 WHERE kind = 'track'", [])?)
     }
 
     pub fn remove_paths(&self, paths: &[String]) -> Result<()> {
@@ -185,7 +233,7 @@ impl Db {
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM {} WHERE library = ?1
-             ORDER BY coalesce(show, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE",
+             ORDER BY coalesce(show, album_artist, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE",
             from(viewer)
         ))?;
         let rows = st.query_map([library], row)?;
@@ -232,7 +280,7 @@ impl Db {
             from(viewer)
         ))?;
         let recent: Vec<(Item, i64)> = st
-            .query_map([], |r| Ok((row(r)?, r.get(19)?)))?
+            .query_map([], |r| Ok((row(r)?, r.get(24)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let recent = recent.into_iter().filter(|(it, _)| sees(it));
         let mut out = Vec::new();
@@ -267,13 +315,13 @@ impl Db {
         Ok(out)
     }
 
-    /// Items whose title, show, artist or album contains `query`.
+    /// Items whose title, show, artist, album artist or album contains `query`.
     pub fn search(&self, viewer: i64, query: &str, limit: usize, sees: impl Fn(&Item) -> bool) -> Result<Vec<Item>> {
         let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM {}
-             WHERE title LIKE ?1 ESCAPE '\\' OR show LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\'
+             WHERE title LIKE ?1 ESCAPE '\\' OR show LIKE ?1 ESCAPE '\\' OR artist LIKE ?1 ESCAPE '\\' OR album_artist LIKE ?1 ESCAPE '\\' OR album LIKE ?1 ESCAPE '\\'
              ORDER BY (title LIKE ?1 ESCAPE '\\') DESC, title COLLATE NOCASE",
             from(viewer)
         ))?;
@@ -413,6 +461,35 @@ pub struct Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrating_an_old_catalog_keeps_items_and_watch_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, library TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+                mtime INTEGER NOT NULL, size INTEGER NOT NULL, title TEXT NOT NULL, year INTEGER, show TEXT, season INTEGER,
+                episode INTEGER, artist TEXT, album TEXT, disc INTEGER, track INTEGER, duration REAL NOT NULL, info TEXT NOT NULL, keyframes TEXT);
+             INSERT INTO items VALUES (7, 'M', 'track', '/a.flac', 100, 5, 'Song', 2001, NULL, NULL, NULL, 'Band', 'LP', 1, 2, 60.0,
+                '{\"container\":\"flac\",\"duration\":60.0,\"start_time\":0.0,\"bit_rate\":null,\"video\":null,
+                  \"audio\":[{\"index\":0,\"codec\":\"flac\",\"channels\":2,\"language\":null}],\"tags\":{},\"has_cover\":false}', NULL);
+             INSERT INTO items VALUES (8, 'M', 'movie', '/b.mkv', 100, 5, 'Film', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 60.0, '{}', NULL);
+             CREATE TABLE watch (viewer_id INTEGER NOT NULL, item_id INTEGER NOT NULL, position REAL NOT NULL,
+                watched INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY (viewer_id, item_id));
+             INSERT INTO watch VALUES (1, 7, 30.0, 0, 0);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let db = Db(Arc::new(Mutex::new(conn)));
+        let it = db.item(1, 7).unwrap().unwrap();
+        assert_eq!((it.title.as_str(), it.artist.as_deref(), it.album_artist, it.position), ("Song", Some("Band"), None, 30.0));
+        assert_eq!(it.quality.map(|q| (q.codec, q.lossless, q.sample_rate)), Some(("flac".into(), true, None)), "old probe info still loads");
+
+        assert_eq!(db.reprobe_tracks().unwrap(), 1);
+        let stamps = db.stamps("M").unwrap();
+        assert_eq!((stamps["/a.flac"], stamps["/b.mkv"]), ((-1, 5), (100, 5)), "only tracks are probed again");
+        assert_eq!(db.item(1, 7).unwrap().unwrap().position, 30.0);
+    }
 
     #[test]
     fn upsert_keeps_id_and_clears_keyframes() {
