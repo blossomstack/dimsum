@@ -4,8 +4,9 @@ services:
   dimsum:
     image: ghcr.io/blossomstack/dimsum:latest
     restart: unless-stopped
-    ports:
-      - "8096:8096"
+    # The host's network, so apps on the same Wi-Fi find the server by itself.
+    # The port comes from `listen` in dimsum.toml.
+    network_mode: host
     volumes:
       - ./config:/config
       - ./data:/data
