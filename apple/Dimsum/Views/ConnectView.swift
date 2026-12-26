@@ -88,7 +88,7 @@ struct ConnectView: View {
     private func check(_ url: URL) async {
         error = nil
         do {
-            _ = try await API(base: url).libraries()
+            _ = try await API(base: url).serverInfo()
             model.server = url
         } catch {
             self.error = "Couldn't reach \(url.absoluteString): \(error.localizedDescription)"

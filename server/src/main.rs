@@ -1,5 +1,6 @@
 mod api;
 mod art;
+mod auth;
 mod config;
 mod discover;
 mod db;
@@ -41,7 +42,7 @@ async fn main() -> Result<()> {
     tracing::info!(encoder = encoder.name(), "video encoder");
     let db = db::Db::open(&config.data_dir.join("dimsum.db"))?;
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
-    let app = Arc::new(api::App { config, db, hls, scanning: Default::default() });
+    let app = Arc::new(api::App { config, db, hls, scanning: Default::default(), throttle: Default::default() });
 
     let scanner = app.clone();
     tokio::spawn(async move { api::rescan(&scanner).await });

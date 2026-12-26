@@ -73,49 +73,149 @@ struct Subtitle: Decodable, Hashable, Identifiable {
     let forced: Bool
 }
 
+struct Viewer: Codable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let owner: Bool
+    /// Signing in asks for a PIN (or the owner's code).
+    let locked: Bool
+    var folders: [Folder]?
+}
+
+struct Folder: Codable, Hashable {
+    let library: String
+    /// Inside the library, folders joined with "/"; empty for all of it.
+    let path: String
+}
+
+struct SignedIn: Decodable {
+    let token: String
+    let viewer: Viewer
+}
+
+struct ServerInfo: Decodable {
+    let name: String
+    /// No owner yet: this app creates one.
+    let setup: Bool
+}
+
 struct PlayInfo: Decodable {
     let mode: String
     let url: String
 }
 
-/// Talks to one Dimsum server.
+/// Talks to one Dimsum server as one signed-in viewer (or nobody yet).
 struct API {
     let base: URL
+    var token: String?
+    /// Called when the server no longer accepts the token.
+    var signedOut: (@Sendable () -> Void)?
 
     enum Failure: LocalizedError {
-        case status(Int)
+        case status(Int, String?)
         var errorDescription: String? {
             switch self {
-            case .status(let code): "The server answered \(code)."
+            case .status(_, let message?): message.prefix(1).uppercased() + message.dropFirst() + "."
+            case .status(let code, nil): "The server answered \(code)."
             }
         }
+        var code: Int { if case .status(let c, _) = self { c } else { 0 } }
     }
 
     func url(_ path: String) -> URL {
         URL(string: path, relativeTo: base)!.absoluteURL
     }
 
+    /// For players and image loaders, which can't send the sign-in header.
+    func signed(_ path: String) -> URL {
+        guard let token else { return url(path) }
+        return url(path + (path.contains("?") ? "&" : "?") + "t=" + token)
+    }
+
     private func send(_ request: URLRequest) async throws -> Data {
         var request = request
         request.timeoutInterval = 30
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw Failure.status(http.statusCode)
+            if http.statusCode == 401, token != nil { signedOut?() }
+            let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
+            throw Failure.status(http.statusCode, message)
         }
         return data
+    }
+
+    private func send<T: Decodable>(_ method: String, _ path: String, _ body: some Encodable) async throws -> T {
+        var request = URLRequest(url: url(path))
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        return try JSONDecoder().decode(T.self, from: await send(request))
+    }
+
+    func serverInfo() async throws -> ServerInfo {
+        try await get("/api/server")
+    }
+
+    func setup(name: String, code: String) async throws -> SignedIn {
+        try await send("POST", "/api/setup", ["name": name, "password": code])
+    }
+
+    func viewers() async throws -> [Viewer] {
+        try await get("/api/viewers")
+    }
+
+    func login(_ viewer: Viewer, secret: String?) async throws -> SignedIn {
+        struct Body: Encodable { let viewer: Int; let secret: String? }
+        return try await send("POST", "/api/login", Body(viewer: viewer.id, secret: secret))
+    }
+
+    func logout() async {
+        var request = URLRequest(url: url("/api/logout"))
+        request.httpMethod = "POST"
+        _ = try? await send(request)
+    }
+
+    func me() async throws -> Viewer {
+        try await get("/api/me")
+    }
+
+    func viewer(_ id: Int) async throws -> Viewer {
+        try await get("/api/viewers/\(id)")
+    }
+
+    struct ViewerChange: Encodable {
+        let name: String
+        /// nil keeps the PIN; "" removes it. For the owner, a new code.
+        let pin: String?
+        let folders: [Folder]
+    }
+
+    func createViewer(_ change: ViewerChange) async throws -> Viewer {
+        try await send("POST", "/api/viewers", change)
+    }
+
+    func updateViewer(_ id: Int, _ change: ViewerChange) async throws -> Viewer {
+        try await send("PUT", "/api/viewers/\(id)", change)
+    }
+
+    func deleteViewer(_ id: Int) async throws {
+        var request = URLRequest(url: url("/api/viewers/\(id)"))
+        request.httpMethod = "DELETE"
+        _ = try await send(request)
+    }
+
+    /// Folders directly inside `path` of a library.
+    func folders(in library: String, path: String) async throws -> [String] {
+        var parts = URLComponents()
+        parts.queryItems = [URLQueryItem(name: "path", value: path)]
+        return try await get("/api/libraries/\(escape(library))/folders?\(parts.percentEncodedQuery ?? "")")
     }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
         try JSONDecoder().decode(T.self, from: await send(URLRequest(url: url(path))))
     }
 
-    private func put<T: Decodable>(_ path: String, _ body: [String: Any]) async throws -> T {
-        var request = URLRequest(url: url(path))
-        request.httpMethod = "PUT"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        return try JSONDecoder().decode(T.self, from: await send(request))
-    }
 
     func libraries() async throws -> [Library] {
         try await get("/api/libraries")
@@ -135,21 +235,21 @@ struct API {
     func play(_ item: Item, audio: Int? = nil) async throws -> URL {
         let query = audio.map { "?audio=\($0)" } ?? ""
         let info: PlayInfo = try await get("/api/items/\(item.id)/play\(query)")
-        return url(info.url)
+        return url(info.url) // already carries the token
     }
 
     func image(_ item: Item) -> URL {
-        url("/api/items/\(item.id)/image")
+        signed("/api/items/\(item.id)/image")
     }
 
     @discardableResult
     func saveProgress(_ item: Item, position: Double) async throws -> Item {
-        try await put("/api/items/\(item.id)/progress", ["position": position])
+        try await send("PUT", "/api/items/\(item.id)/progress", ["position": position])
     }
 
     @discardableResult
     func setWatched(_ item: Item, _ watched: Bool) async throws -> Item {
-        try await put("/api/items/\(item.id)/progress", ["watched": watched])
+        try await send("PUT", "/api/items/\(item.id)/progress", ["watched": watched])
     }
 
     /// Starts a rescan of every library; it runs on after this returns.
