@@ -13,6 +13,7 @@ struct DimsumApp: App {
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @State private var typing = false
     @State private var libraries: [Library]?
     @State private var error: String?
 
@@ -44,14 +45,18 @@ struct RootView: View {
                 WatchView(libraries: video).tabItem { Label("Watch", systemImage: "play.tv") }
             }
             if !music.isEmpty {
-                ListenView(libraries: music).tabItem { Label("Listen", systemImage: "music.note") }
+                ListenView().tabItem { Label("Listen", systemImage: "music.note") }
             }
+            SearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }
             SettingsView().tabItem { Label("Settings", systemImage: "gear") }
         }
         #if os(iOS)
         .safeAreaInset(edge: .bottom) {
-            NowPlayingCard().padding(.horizontal).padding(.bottom, 56)
+            // Hidden while typing, when the tab bar it sits on is under the keyboard.
+            if !typing { NowPlayingCard().padding(.horizontal).padding(.bottom, 56) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in typing = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in typing = false }
         #endif
     }
 
@@ -59,19 +64,30 @@ struct RootView: View {
         guard let api = model.api else { return }
         libraries = nil
         error = nil
-        do { libraries = try await api.libraries() }
+        do {
+            let found = try await api.libraries()
+            model.libraries = found
+            libraries = found
+        }
         catch { self.error = "Couldn't reach \(api.base.absoluteString).\n\(error.localizedDescription)" }
     }
 }
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @State private var scanned = false
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Server") {
                     Text(model.server?.absoluteString ?? "")
+                    Button(scanned ? "Looking for new files…" : "Look for New Files") {
+                        guard let api = model.api else { return }
+                        scanned = true
+                        Task { try? await api.scan() }
+                    }
+                    .disabled(scanned)
                     Button("Change server", role: .destructive) {
                         model.audio.stop()
                         model.server = nil

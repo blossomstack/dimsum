@@ -2,51 +2,96 @@ import SwiftUI
 
 struct ConnectView: View {
     @Environment(AppModel.self) private var model
+    @State private var discovery = Discovery()
     @State private var address = ""
-    @State private var checking = false
+    @State private var checking: String?
     @State private var error: String?
 
     var body: some View {
-        VStack(spacing: 24) {
-            Image("Logo").resizable().frame(width: 96, height: 96).clipShape(.rect(cornerRadius: 22))
-            Text("Connect to your Dimsum server").font(.title2.bold())
-            TextField("Server address, e.g. 192.168.1.20:8096", text: $address)
-                .textContentType(.URL)
-                .autocorrectionDisabled()
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.URL)
-                .textFieldStyle(.roundedBorder)
-                #endif
-                .onSubmit(connect)
-            if let error {
-                Text(error).foregroundStyle(.red).multilineTextAlignment(.center)
+        ScrollView {
+            VStack(spacing: 24) {
+                Image("Logo").resizable().frame(width: 96, height: 96).clipShape(.rect(cornerRadius: 22))
+                    .padding(.top, 60)
+                Text("Connect to your Dimsum server").font(.title2.bold()).multilineTextAlignment(.center)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("On this network").font(.headline)
+                        Spacer()
+                        if discovery.servers.isEmpty { ProgressView() }
+                    }
+                    if discovery.servers.isEmpty {
+                        Text("Looking for servers…").foregroundStyle(.secondary)
+                    }
+                    ForEach(discovery.servers) { server in
+                        Button { Task { await connect(server) } } label: {
+                            HStack {
+                                Image(systemName: "server.rack")
+                                Text(server.name)
+                                Spacer()
+                                if checking == server.name { ProgressView() } else { Image(systemName: "chevron.right").foregroundStyle(.tertiary) }
+                            }
+                            .padding()
+                            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Or type its address").font(.headline)
+                    TextField("e.g. 192.168.1.20:8096", text: $address)
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .textFieldStyle(.roundedBorder)
+                        #endif
+                        .onSubmit { Task { await connect(address) } }
+                    Button {
+                        Task { await connect(address) }
+                    } label: {
+                        Group { if checking == address { ProgressView() } else { Text("Connect") } }.frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(address.isEmpty || checking != nil)
+                }
+
+                if let error { Text(error).foregroundStyle(.red).multilineTextAlignment(.center) }
             }
-            Button(action: connect) {
-                if checking { ProgressView() } else { Text("Connect") }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(checking || address.isEmpty)
+            .padding()
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
         }
-        .padding(40)
-        .frame(maxWidth: 700)
+        .onAppear { discovery.start() }
+        .onDisappear { discovery.stop() }
     }
 
-    private func connect() {
-        guard let url = AppModel.serverURL(from: address) else {
-            error = "That doesn't look like a server address."
+    private func connect(_ server: Discovery.Server) async {
+        checking = server.name
+        defer { checking = nil }
+        do { await check(try await Discovery.resolve(server)) }
+        catch { self.error = "Couldn't reach \(server.name): \(error.localizedDescription)" }
+    }
+
+    private func connect(_ text: String) async {
+        guard let url = AppModel.serverURL(from: text) else {
+            error = "That doesn't look like an address."
             return
         }
-        checking = true
+        checking = text
+        defer { checking = nil }
+        await check(url)
+    }
+
+    private func check(_ url: URL) async {
         error = nil
-        Task {
-            do {
-                _ = try await API(base: url).libraries()
-                model.server = url
-            } catch {
-                self.error = "Couldn't reach \(url.absoluteString): \(error.localizedDescription)"
-            }
-            checking = false
+        do {
+            _ = try await API(base: url).libraries()
+            model.server = url
+        } catch {
+            self.error = "Couldn't reach \(url.absoluteString): \(error.localizedDescription)"
         }
     }
 }

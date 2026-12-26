@@ -19,102 +19,127 @@ extension View {
     }
 }
 
-struct WatchView: View {
-    let libraries: [Library]
+struct ShowRef: Hashable {
+    let library: String
+    let name: String
+}
 
-    var body: some View {
-        NavigationStack {
-            Group {
-                if libraries.count == 1, let only = libraries.first {
-                    VideoLibraryView(library: only)
-                } else {
-                    List(libraries) { lib in
-                        NavigationLink(value: lib) {
-                            Label("\(lib.name) (\(lib.count))", systemImage: lib.kind == .shows ? "tv" : "film")
-                        }
-                    }
-                    .navigationTitle("Watch")
-                }
-            }
+extension View {
+    /// Where video items, shows and libraries lead, for any stack showing them.
+    func videoDestinations() -> some View {
+        navigationDestination(for: Item.self) { ItemDetailView(item: $0) }
+            .navigationDestination(for: ShowRef.self) { ShowView(show: $0) }
             .navigationDestination(for: Library.self) { VideoLibraryView(library: $0) }
-        }
     }
 }
 
-/// Plays an item in the full-screen player, asking the server for the URL first.
-struct VideoLauncher: ViewModifier {
+struct WatchView: View {
     @Environment(AppModel.self) private var model
-    @Binding var request: Item?
-    @State private var target: VideoTarget?
-    @State private var error: String?
+    let libraries: [Library]
+    @State private var resume: [Item] = []
 
-    func body(content: Content) -> some View {
-        content
-            .onChange(of: request) { _, item in
-                guard let item, let api = model.api else { return }
-                model.audio.pause()
-                Task {
-                    do { target = VideoTarget(item: item, url: try await api.play(item)) }
-                    catch { self.error = error.localizedDescription }
-                    request = nil
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if !resume.isEmpty {
+                        Text("Continue Watching").font(.title2.bold()).padding(.horizontal)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: gridSpacing) {
+                                ForEach(resume) { item in
+                                    NavigationLink(value: item) {
+                                        VideoCard(item: item, title: item.show ?? item.title, subtitle: item.show == nil ? item.year.map(String.init) : "\(item.subtitle ?? "") · \(item.title)")
+                                            .frame(width: cardWidth * 1.4)
+                                    }
+                                    .cardButtonStyle()
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
+                    if libraries.count == 1, let only = libraries.first {
+                        VideoGrid(library: only)
+                    } else {
+                        Text("Libraries").font(.title2.bold()).padding(.horizontal)
+                        VStack(spacing: 0) {
+                            ForEach(libraries) { lib in
+                                NavigationLink(value: lib) {
+                                    HStack {
+                                        Label(lib.name, systemImage: lib.kind == .shows ? "tv" : "film")
+                                        Spacer()
+                                        Text("\(lib.count)").foregroundStyle(.secondary)
+                                        Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                                    }
+                                    .padding()
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Divider().padding(.leading)
+                            }
+                        }
+                    }
                 }
+                .padding(.vertical)
             }
-            .fullScreenCover(item: $target) { VideoPlayerView(target: $0).ignoresSafeArea() }
-            .alert("Can't play this", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-                Button("OK") {}
-            } message: { Text(error ?? "") }
+            .navigationTitle(libraries.count == 1 ? libraries[0].name : "Watch")
+            .videoDestinations()
+            .task(id: model.progressVersion) { await load() }
+            .refreshable { await load() }
+        }
+    }
+
+    private func load() async {
+        guard let api = model.api else { return }
+        resume = (try? await api.continueWatching()) ?? resume
     }
 }
 
 struct VideoLibraryView: View {
+    let library: Library
+
+    var body: some View {
+        ScrollView { VideoGrid(library: library).padding(.vertical) }
+            .navigationTitle(library.name)
+    }
+}
+
+/// A library's films, or its shows, as a grid of cards.
+struct VideoGrid: View {
     @Environment(AppModel.self) private var model
     let library: Library
     @State private var items: [Item] = []
     @State private var loading = true
-    @State private var playing: Item?
 
     var body: some View {
-        ScrollView {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: cardWidth), spacing: gridSpacing)], spacing: gridSpacing) {
             if library.kind == .shows {
-                grid(shows) { show in
-                    NavigationLink(value: ShowRef(name: show.key, episodes: show.value)) {
-                        card(show.value[0], title: show.key, subtitle: "\(show.value.count) episodes")
+                ForEach(shows, id: \.name) { show in
+                    NavigationLink(value: ShowRef(library: library.name, name: show.name)) {
+                        let left = show.episodes.filter { !$0.watched }.count
+                        VideoCard(item: show.episodes[0], title: show.name,
+                                  subtitle: left == 0 ? "All watched" : "\(left) of \(show.episodes.count) to watch")
                     }
                     .cardButtonStyle()
                 }
             } else {
-                grid(items.map { ($0.title, $0) }) { pair in
-                    Button { playing = pair.1 } label: { card(pair.1, title: pair.1.title, subtitle: pair.1.subtitle) }
+                ForEach(items) { item in
+                    NavigationLink(value: item) { VideoCard(item: item, title: item.title, subtitle: item.subtitle) }
                         .cardButtonStyle()
                 }
             }
         }
-        .overlay { if loading { ProgressView() } else if items.isEmpty { Text("Nothing here yet").foregroundStyle(.secondary) } }
-        .navigationTitle(library.name)
-        .navigationDestination(for: ShowRef.self) { ShowView(show: $0) }
-        .modifier(VideoLauncher(request: $playing))
-        .task { await load() }
-        .refreshable { await load() }
+        .padding(.horizontal)
+        .overlay {
+            if loading { ProgressView() }
+            else if items.isEmpty { Text("Nothing here yet").foregroundStyle(.secondary).padding(.top, 80) }
+        }
+        .task(id: model.progressVersion) { await load() }
     }
 
-    private var shows: [(key: String, value: [Item])] {
+    private var shows: [(name: String, episodes: [Item])] {
         Dictionary(grouping: items, by: { $0.show ?? "Other" })
-            .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
-    }
-
-    private func grid<T, V: View>(_ data: [T], @ViewBuilder cell: @escaping (T) -> V) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: cardWidth), spacing: gridSpacing)], spacing: gridSpacing) {
-            ForEach(Array(data.enumerated()), id: \.offset) { cell($0.element) }
-        }
-        .padding()
-    }
-
-    private func card(_ item: Item, title: String, subtitle: String?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Artwork(url: model.api!.image(item))
-            Text(title).font(.headline).lineLimit(2)
-            if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
-        }
+            .map { (name: $0.key, episodes: $0.value) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func load() async {
@@ -124,27 +149,92 @@ struct VideoLibraryView: View {
     }
 }
 
-struct ShowRef: Hashable {
-    let name: String
-    let episodes: [Item]
+/// Picture, title and how far along it is.
+struct VideoCard: View {
+    @Environment(AppModel.self) private var model
+    let item: Item
+    let title: String
+    let subtitle: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Artwork(url: model.api!.image(item))
+                .overlay(alignment: .bottom) { ProgressStripe(item: item) }
+                .overlay(alignment: .topTrailing) { WatchedBadge(item: item) }
+            Text(title).font(.headline).lineLimit(2)
+            if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+        }
+    }
+}
+
+struct ProgressStripe: View {
+    let item: Item
+
+    var body: some View {
+        if let p = item.progress {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.black.opacity(0.5))
+                    Capsule().fill(.tint).frame(width: geo.size.width * p)
+                }
+            }
+            .frame(height: 4)
+            .padding(8)
+        }
+    }
+}
+
+struct WatchedBadge: View {
+    let item: Item
+
+    var body: some View {
+        if item.watched {
+            Image(systemName: "checkmark.circle.fill")
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, .tint)
+                .font(.title3)
+                .padding(6)
+        }
+    }
 }
 
 struct ShowView: View {
     @Environment(AppModel.self) private var model
     let show: ShowRef
-    @State private var playing: Item?
+    @State private var episodes: [Item] = []
+    @State private var playing: PlayRequest?
 
     var body: some View {
         List {
+            if let next = upNext {
+                Section {
+                    Button {
+                        playing = PlayRequest(item: next, start: next.position, following: after(next))
+                    } label: {
+                        Label(next.position > 0 ? "Resume \(next.subtitle ?? next.title)" : "Play \(next.subtitle ?? next.title)", systemImage: "play.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
+            }
             ForEach(seasons, id: \.self) { season in
                 Section(season.map { "Season \($0)" } ?? "Episodes") {
-                    ForEach(show.episodes.filter { $0.season == season }) { ep in
-                        Button { playing = ep } label: {
+                    ForEach(episodes.filter { $0.season == season }) { ep in
+                        NavigationLink(value: ep) {
                             HStack(spacing: 16) {
-                                Artwork(url: model.api!.image(ep)).frame(width: cardWidth * 0.8)
-                                VStack(alignment: .leading) {
-                                    Text(ep.episode.map { "\($0). \(ep.title)" } ?? ep.title).font(.headline)
-                                    Text(ep.durationText).font(.caption).foregroundStyle(.secondary)
+                                Artwork(url: model.api!.image(ep))
+                                    .overlay(alignment: .bottom) { ProgressStripe(item: ep) }
+                                    .frame(width: cardWidth * 0.8)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(ep.episode.map { "\($0). \(ep.title)" } ?? ep.title).font(.headline).lineLimit(2)
+                                    HStack(spacing: 6) {
+                                        if ep.watched { Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint) }
+                                        Text(ep.position > 0 ? "\(Item.clock(ep.duration - ep.position)) left" : ep.durationText)
+                                    }
+                                    .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -154,9 +244,30 @@ struct ShowView: View {
         }
         .navigationTitle(show.name)
         .modifier(VideoLauncher(request: $playing))
+        .task(id: model.progressVersion) { await load() }
+        .refreshable { await load() }
+    }
+
+    /// The episode stopped part-way, else the first unwatched one after the last watched.
+    private var upNext: Item? {
+        if let started = episodes.first(where: { $0.position > 0 }) { return started }
+        let lastWatched = episodes.lastIndex(where: \.watched) ?? -1
+        return episodes[(lastWatched + 1)...].first { !$0.watched } ?? episodes.first { !$0.watched }
+    }
+
+    private func after(_ ep: Item) -> [Item] {
+        guard let i = episodes.firstIndex(of: ep) else { return [] }
+        return Array(episodes[(i + 1)...])
     }
 
     private var seasons: [Int?] {
-        Array(Set(show.episodes.map(\.season))).sorted { ($0 ?? 0) < ($1 ?? 0) }
+        Array(Set(episodes.map(\.season))).sorted { ($0 ?? 0) < ($1 ?? 0) }
+    }
+
+    private func load() async {
+        guard let api = model.api, let lib = model.libraries.first(where: { $0.name == show.library }) else { return }
+        let all = (try? await api.items(in: lib)) ?? []
+        episodes = all.filter { ($0.show ?? "Other") == show.name }
+            .sorted { ($0.season ?? 0, $0.episode ?? 0, $0.title) < ($1.season ?? 0, $1.episode ?? 0, $1.title) }
     }
 }
