@@ -139,7 +139,11 @@ final class AudioPlayer {
 
     private func load() {
         guard let api, let item = current else { return }
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
+        #else
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        #endif
         elapsed = 0
         artwork = nil
         Task { @MainActor in

@@ -1,3 +1,6 @@
+#if os(iOS)
+import AVKit
+#endif
 import SwiftUI
 
 /// Music: what's playing, artists as a row of portraits, then every album as a grid of covers.
@@ -405,6 +408,10 @@ struct NowPlayingCard: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Now Playing: \(track.title)")
+                #if os(iOS)
+                AirPlayButton(tint: UIColor(DS.Color.secondary))
+                    .frame(width: 28, height: 28)
+                #endif
                 Button { audio.toggle() } label: { Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill").font(.title3) }
                     .accessibilityLabel(audio.isPlaying ? "Pause" : "Play")
                 Button { audio.next() } label: { Image(systemName: "forward.fill").font(.title3) }
@@ -589,6 +596,10 @@ struct NowPlayingView: View {
                             .font(.title2)
                             .foregroundStyle(.white)
                             .buttonStyle(.plain)
+                            AirPlayButton()
+                                .frame(width: 44, height: 44)
+                                .background(Circle().fill(Color.white.opacity(0.16)))
+                                .padding(.top, 2)
                         }
                         .frame(maxWidth: .infinity)
                         .listRowBackground(Color.clear)
@@ -623,6 +634,25 @@ struct NowPlayingView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDragIndicator(.visible)
+    }
+}
+
+/// System AirPlay 2 route picker styled to match DS tokens.
+struct AirPlayButton: UIViewRepresentable {
+    var tint: UIColor = .white
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = tint
+        picker.activeTintColor = UIColor(DS.Color.accent)
+        picker.prioritizesVideoDevices = false
+        picker.accessibilityLabel = "AirPlay"
+        return picker
+    }
+
+    func updateUIView(_ picker: AVRoutePickerView, context: Context) {
+        picker.tintColor = tint
+        picker.activeTintColor = UIColor(DS.Color.accent)
     }
 }
 #endif

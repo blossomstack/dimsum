@@ -11,7 +11,7 @@ final class AppModel {
             UserDefaults.standard.set(server?.absoluteString, forKey: Self.serverKey)
             music = nil
             favorites.reset()
-            videos = nil
+            resetVideos()
             token = server.flatMap(Keychain.token(for:))
             viewer = nil
         }
@@ -39,7 +39,7 @@ final class AppModel {
         viewer = s.viewer
         music = nil
         favorites.reset()
-        videos = nil
+        resetVideos()
         libraries = []
         audio.stop()
     }
@@ -58,7 +58,7 @@ final class AppModel {
         viewer = nil
         music = nil
         favorites.reset()
-        videos = nil
+        resetVideos()
         audio.stop()
     }
 
@@ -74,7 +74,11 @@ final class AppModel {
 
     /// A frame from the video itself, even when a poster sits beside it: episode rows, backdrops.
     func still(_ item: Item) -> URL {
-        api?.image(item.id, still: true) ?? URL(string: "about:blank")!
+        still(item.id)
+    }
+
+    func still(_ id: Int) -> URL {
+        api?.image(id, still: true) ?? URL(string: "about:blank")!
     }
 
     /// A track's album cover, which may be another track's picture.
@@ -105,17 +109,95 @@ final class AppModel {
     /// Every track in the music libraries, loaded once.
     private(set) var music: MusicCatalog?
 
-    /// Every film and episode in the video libraries; reloaded when progress changes.
+    /// Every film and episode loaded so far from the video libraries; reloaded when progress changes.
     private(set) var videos: VideoCatalog?
+    /// Recently added films and shows from `/api/recent`; nil if not yet loaded or unsupported (404).
+    private(set) var recent: [RecentEntry]?
+    /// True when at least one video library still has more pages to load.
+    private(set) var hasMoreVideos = false
+    private(set) var isLoadingMoreVideos = false
+
+    private static let videoPageSize = 200
+    @ObservationIgnored private var videoItems: [Item] = []
+    @ObservationIgnored private var libraryOffsets: [String: Int] = [:]
+    @ObservationIgnored private var libraryTotals: [String: Int] = [:]
+
+    private func resetVideos() {
+        videos = nil
+        recent = nil
+        hasMoreVideos = false
+        isLoadingMoreVideos = false
+        videoItems = []
+        libraryOffsets = [:]
+        libraryTotals = [:]
+    }
+
+    @MainActor
+    func loadRecent(limit: Int = 20) async {
+        guard let api else { return }
+        do {
+            recent = try await api.recent(limit: limit)
+        } catch let error as API.Failure where error.code == 404 {
+            // Older server without /api/recent: Home falls back to VideoCatalog.recentlyAdded.
+            recent = nil
+        } catch {
+            // Transient network error: keep any previously loaded entries.
+        }
+    }
 
     @MainActor
     func loadVideos() async {
         guard let api else { return }
         var items: [Item] = []
+        var offsets: [String: Int] = [:]
+        var totals: [String: Int] = [:]
         for lib in libraries where lib.videos > 0 {
-            items += (try? await api.items(in: lib)) ?? []
+            if let page = try? await api.itemsPage(in: lib, limit: Self.videoPageSize, offset: 0, sort: .title) {
+                items += page.items
+                offsets[lib.name] = page.items.count
+                totals[lib.name] = page.total
+            }
         }
+        videoItems = items
+        libraryOffsets = offsets
+        libraryTotals = totals
+        hasMoreVideos = offsets.contains { $0.value < (totals[$0.key] ?? 0) }
         videos = VideoCatalog(items: items)
+    }
+
+    @MainActor
+    func loadMoreVideos() async {
+        guard let api, !isLoadingMoreVideos, hasMoreVideos else { return }
+        isLoadingMoreVideos = true
+        defer { isLoadingMoreVideos = false }
+        for lib in libraries where lib.videos > 0 {
+            let offset = libraryOffsets[lib.name] ?? 0
+            let total = libraryTotals[lib.name] ?? 0
+            guard offset < total else { continue }
+            guard let page = try? await api.itemsPage(in: lib, limit: Self.videoPageSize, offset: offset, sort: .title) else { break }
+            if page.items.isEmpty {
+                libraryTotals[lib.name] = offset
+            } else {
+                let existing = Set(videoItems.map(\.id))
+                videoItems += page.items.filter { !existing.contains($0.id) }
+                libraryOffsets[lib.name] = offset + page.items.count
+                libraryTotals[lib.name] = page.total
+            }
+            break
+        }
+        hasMoreVideos = libraryOffsets.contains { $0.value < (libraryTotals[$0.key] ?? 0) }
+        videos = VideoCatalog(items: videoItems)
+    }
+
+    /// Looks up a show in the loaded catalog, falling back to search if its page hasn't been loaded yet.
+    @MainActor
+    func loadShow(_ ref: ShowRef) async -> Show? {
+        if let existing = videos?.show(ref) { return existing }
+        guard let api, let found = try? await api.search(ref.name) else { return nil }
+        let eps = found
+            .filter { $0.kind == "episode" && $0.library == ref.library && $0.show == ref.name }
+            .sorted { ($0.season ?? 0, $0.episode ?? 0, $0.title) < ($1.season ?? 0, $1.episode ?? 0, $1.title) }
+        return eps.isEmpty ? nil : Show(ref: ref, episodes: eps)
     }
 
     init() {
