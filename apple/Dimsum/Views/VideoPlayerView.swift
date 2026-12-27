@@ -95,6 +95,9 @@ final class PlaybackSession {
     }
 
     func attach(to vc: AVPlayerViewController, video: ReadyVideo) {
+        #if os(iOS)
+        player.allowsExternalPlayback = true
+        #endif
         vc.player = player
         let overlay = UIHostingController(rootView: CaptionView(captions: captions))
         overlay.view.backgroundColor = .clear
