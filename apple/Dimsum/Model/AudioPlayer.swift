@@ -22,6 +22,8 @@ final class AudioPlayer {
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var artwork: MPMediaItemArtwork?
+    /// The album a track is on, for its cover and the system's Now Playing.
+    @ObservationIgnored var album: (Item) -> Album? = { _ in nil }
 
     var current: Item? { queue.indices.contains(index) ? queue[index] : nil }
     var upNext: ArraySlice<Item> { queue.indices.contains(index) ? queue[(index + 1)...] : [] }
@@ -153,7 +155,7 @@ final class AudioPlayer {
     @MainActor
     private func loadArtwork(for item: Item, api: API) async {
         #if canImport(UIKit)
-        guard let (data, _) = try? await URLSession.shared.data(from: api.image(item)),
+        guard let (data, _) = try? await URLSession.shared.data(from: api.image(album(item)?.cover ?? item.id)),
               let image = UIImage(data: data), current?.id == item.id else { return }
         artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
         updateNowPlaying()
@@ -170,6 +172,11 @@ final class AudioPlayer {
         ]
         if let artist = item.artist { info[MPMediaItemPropertyArtist] = artist }
         if let album = item.album { info[MPMediaItemPropertyAlbumTitle] = album }
+        if let artist = album(item)?.artist ?? item.albumArtist { info[MPMediaItemPropertyAlbumArtist] = artist }
+        if let genre = item.genre { info[MPMediaItemPropertyGenre] = genre }
+        if let n = item.track { info[MPMediaItemPropertyAlbumTrackNumber] = n }
+        if let n = item.disc { info[MPMediaItemPropertyDiscNumber] = n }
+        if let date = item.releaseDate.flatMap(Item.date) { info[MPMediaItemPropertyReleaseDate] = date }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }

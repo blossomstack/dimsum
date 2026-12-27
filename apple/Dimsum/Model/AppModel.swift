@@ -57,8 +57,18 @@ final class AppModel {
     /// An item's picture. Views showing it can still be drawn once more after the
     /// server is cleared (Change Server), so this never assumes one.
     func image(_ item: Item) -> URL {
-        api?.image(item) ?? URL(string: "about:blank")!
+        image(item.id)
     }
+
+    func image(_ id: Int) -> URL {
+        api?.image(id) ?? URL(string: "about:blank")!
+    }
+
+    /// A track's album cover, which may be another track's picture.
+    func cover(_ track: Item) -> URL {
+        image(music?.album(of: track)?.cover ?? track.id)
+    }
+
     let audio = AudioPlayer()
     var libraries: [Library] = []
 
@@ -77,6 +87,7 @@ final class AppModel {
         server = UserDefaults.standard.string(forKey: Self.serverKey).flatMap(URL.init(string:))
         token = server.flatMap(Keychain.token(for:))
         subtitleLanguage = UserDefaults.standard.string(forKey: Self.subtitleKey)
+        audio.album = { [weak self] in self?.music?.album(of: $0) }
     }
 
     @MainActor
@@ -86,7 +97,11 @@ final class AppModel {
         for lib in libraries where lib.tracks > 0 {
             tracks += ((try? await api.items(in: lib)) ?? []).filter { $0.kind == "track" }
         }
-        music = MusicCatalog(tracks: tracks)
+        if let albums = try? await api.albums() {
+            music = MusicCatalog(albums: albums, tracks: tracks)
+        } else {
+            music = MusicCatalog(tracks: tracks)
+        }
     }
 
     /// Accepts "host", "host:port" or a full URL; the server's default port is 8096.
@@ -103,38 +118,84 @@ final class AppModel {
 
 struct Album: Hashable, Identifiable {
     let title: String
+    /// Who the album is by: the album artist, "Various Artists" for compilations.
     let artist: String
+    /// In disc and track order.
     let tracks: [Item]
+    /// The item whose picture is the cover.
+    var cover: Int
+    var year: Int?
+    var releaseDate: String?
+    var genre: String?
+    var label: String?
+    var quality: Quality?
     var id: String { artist + "\u{1}" + title }
+
+    var duration: Double { tracks.reduce(0) { $0 + $1.duration } }
+    var discs: [Int] { Array(Set(tracks.map { $0.disc ?? 1 })).sorted() }
 }
 
 struct Artist: Hashable, Identifiable {
     let name: String
+    /// Oldest first; undated albums last.
     let albums: [Album]
     var id: String { name }
     var tracks: [Item] { albums.flatMap(\.tracks) }
 }
 
+private func byDiscAndTrack(_ a: Item, _ b: Item) -> Bool {
+    (a.disc ?? 1, a.track ?? 0, a.title) < (b.disc ?? 1, b.track ?? 0, b.title)
+}
+
 struct MusicCatalog {
     let albums: [Album]
     let artists: [Artist]
+    private let albumOfTrack: [Int: Album]
 
+    /// Albums as the server grouped them, filled in with the viewer's tracks.
+    init(albums info: [AlbumInfo], tracks: [Item]) {
+        let byID = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        self.init(albums: info.compactMap { a in
+            let tracks = a.trackIds.compactMap { byID[$0] }.sorted(by: byDiscAndTrack)
+            guard !tracks.isEmpty else { return nil }
+            return Album(title: a.album, artist: a.albumArtist ?? tracks[0].artist ?? "Unknown Artist", tracks: tracks,
+                         cover: a.cover, year: a.year, releaseDate: a.releaseDate, genre: a.genre, label: a.label,
+                         quality: a.quality)
+        })
+    }
+
+    /// Albums grouped here, for servers without `/api/albums`.
     init(tracks: [Item]) {
-        let grouped = Dictionary(grouping: tracks) { ($0.artist ?? "Unknown Artist") + "\u{1}" + ($0.album ?? "Unknown Album") }
-        albums = grouped.values.map { group in
-            let sorted = group.sorted { ($0.disc ?? 0, $0.track ?? 0, $0.title) < ($1.disc ?? 0, $1.track ?? 0, $1.title) }
-            return Album(title: sorted[0].album ?? "Unknown Album", artist: sorted[0].artist ?? "Unknown Artist", tracks: sorted)
+        let grouped = Dictionary(grouping: tracks.filter { $0.album != nil }) {
+            ($0.albumArtist ?? $0.artist ?? "Unknown Artist") + "\u{1}" + ($0.album ?? "")
         }
-        .sorted { a, b in
+        self.init(albums: grouped.values.map { group in
+            let sorted = group.sorted(by: byDiscAndTrack)
+            let first = sorted[0]
+            return Album(title: first.album ?? "", artist: first.albumArtist ?? first.artist ?? "Unknown Artist",
+                         tracks: sorted, cover: first.id, year: first.year, releaseDate: first.releaseDate,
+                         genre: first.genre, label: first.label, quality: first.quality)
+        })
+    }
+
+    private init(albums unsorted: [Album]) {
+        albums = unsorted.sorted { a, b in
             let byArtist = a.artist.localizedStandardCompare(b.artist)
             return byArtist == .orderedSame ? a.title.localizedStandardCompare(b.title) == .orderedAscending : byArtist == .orderedAscending
         }
         artists = Dictionary(grouping: albums, by: \.artist)
-            .map { Artist(name: $0.key, albums: $0.value) }
+            .map { name, albums in
+                Artist(name: name, albums: albums.sorted { a, b in
+                    (a.releaseDate ?? "~", a.title) < (b.releaseDate ?? "~", b.title)
+                })
+            }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var of: [Int: Album] = [:]
+        for album in albums { for t in album.tracks { of[t.id] = album } }
+        albumOfTrack = of
     }
 
-    func album(of track: Item) -> Album? {
-        albums.first { $0.tracks.contains { $0.id == track.id } }
-    }
+    func album(of track: Item) -> Album? { albumOfTrack[track.id] }
+
+    func artist(named name: String) -> Artist? { artists.first { $0.name == name } }
 }
