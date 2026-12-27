@@ -29,6 +29,7 @@ pub struct App {
     pub db: Db,
     pub hls: Hls,
     pub covers: Covers,
+    pub thumbs: art::Thumbs,
     pub scanning: tokio::sync::Mutex<()>,
     pub throttle: Throttle,
 }
@@ -684,7 +685,7 @@ async fn image(access: Access, State(app): Shared, Path(id): Path<i64>, Query(q)
         None => {
             let dest = cache_dir(&app, "images")?.join(format!("{id}-{}-v2.jpg", it.mtime));
             if it.info.video.is_some() || it.info.has_cover {
-                art::extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
+                app.thumbs.extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
                 dest
             } else if app.config.fetch_covers && it.kind == "track" {
                 if let Some(cached) = app.covers.cached(&it) {
@@ -778,7 +779,7 @@ mod tests {
             }
             let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), crate::encoder::Encoder::Software).unwrap();
             let covers = Covers::new(config.data_dir.join("cache").join("albums")).unwrap();
-            let app = Arc::new(App { config, db, hls, covers, scanning: Default::default(), throttle: Default::default() });
+            let app = Arc::new(App { config, db, hls, covers, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
             Server { app, _dir: dir }
         }
 
@@ -1401,7 +1402,7 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        let app = Arc::new(App { config, db, hls, covers, scanning: Default::default(), throttle: Default::default() });
+        let app = Arc::new(App { config, db, hls, covers, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
         let s = Server { app, _dir: dir };
 
         let (owner_token, _, kid_token) = owner_and_viewer(&s, &["Music"]).await;

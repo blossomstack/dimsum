@@ -46,7 +46,7 @@ async fn main() -> Result<()> {
     db.forget_unregistered(&config.libraries.iter().map(|l| l.name.clone()).collect::<Vec<_>>())?;
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
     let covers = covers::Covers::new(config.data_dir.join("cache").join("albums"))?;
-    let app = Arc::new(api::App { config, db, hls, covers, scanning: Default::default(), throttle: Default::default() });
+    let app = Arc::new(api::App { config, db, hls, covers, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.
     const CATALOG: i64 = 3;
