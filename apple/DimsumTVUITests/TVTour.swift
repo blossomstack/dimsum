@@ -207,6 +207,39 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
     }
 
+    /// The short loop for iterating (apple/ui-test.sh tv): connect, sign in, home, a film's page and back.
+    /// Only uses what every home screen has, a card for the part-watched Paper Boats.
+    func testSmoke() {
+        app.launchArguments = ["-server", "", "-subtitleLanguage", ""]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
+        type(server, into: app.textFields.firstMatch, "address field")
+        select(app.buttons["Connect"], "Connect")
+
+        let picker = app.staticTexts["Who's watching?"]
+        let tabs = app.tabBars.firstMatch
+        for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
+        if !picker.exists {
+            select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
+            select(app.buttons["Switch Viewer"], "Switch Viewer")
+        }
+        XCTAssertTrue(picker.waitForExistence(timeout: 10), "viewer picker")
+        select(button(containing: "Owner"), "Owner")
+        type("123456", into: app.secureTextFields["Owner code"], "owner code")
+        select(app.buttons["Sign In"], "Sign In")
+
+        let card = button(containing: "Paper Boats")
+        XCTAssertTrue(card.waitForExistence(timeout: 15), "home")
+        shot("s1-home")
+        select(card, "Paper Boats")
+        let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 10), "detail page")
+        shot("s2-detail")
+        remote.press(.menu)
+        if !focusReturns(to: card) { fail("Menu goes back home") }
+        shot("s3-back")
+    }
+
     /// Sets up a new server. Runs only with DIMSUM_FRESH_SERVER, a server that has no owner yet.
     func testOwnerSetup() throws {
         guard let fresh = ProcessInfo.processInfo.environment["DIMSUM_FRESH_SERVER"] else {

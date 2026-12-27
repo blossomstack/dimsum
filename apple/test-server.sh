@@ -2,19 +2,39 @@
 # Runs a server for the UI tests: generated media, owner "Owner" with code 123456,
 # Paper Boats part-watched, Night Garden's first episode watched and no favorites.
 # Usage: apple/test-server.sh [dir] [port]  (defaults: /tmp/dimsum-test 18096). Needs ffmpeg and cargo.
+# The server build and the media are shared by every checkout under ~/Library/Caches/dimsum;
+# <dir> holds only this run's config and data.
 set -eu
 dir=${1:-/tmp/dimsum-test}
 port=${2:-18096}
 root=$(cd "$(dirname "$0")/.." && pwd)
-media=$dir/media
+cache=${DIMSUM_CACHE:-$HOME/Library/Caches/dimsum}
+# Bump the version whenever the media below changes, so every checkout makes the new set.
+media=$cache/media-v2
 base=http://localhost:$port
+
+# lock <dir>: waits for a mkdir lock, taking over one whose holder has died.
+lock() {
+    until mkdir "$1" 2> /dev/null; do
+        holder=$(cat "$1/pid" 2> /dev/null || true)
+        if [ -n "$holder" ] && ! kill -0 "$holder" 2> /dev/null; then rm -rf "$1"; continue; fi
+        sleep 1
+    done
+    echo $$ > "$1/pid"
+}
+unlock() { if [ "$(cat "$1/pid" 2> /dev/null)" = $$ ]; then rm -rf "$1"; fi; }
+
+mkdir -p "$cache" "$dir"
+lock "$cache/media.lock"
+trap 'unlock "$cache/media.lock"' EXIT
 
 video() {
     ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=440 -t "$1" \
         -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 1 -y "$2"
 }
 
-if [ ! -d "$media/Movies" ]; then
+if [ ! -f "$media/.videos" ]; then
+    rm -rf "$media/Movies" "$media/Shows"
     mkdir -p "$media/Movies" "$media/Shows/Night Garden"
     video 240 "$media/Movies/Paper Boats (2021).mp4"
     printf '1\n00:00:01,000 --> 00:00:08,000\nHello from the subtitles.\n' > "$media/Movies/Paper Boats (2021).en.srt"
@@ -22,6 +42,7 @@ if [ ! -d "$media/Movies" ]; then
     video 90 "$media/Shows/Night Garden/Night.Garden.S01E01.Seeds.mp4"
     video 90 "$media/Shows/Night Garden/Night.Garden.S01E02.Roots.mp4"
     video 90 "$media/Shows/Night Garden/Night.Garden.S02E01.Bloom.mp4"
+    touch "$media/.videos"
 fi
 
 # song <file> <seconds> <title> <artist> <album> <track> [tag=value...]
@@ -76,6 +97,7 @@ if [ ! -f "$media/Music/.v2" ]; then
     done
     touch "$m/.v2"
 fi
+unlock "$cache/media.lock"
 
 mkdir -p "$dir/data"
 cat > "$dir/dimsum.json" <<EOF
@@ -91,8 +113,15 @@ cat > "$dir/dimsum.json" <<EOF
 }
 EOF
 
+# One build dir for every checkout: cargo only rebuilds what differs. Copy the binary
+# out under the lock so another checkout's build can't swap it before it starts.
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache/target}
+lock "$cache/build.lock"
+trap 'unlock "$cache/build.lock"' EXIT
 cargo build --release -q --manifest-path "$root/server/Cargo.toml"
-"$root/server/target/release/dimsum" --config "$dir/dimsum.json" &
+cp "$CARGO_TARGET_DIR/release/dimsum" "$dir/dimsum"
+unlock "$cache/build.lock"
+"$dir/dimsum" --config "$dir/dimsum.json" &
 server=$!
 trap 'kill $server' INT TERM EXIT
 until curl -sf "$base/api/server" > /dev/null; do sleep 0.5; done
