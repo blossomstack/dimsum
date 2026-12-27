@@ -17,44 +17,21 @@ struct ItemDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Artwork(url: model.image(item))
-                    .overlay(alignment: .bottom) { ProgressStripe(item: item) }
-                VStack(alignment: .leading, spacing: 4) {
-                    if item.kind == "episode", let show = item.show {
-                        Text(show).font(.headline).foregroundStyle(.secondary)
-                    }
-                    Text(item.title).font(.title.bold())
-                    Text(facts).font(.subheadline).foregroundStyle(.secondary)
-                }
-                playButtons
-                options
-                Button {
-                    toggleWatched()
-                } label: {
-                    Label(item.watched ? "Mark as Unwatched" : "Mark as Watched",
-                          systemImage: item.watched ? "checkmark.circle.fill" : "checkmark.circle")
-                }
-                if let next = following.first {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Next Episode").font(.headline)
-                        NavigationLink(value: next) {
-                            HStack(spacing: 12) {
-                                Artwork(url: model.image(next)).frame(width: cardWidth * 0.8)
-                                VStack(alignment: .leading) {
-                                    Text(next.title).font(.subheadline.bold()).lineLimit(2)
-                                    Text(next.subtitle ?? "").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.top, 8)
-                }
+            #if os(tvOS)
+            // Side by side, so Play is on screen for the remote to reach.
+            HStack(alignment: .top, spacing: 60) {
+                artwork.frame(width: 760)
+                VStack(alignment: .leading, spacing: 28) { details }
+                    .frame(maxWidth: 840, alignment: .leading)
             }
             .padding()
+            #else
+            VStack(alignment: .leading, spacing: 16) {
+                artwork
+                details
+            }
+            .padding()
+            #endif
         }
         .navigationTitle(item.kind == "episode" ? (item.subtitle ?? "") : "")
         #if os(iOS)
@@ -63,6 +40,47 @@ struct ItemDetailView: View {
         .modifier(VideoLauncher(request: $playing))
         .task { await loadOptions() }
         .task(id: model.progressVersion) { await refresh() }
+    }
+
+    private var artwork: some View {
+        Artwork(url: model.image(item))
+            .overlay(alignment: .bottom) { ProgressStripe(item: item) }
+    }
+
+    @ViewBuilder private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if item.kind == "episode", let show = item.show {
+                Text(show).font(.headline).foregroundStyle(.secondary)
+            }
+            Text(item.title).font(.title.bold())
+            Text(facts).font(.subheadline).foregroundStyle(.secondary)
+        }
+        playButtons
+        options
+        Button {
+            toggleWatched()
+        } label: {
+            Label(item.watched ? "Mark as Unwatched" : "Mark as Watched",
+                  systemImage: item.watched ? "checkmark.circle.fill" : "checkmark.circle")
+        }
+        if let next = following.first {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Next Episode").font(.headline)
+                NavigationLink(value: next) {
+                    HStack(spacing: 12) {
+                        Artwork(url: model.image(next)).frame(width: cardWidth * 0.8)
+                        VStack(alignment: .leading) {
+                            Text(next.title).font(.subheadline.bold()).lineLimit(2)
+                            Text(next.subtitle ?? "").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .rowButtonStyle()
+            }
+            .padding(.top, 8)
+        }
     }
 
     private var facts: String {

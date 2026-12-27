@@ -3,7 +3,7 @@
 A self-hosted media server for your own movies, shows and music, with an Apple TV and iPhone app.
 
 - **Server** (`server/`): one Rust binary. It catalogs your folders, serves files Apple devices can play as they are, repackages the rest into HLS without re-encoding, and re-encodes only when it has to (on the GPU when there is one).
-- **App** (`apple/`, coming next): one SwiftUI app for Apple TV and iPhone, with Watch and Listen, on Apple's own player.
+- **App** (`apple/`): one SwiftUI app for Apple TV and iPhone, with Watch and Listen, on Apple's own player. See [apple/README.md](apple/README.md) to build and test it.
 
 ## How playback works
 

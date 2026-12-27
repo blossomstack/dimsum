@@ -100,7 +100,7 @@ struct ArtistList: View {
                     .padding(.vertical, 8)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .rowButtonStyle()
             }
         }
         .padding(.vertical)
@@ -143,49 +143,63 @@ struct AlbumView: View {
     let album: Album
 
     var body: some View {
+        #if os(tvOS)
+        // Not a List: a row holding the artist link would take focus as one cell, hiding Play.
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                header
+                ForEach(Array(album.tracks.enumerated()), id: \.element.id) { i, track in row(i, track) }
+            }
+            .padding()
+        }
+        #else
         List {
             Section {
-                ForEach(Array(album.tracks.enumerated()), id: \.element.id) { i, track in
-                    Button {
-                        if let api = model.api { model.audio.play(album.tracks, from: i, api: api) }
-                    } label: {
-                        HStack {
-                            Text(track.track.map(String.init) ?? "").frame(width: 32, alignment: .trailing).foregroundStyle(.secondary)
-                            Text(track.title)
-                                .fontWeight(model.audio.current?.id == track.id ? .bold : .regular)
-                                .foregroundStyle(model.audio.current?.id == track.id ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-                            Spacer()
-                            Text(track.durationText).foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                ForEach(Array(album.tracks.enumerated()), id: \.element.id) { i, track in row(i, track) }
             } header: {
-                VStack(spacing: 16) {
-                    HStack(spacing: 20) {
-                        Artwork(url: model.image(album.tracks[0]), aspect: 1, symbol: "music.note").frame(width: cardWidth)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(album.title).font(.title2.bold()).foregroundStyle(Color.primary)
-                            NavigationLink(value: model.music?.artists.first { $0.name == album.artist }) {
-                                Text(album.artist).foregroundStyle(.tint)
-                            }
-                            .disabled(model.music == nil)
-                            Text("\(album.tracks.count) songs · \(Item.clock(album.tracks.reduce(0) { $0 + $1.duration }))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    PlayShuffleButtons(tracks: album.tracks)
-                }
-                .textCase(nil)
-                .padding(.bottom)
+                header.textCase(nil)
             }
         }
         .navigationTitle(album.title)
-        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+    }
+
+    private func row(_ i: Int, _ track: Item) -> some View {
+        Button {
+            if let api = model.api { model.audio.play(album.tracks, from: i, api: api) }
+        } label: {
+            HStack {
+                Text(track.track.map(String.init) ?? "").frame(width: 32, alignment: .trailing).foregroundStyle(.secondary)
+                Text(track.title)
+                    .fontWeight(model.audio.current?.id == track.id ? .bold : .regular)
+                    .foregroundStyle(model.audio.current?.id == track.id ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                Spacer()
+                Text(track.durationText).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .rowButtonStyle()
+    }
+
+    private var header: some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 20) {
+                Artwork(url: model.image(album.tracks[0]), aspect: 1, symbol: "music.note").frame(width: cardWidth)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(album.title).font(.title2.bold()).foregroundStyle(Color.primary)
+                    NavigationLink(value: model.music?.artists.first { $0.name == album.artist }) {
+                        Text(album.artist).foregroundStyle(.tint)
+                    }
+                    .disabled(model.music == nil)
+                    Text("\(album.tracks.count) songs · \(Item.clock(album.tracks.reduce(0) { $0 + $1.duration }))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            PlayShuffleButtons(tracks: album.tracks)
+        }
+        .padding(.bottom)
     }
 }
 

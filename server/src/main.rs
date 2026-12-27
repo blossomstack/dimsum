@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
     let encoder = encoder::pick(&config.ffmpeg).await?;
     tracing::info!(encoder = encoder.name(), "video encoder");
     let db = db::Db::open(&config.data_dir.join("dimsum.db"))?;
+    db.forget_unregistered(&config.libraries.iter().map(|l| l.name.clone()).collect::<Vec<_>>())?;
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
     let app = Arc::new(api::App { config, db, hls, scanning: Default::default(), throttle: Default::default() });
 

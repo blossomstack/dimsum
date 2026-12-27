@@ -74,9 +74,9 @@ struct ViewerPickerView: View {
                 VStack(spacing: 28) {
                     Text("Who's watching?").font(.largeTitle.bold()).padding(.top, 40)
                     if let viewers {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 24)], spacing: 24) {
+                        LazyVGrid(columns: columns(for: viewers.count), spacing: Self.spacing) {
                             ForEach(viewers) { v in
-                                Button { pick(v) } label: { ViewerBadge(viewer: v) }
+                                Button { pick(v) } label: { ViewerBadge(viewer: v, size: Self.badge) }
                                     .buttonStyle(.plain)
                             }
                         }
@@ -93,9 +93,31 @@ struct ViewerPickerView: View {
             }
             .task { await load() }
             .refreshable { await load() }
+            #if os(tvOS)
+            // A tvOS sheet is too small for the number pad; Menu still closes this.
+            .fullScreenCover(item: $asking) { CodeSheet(viewer: $0) }
+            #else
             .sheet(item: $asking) { CodeSheet(viewer: $0) }
+            #endif
         }
     }
+
+    #if os(tvOS)
+    private static let badge: CGFloat = 180
+    private static let spacing: CGFloat = 60
+
+    /// One centered row across the TV, up to six viewers a row.
+    private func columns(for count: Int) -> [GridItem] {
+        Array(repeating: GridItem(.fixed(Self.badge + 60), spacing: Self.spacing), count: min(max(count, 1), 6))
+    }
+    #else
+    private static let badge: CGFloat = 96
+    private static let spacing: CGFloat = 24
+
+    private func columns(for count: Int) -> [GridItem] {
+        [GridItem(.adaptive(minimum: 120), spacing: Self.spacing)]
+    }
+    #endif
 
     private func pick(_ v: Viewer) {
         guard let api = model.api else { return }
@@ -116,6 +138,8 @@ struct ViewerPickerView: View {
 struct ViewerBadge: View {
     let viewer: Viewer
     var size: CGFloat = 96
+    /// Off in rows, where the name sits beside the circle.
+    var named = true
 
     var body: some View {
         VStack(spacing: 8) {
@@ -131,8 +155,10 @@ struct ViewerBadge: View {
                             .padding(6).background(.black.opacity(0.55), in: Circle())
                     }
                 }
-            Text(viewer.name).font(.headline).lineLimit(1)
-            if viewer.owner { Text("Owner").font(.caption).foregroundStyle(.secondary) }
+            if named {
+                Text(viewer.name).font(.headline).lineLimit(1)
+                if viewer.owner { Text("Owner").font(.caption).foregroundStyle(.secondary) }
+            }
         }
     }
 
@@ -156,32 +182,56 @@ struct CodeSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
-                ViewerBadge(viewer: viewer, size: 72)
-                SecureField(viewer.owner ? "Owner code" : "PIN", text: $code)
-                    #if os(iOS)
-                    .keyboardType(viewer.owner ? .default : .numberPad)
-                    .textFieldStyle(.roundedBorder)
-                    #endif
-                    .textContentType(.password)
-                    .focused($focused)
-                    .onSubmit { Task { await signIn() } }
-                    .frame(maxWidth: 280)
+                ViewerBadge(viewer: viewer, size: Self.badge)
+                #if os(tvOS)
+                if viewer.owner { field } else { PinPad(pin: $code) }
+                #else
+                field
+                #endif
                 if let error { Text(error).foregroundStyle(.red).multilineTextAlignment(.center) }
                 Button {
                     Task { await signIn() }
                 } label: {
-                    Group { if busy { ProgressView() } else { Text("Sign In") } }.frame(maxWidth: 280)
+                    Group { if busy { ProgressView() } else { Text("Sign In") } }.frame(maxWidth: Self.width)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(code.isEmpty || busy)
+                #if !os(tvOS)
                 Spacer()
+                #endif
             }
+            #if os(tvOS)
+            // Full screen and centered; Menu goes back to the picker.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.ultraThickMaterial)
+            #else
             .padding(.top, 32)
             .padding()
             .toolbar { Button("Cancel") { dismiss() } }
+            #endif
             .onAppear { focused = true }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    #if os(tvOS)
+    private static let width: CGFloat = 480
+    private static let badge: CGFloat = 120
+    #else
+    private static let width: CGFloat = 280
+    private static let badge: CGFloat = 72
+    #endif
+
+    private var field: some View {
+        SecureField(viewer.owner ? "Owner code" : "PIN", text: $code)
+            #if os(iOS)
+            .keyboardType(viewer.owner ? .default : .numberPad)
+            .textFieldStyle(.roundedBorder)
+            #endif
+            .textContentType(.password)
+            .focused($focused)
+            .onSubmit { Task { await signIn() } }
+            .frame(maxWidth: Self.width)
     }
 
     private func signIn() async {
@@ -198,6 +248,57 @@ struct CodeSheet: View {
     }
 }
 
+#if os(tvOS)
+/// Digits picked with the remote, instead of the full-screen keyboard.
+struct PinPad: View {
+    @Binding var pin: String
+    var maxLength = 8
+
+    private let rows = [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]]
+
+    var body: some View {
+        VStack(spacing: 24) {
+            HStack(spacing: 16) {
+                ForEach(0..<max(pin.count, 4), id: \.self) { i in
+                    Circle()
+                        .fill(i < pin.count ? AnyShapeStyle(.primary) : AnyShapeStyle(.quaternary))
+                        .frame(width: 20, height: 20)
+                }
+            }
+            .frame(height: 28)
+            .accessibilityElement()
+            .accessibilityLabel("\(pin.count) digits")
+            Grid(horizontalSpacing: 20, verticalSpacing: 20) {
+                ForEach(rows, id: \.self) { row in
+                    GridRow { ForEach(row, id: \.self) { key($0) } }
+                }
+                GridRow {
+                    Button { pin = "" } label: { Image(systemName: "xmark").frame(width: 100, height: 60) }
+                        .accessibilityLabel("Clear")
+                        .disabled(pin.isEmpty)
+                    key("0")
+                    Button { pin = String(pin.dropLast()) } label: { Image(systemName: "delete.left").frame(width: 100, height: 60) }
+                        .accessibilityLabel("Delete")
+                        .disabled(pin.isEmpty)
+                }
+            }
+            .font(.title2.monospacedDigit())
+        }
+        .focusSection()
+    }
+
+    private func key(_ digit: String) -> some View {
+        Button { if pin.count < maxLength { pin += digit } } label: { Text(digit).frame(width: 100, height: 60) }
+    }
+}
+#endif
+
+#if os(tvOS)
+let rowBadge: CGFloat = 60
+#else
+let rowBadge: CGFloat = 36
+#endif
+
 /// The owner's list of viewers.
 struct ManageViewersView: View {
     @Environment(AppModel.self) private var model
@@ -206,14 +307,21 @@ struct ManageViewersView: View {
 
     var body: some View {
         List {
+            #if os(tvOS)
+            // Toolbar buttons are hard to reach with the remote; this is a row like the rest.
+            Section {
+                NavigationLink {
+                    ViewerEditor(viewer: nil) { Task { await load() } }
+                } label: { Label("Add Viewer", systemImage: "plus") }
+            }
+            #endif
             Section {
                 ForEach(viewers) { v in
                     NavigationLink {
                         ViewerEditor(viewer: v) { Task { await load() } }
                     } label: {
                         HStack(spacing: 12) {
-                            ViewerBadge(viewer: v, size: 36).labelsHidden()
-                                .frame(width: 44)
+                            ViewerBadge(viewer: v, size: rowBadge, named: false)
                             VStack(alignment: .leading) {
                                 Text(v.name)
                                 Text(v.owner ? "Owner · sees everything" : (v.locked ? "PIN" : "No PIN"))
@@ -227,12 +335,14 @@ struct ManageViewersView: View {
             }
         }
         .navigationTitle("Viewers")
+        #if !os(tvOS)
         .toolbar {
             Button { adding = true } label: { Label("Add Viewer", systemImage: "plus") }
         }
         .sheet(isPresented: $adding) {
             NavigationStack { ViewerEditor(viewer: nil) { Task { await load() } } }
         }
+        #endif
         .task { await load() }
     }
 
@@ -299,6 +409,13 @@ struct ViewerEditor: View {
                 }
             }
             if let error { Text(error).foregroundStyle(.red) }
+            #if os(tvOS)
+            // In the form rather than the toolbar, where the remote reaches it; Menu cancels.
+            Section {
+                Button("Save") { Task { await save() } }
+                    .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            #endif
             if let viewer, !viewer.owner {
                 Button("Remove Viewer", role: .destructive) { confirmDelete = true }
             }
@@ -307,6 +424,7 @@ struct ViewerEditor: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        #if !os(tvOS)
         .toolbar {
             if viewer == nil {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -316,6 +434,7 @@ struct ViewerEditor: View {
                     .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
+        #endif
         .confirmationDialog("Remove \(viewer?.name ?? "")?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Remove", role: .destructive) { Task { await remove() } }
         } message: {

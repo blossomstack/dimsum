@@ -1,0 +1,51 @@
+# Dimsum for iPhone and Apple TV
+
+One SwiftUI target, `Dimsum`, builds for both iOS and tvOS (`supportedDestinations` in `project.yml`). Platform differences are `#if os(tvOS)` in the views. The Xcode project is generated and not checked in.
+
+Needs Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+
+```sh
+cd apple
+cp Config/Local.example.xcconfig Config/Local.xcconfig   # your team, for running on devices
+xcodegen generate
+open Dimsum.xcodeproj
+```
+
+## Build
+
+```sh
+xcodebuild -project Dimsum.xcodeproj -scheme Dimsum -destination 'platform=iOS Simulator,name=iPhone 17' build
+xcodebuild -project Dimsum.xcodeproj -scheme Dimsum -destination 'platform=tvOS Simulator,name=Apple TV 4K (3rd generation) (at 1080p)' build
+```
+
+## UI tests
+
+There is no CI for the app, so run both tours before merging app changes. They need a server with known media:
+
+```sh
+./test-server.sh   # from apple/; http://localhost:18096, owner "Owner" with code 123456
+```
+
+It makes the test media with ffmpeg (once, under `/tmp/dimsum-test`), runs the server from `../server`, creates the owner and sets the progress the tours expect. Pass a directory and port to run another (`./test-server.sh /tmp/other 18097`). Restart it before the iOS tour: the tours change progress and viewers.
+
+| Scheme | Target | Tests |
+|---|---|---|
+| `Dimsum` | `DimsumUITests` (iOS) | `Tour` walks every screen by touch; `Viewers` limits a viewer to one folder |
+| `DimsumTV` | `DimsumTVUITests` (tvOS) | `TVTour` walks connect, sign-in, Watch, Listen, Search, Settings, Viewers and the PIN pad with Siri Remote presses |
+
+```sh
+TEST_RUNNER_DIMSUM_TEST_SERVER=http://localhost:18096 \
+  xcodebuild test -project Dimsum.xcodeproj -scheme Dimsum -destination 'platform=iOS Simulator,name=iPhone 17'
+TEST_RUNNER_DIMSUM_TEST_SERVER=http://localhost:18096 \
+  xcodebuild test -project Dimsum.xcodeproj -scheme DimsumTV -destination 'platform=tvOS Simulator,name=Apple TV 4K (3rd generation) (at 1080p)'
+```
+
+Screenshots of each screen go to `DIMSUM_SHOTS` (`/tmp/dimsum-ui` for iOS, `/tmp/dimsum-tv-ui` for tvOS); look through them, since the tests only check that screens are reachable. `TVTour.testOwnerSetup` also runs the first-run setup when `TEST_RUNNER_DIMSUM_FRESH_SERVER` points at a server with no owner yet.
+
+## Apple TV notes
+
+- Every control must be reachable with the arrows. Prefer the system button style for rows (`rowButtonStyle()`, `cardButtonStyle()`); `.plain` buttons barely show focus on TV.
+- Keep toolbar buttons off tvOS screens; put the action in the content (Add Viewer, Save).
+- A List row holding a `NavigationLink` takes focus as one cell, hiding any other buttons in it.
+- Menu backs out of everything: pushed pages, the player, the PIN pad and code screen (full-screen covers).
+- The tvOS icon and Top Shelf images are drawn by `swift Design/tv-icons.swift`.
