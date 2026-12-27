@@ -127,6 +127,7 @@ final class TVTour: XCTestCase {
         shot("15-artist")
         remote.press(.menu)
         remote.press(.menu)
+        XCTAssertTrue(app.staticTexts["Music"].waitForExistence(timeout: 10), "back on Music")
 
         // Now Playing sits atop Music and opens full screen; Play/Pause and Repeat work on it.
         select(button(beginningWith: "Now Playing"), "Now Playing")

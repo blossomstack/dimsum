@@ -6,8 +6,10 @@ import SwiftUI
 /// Music: what's playing, artists as a row of portraits, then every album as a grid of covers.
 struct MusicView: View {
     @Environment(AppModel.self) private var model
+    @State private var visits = 0
 
     var body: some View {
+        let _ = visits
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.shelfGap * 0.8) {
@@ -44,6 +46,7 @@ struct MusicView: View {
             .miniPlayerClearance()
             .pageTitle("Music")
             .musicDestinations()
+            .onAppear { visits += 1 }
             .task { await model.loadMusic() }
             .refreshable {
                 await model.loadMusic(force: true)
