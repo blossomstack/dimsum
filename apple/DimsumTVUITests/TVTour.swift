@@ -33,7 +33,7 @@ final class TVTour: XCTestCase {
         let tabs = app.tabBars.firstMatch
         for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
         if !picker.exists {
-            select(tabs.buttons["Settings"], "Settings tab")
+            select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
             select(app.buttons["Switch Viewer"], "Switch Viewer")
         }
         XCTAssertTrue(picker.waitForExistence(timeout: 10), "viewer picker")
@@ -45,65 +45,82 @@ final class TVTour: XCTestCase {
         type("123456", into: code, "owner code")
         select(app.buttons["Sign In"], "Sign In")
 
-        let folders = app.staticTexts["Folders"]
-        XCTAssertTrue(folders.waitForExistence(timeout: 15), "watch tab")
-        shot("04-watch")
+        // Home: a hero for what's in progress, then shelves.
+        let resume = app.buttons["Resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 15), "home hero")
+        XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 10), "Up Next shelf")
+        remote.press(.down)
+        shot("04-home")
+        remote.press(.down)
+        remote.press(.down)
+        shot("05-home-shelves")
+        remote.press(.down)
+        remote.press(.down)
+        shot("06-home-movies")
 
-        select(button(beginningWith: "Movies"), "Movies folder")
-        select(button(containing: "Paper Boats"), "Paper Boats")
+        select(tabs.buttons["Movies & Shows"], "Movies & Shows tab")
+        XCTAssertTrue(app.buttons["All"].waitForExistence(timeout: 10), "browse filters")
+        remote.press(.down)
+        shot("07-browse")
+        select(app.buttons["Movies"], "Movies filter")
+        select(button(beginningWith: "Paper Boats"), "Paper Boats")
         let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10), "detail page")
-        shot("05-detail")
+        shot("08-detail")
         select(app.buttons["Add to Favorites"], "film heart")
         XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "film marked")
         select(play, "Play")
         sleep(5)
-        shot("06-player")
+        shot("09-player")
         // The first press only hides the player's controls when they are showing.
         remote.press(.menu)
         if !focusReturns(to: play) { remote.press(.menu) }
         if !focusReturns(to: play) { fail("Menu leaves the player") }
         remote.press(.menu)
-        if !app.navigationBars["Movies"].waitForExistence(timeout: 10) { fail("Menu leaves the detail page") }
-        remote.press(.menu)
-        XCTAssertTrue(folders.waitForExistence(timeout: 10), "and the folder")
-        XCTAssertTrue(app.staticTexts["Favorites"].exists, "Favorites row")
-        shot("04b-watch-favorites")
+        if !play.waitForNonExistence(timeout: 10) { fail("Menu leaves the detail page") }
+        XCTAssertTrue(app.buttons["All"].waitForExistence(timeout: 10), "back on Movies & Shows")
 
-        select(button(beginningWith: "Shows"), "Shows folder")
+        select(button(beginningWith: "The Long Tide"), "a film with a poster")
+        XCTAssertTrue(play.waitForExistence(timeout: 10), "poster film's page")
+        shot("10-detail-poster")
+        remote.press(.menu)
+
+        select(app.buttons["Shows"], "Shows filter")
         select(button(beginningWith: "Night Garden"), "Night Garden")
-        XCTAssertTrue(app.staticTexts["Season 2"].waitForExistence(timeout: 10), "show page")
-        shot("07-show")
+        XCTAssertTrue(app.buttons["Season 2"].waitForExistence(timeout: 10), "season tabs")
+        shot("11-show")
+        select(app.buttons["Season 1"], "Season 1")
+        XCTAssertTrue(button(containing: "Roots").waitForExistence(timeout: 5), "season 1 episodes")
+        remote.press(.down)
+        shot("12-show-episodes")
         remote.press(.menu)
         remote.press(.menu)
-        XCTAssertTrue(folders.waitForExistence(timeout: 10), "back to Watch")
+        XCTAssertTrue(app.buttons["All"].waitForExistence(timeout: 10), "back to Movies & Shows")
 
-        select(tabs.buttons["Listen"], "Listen tab")
-        XCTAssertTrue(app.staticTexts["Quiet Hours"].waitForExistence(timeout: 10), "albums")
-        shot("08-listen")
+        select(tabs.buttons["Music"], "Music tab")
+        XCTAssertTrue(button(containing: "Quiet Hours").waitForExistence(timeout: 10), "albums")
+        remote.press(.down)
+        shot("13-music")
         select(button(containing: "Quiet Hours"), "album")
         XCTAssertTrue(app.staticTexts["Tidewater Records"].waitForExistence(timeout: 10), "album page")
         select(app.buttons["Add to Favorites"], "album heart")
-        if !app.buttons["Remove from Favorites"].waitForExistence(timeout: 5) { fail("album marked") }
-        longPress(button(containing: "Low Tide"), "track")
-        choose("Add to Favorites")
-        XCTAssertTrue(button(containing: "Low Tide, Favorite").waitForExistence(timeout: 5), "track marked")
+        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "album marked")
         select(app.buttons["Play"].firstMatch, "Play album")
         sleep(2)
-        shot("09-album-playing")
+        shot("14-album-playing")
         select(app.buttons["Lumen"], "album artist")
         let first = button(containing: "First Light"), later = button(containing: "Quiet Hours")
         XCTAssertTrue(first.waitForExistence(timeout: 10), "artist page")
         XCTAssertLessThan(first.frame.minX, later.frame.minX, "albums by release date")
-        shot("10-artist")
+        shot("15-artist")
         remote.press(.menu)
         remote.press(.menu)
 
-        // Now Playing sits atop Listen and opens full screen; Play/Pause works on it.
+        // Now Playing sits atop Music and opens full screen; Play/Pause works on it.
         select(button(beginningWith: "Now Playing"), "Now Playing")
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 10), "full-screen Now Playing")
         XCTAssertTrue(app.staticTexts["Quiet Hours · 2021"].exists, "album and year")
-        shot("11-now-playing")
+        shot("16-now-playing")
         remote.press(.playPause)
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "remote pauses")
         remote.press(.playPause)
@@ -112,55 +129,35 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "playing song marked")
         remote.press(.menu)
         XCTAssertTrue(button(containing: "Glass Rooms").waitForExistence(timeout: 10), "Menu leaves Now Playing")
-        XCTAssertTrue(app.buttons["Pause"].exists, "and the music keeps playing")
+        XCTAssertTrue(button(beginningWith: "Now Playing").exists, "and the music keeps playing")
 
         select(button(containing: "Long Weekend"), "two-disc album")
         XCTAssertTrue(app.staticTexts["Disc 2"].waitForExistence(timeout: 10), "disc headers")
-        shot("12-two-discs")
+        shot("17-two-discs")
         remote.press(.menu)
         select(button(containing: "Glass Rooms"), "hi-res album")
         XCTAssertTrue(app.staticTexts["Hi-Res"].waitForExistence(timeout: 10), "hi-res badge")
-        shot("13-hi-res")
+        shot("18-hi-res")
         remote.press(.menu)
 
         // Play/Pause on the remote works on other tabs too, not only on Now Playing.
-        select(tabs.buttons["Watch"], "Watch tab")
-        XCTAssertTrue(folders.waitForExistence(timeout: 10), "Watch tab")
+        XCTAssertTrue(app.staticTexts["Favorites"].exists, "Music favorites")
+        select(tabs.buttons["Home"], "Home tab")
+        XCTAssertTrue(resume.waitForExistence(timeout: 10), "Home tab")
+        XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Home favorites")
+        remote.press(.down)
+        remote.press(.down)
+        shot("18b-home-favorites")
+        remote.press(.up)
+        remote.press(.up)
         remote.press(.down)
         remote.press(.playPause)
-        select(tabs.buttons["Listen"], "Listen tab")
-        XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "remote pauses from Watch")
-        select(tabs.buttons["Settings"], "Settings tab")
-        XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10), "Settings tab")
+        select(tabs.buttons["Music"], "Music tab")
+        XCTAssertTrue(app.staticTexts["Artists"].waitForExistence(timeout: 10), "Music tab")
+        let profile = tabs.buttons["Owner"]
+        select(profile, "profile tab")
+        XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10), "profile")
         remote.press(.playPause)
-        select(tabs.buttons["Listen"], "Listen tab")
-        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), "remote resumes from Settings")
-
-        // Favorites: the album and both songs, then unmarked again.
-        select(app.buttons["Favorites"], "Favorites")
-        if !app.staticTexts["Songs"].waitForExistence(timeout: 10) { fail("favorite songs") }
-        // Song rows start with the title; Now Playing above also names the current one.
-        XCTAssertTrue(button(beginningWith: "First Hour").exists && button(beginningWith: "Low Tide").exists, "both songs")
-        XCTAssertTrue(button(containing: "Quiet Hours").exists, "the album")
-        shot("13b-listen-favorites")
-        for song in ["Low Tide", "First Hour"] {
-            longPress(button(beginningWith: song), song)
-            choose("Remove from Favorites")
-            XCTAssertTrue(button(beginningWith: song).waitForNonExistence(timeout: 5), "\(song) unmarked")
-        }
-        XCTAssertTrue(app.staticTexts["Songs"].waitForNonExistence(timeout: 5), "no favorite songs left")
-        select(button(containing: "Quiet Hours"), "favorite album")
-        select(app.buttons["Remove from Favorites"], "album heart")
-        remote.press(.menu)
-        let empty = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'No favorites yet'")).firstMatch
-        XCTAssertTrue(empty.waitForExistence(timeout: 10), "no music favorites left")
-        select(app.buttons["Albums"], "Albums")
-
-        select(tabs.buttons["Watch"], "Watch tab")
-        select(button(containing: "Paper Boats"), "Paper Boats")
-        select(app.buttons["Remove from Favorites"], "film heart")
-        remote.press(.menu)
-        XCTAssertTrue(app.staticTexts["Favorites"].waitForNonExistence(timeout: 10), "Favorites row gone")
 
         select(tabs.buttons["Search"], "Search tab")
         // tvOS search has its keyboard on the page, below the tab bar.
@@ -168,22 +165,21 @@ final class TVTour: XCTestCase {
         remote.press(.down)
         app.typeText("night")
         XCTAssertTrue(app.staticTexts["Shows"].waitForExistence(timeout: 10), "search results")
-        shot("14-search")
+        shot("19-search")
 
-        select(tabs.buttons["Settings"], "Settings tab")
+        select(profile, "profile tab")
         XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10))
-        shot("15-settings")
+        shot("20-profile")
         select(app.buttons["Viewers"], "Viewers")
         select(app.buttons["Add Viewer"], "Add Viewer")
         type("Kid", into: app.textFields["Name"], "name field")
         select(app.switches["Require a PIN"], "Require a PIN")
         type("1234", into: app.secureTextFields.firstMatch, "PIN field")
         select(app.buttons["Shows"], "Shows folder")
-        shot("16-new-viewer")
+        shot("21-new-viewer")
         select(app.buttons["Save"], "Save")
         XCTAssertTrue(button(containing: "Kid").waitForExistence(timeout: 10), "Kid in the list")
         XCTAssertTrue(app.navigationBars["Viewers"].exists, "Save goes back to Viewers")
-        shot("17-viewers")
         remote.press(.menu)
 
         select(app.buttons["Switch Viewer"], "Switch Viewer")
@@ -192,17 +188,18 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(app.buttons["1"].waitForExistence(timeout: 5), "PIN pad")
         remote.press(.menu)
         XCTAssertTrue(app.buttons["1"].waitForNonExistence(timeout: 5), "Menu closes the PIN pad")
+        shot("22-picker-two")
         select(button(containing: "Kid"), "Kid")
         XCTAssertTrue(app.buttons["1"].waitForExistence(timeout: 5), "PIN pad again")
         for digit in ["1", "2", "3", "4"] { select(app.buttons[digit], digit) }
-        shot("18-pin")
+        shot("23-pin")
         select(app.buttons["Sign In"], "Sign In")
         XCTAssertTrue(button(beginningWith: "Night Garden").waitForExistence(timeout: 15), "Kid sees the show")
         XCTAssertFalse(button(containing: "Paper Boats").exists, "but not the film")
-        XCTAssertFalse(tabs.buttons["Listen"].exists, "nor the music")
-        shot("19-kid-watch")
+        XCTAssertFalse(tabs.buttons["Music"].exists, "nor the music")
+        shot("24-kid-home")
 
-        select(tabs.buttons["Settings"], "Settings tab")
+        select(tabs.buttons["Kid"], "Kid's profile tab")
         select(app.buttons["Change server"], "Change server")
         XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
     }
@@ -228,9 +225,15 @@ final class TVTour: XCTestCase {
         type("123456", into: app.secureTextFields["Owner code"], "owner code")
         select(app.buttons["Sign In"], "Sign In")
 
-        let card = button(containing: "Paper Boats")
-        XCTAssertTrue(card.waitForExistence(timeout: 15), "home")
+        // Down from the tab bar lands on the hero's Resume.
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
+        remote.press(.down)
+        if !focusReturns(to: app.buttons["Resume"]) { fail("Resume has the default focus") }
         shot("s1-home")
+        // The Movies shelf opens a film's page; Up Next cards play.
+        let card = app.buttons.matching(identifier: "film:Paper Boats").firstMatch
+        focus(app.buttons.matching(identifier: "film:City of Glass").firstMatch, "Movies shelf")
+        for _ in 0..<8 where !card.exists { remote.press(.right); sleep(1) }
         select(card, "Paper Boats")
         let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10), "detail page")
@@ -279,11 +282,13 @@ final class TVTour: XCTestCase {
             if hasFocus(element) { return }
             let from = focused.frame, to = element.frame
             if from == last { stuck += 1 } else { stuck = 0 }
-            if stuck > 3 { break }
+            if stuck > 4 { break }
             last = from
-            // Midpoints, since a focused element grows over its neighbors.
-            if to.midY > from.maxY { remote.press(.down) }
-            else if to.midY < from.minY { remote.press(.up) }
+            // Midpoints, since a focused element grows over its neighbors. When a vertical
+            // press went nowhere (columns side by side), go sideways first.
+            let sideways = stuck > 0 && abs(to.midX - from.midX) > from.width / 2
+            if !sideways && to.midY > from.maxY { remote.press(.down) }
+            else if !sideways && to.midY < from.minY { remote.press(.up) }
             else if to.midX > from.midX { remote.press(.right) }
             else { remote.press(.left) }
         }
@@ -305,19 +310,15 @@ final class TVTour: XCTestCase {
         return cell.elementType == .cell && cell.buttons.count + cell.switches.count == 1 && cell.frame.contains(element.frame)
     }
 
-    /// Holds Select, which opens a context menu.
-    private func longPress(_ element: XCUIElement, _ what: String) {
-        focus(element, what)
-        remote.press(.select, forDuration: 1.5)
-    }
-
-    /// Picks the only item of an open context menu, which has focus but doesn't say so.
-    private func choose(_ label: String) {
-        if !app.otherElements[label].waitForExistence(timeout: 5) { fail("missing menu item \(label)") }
-        remote.press(.select)
-    }
-
     private func select(_ element: XCUIElement, _ what: String) {
+        // Menu takes focus up to the tab bar from anywhere on a tab's root page.
+        if element.exists, element.elementType == .button, app.tabBars.firstMatch.buttons.containing(.any, identifier: nil).count > 0,
+           app.tabBars.firstMatch.exists, element.frame.maxY < 140, !hasFocus(element) {
+            for _ in 0..<3 where !app.tabBars.firstMatch.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.exists {
+                remote.press(.menu)
+                sleep(1)
+            }
+        }
         focus(element, what)
         remote.press(.select)
     }

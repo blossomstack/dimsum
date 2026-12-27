@@ -279,8 +279,9 @@ struct API {
         image(item.id)
     }
 
-    func image(_ id: Int) -> URL {
-        signed("/api/items/\(id)/image")
+    /// `still`: a frame from the video even when the folder has a poster (older servers ignore it).
+    func image(_ id: Int, still: Bool = false) -> URL {
+        signed("/api/items/\(id)/image" + (still ? "?kind=still" : ""))
     }
 
     /// Albums in the folders this viewer sees, put together by the server.

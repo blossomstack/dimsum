@@ -22,9 +22,21 @@ final class Smoke: XCTestCase {
 
     func testSmoke() {
         app.signInAsOwner()
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats'")).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 15), "home")
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
         shot("s1-home")
+        // The Movies shelf opens a film's page; Up Next cards play.
+        let movies = app.staticTexts["Movies"].firstMatch
+        for _ in 0..<6 where !(movies.exists && movies.isHittable && movies.frame.maxY < app.frame.height - 240) {
+            app.swipeUp()
+        }
+        let y = min((movies.frame.maxY + 80) / app.frame.height, 0.78)
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: y))
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: y))
+        let card = app.buttons.matching(identifier: "film:Paper Boats").firstMatch
+        let visible = app.frame.insetBy(dx: 20, dy: 120)
+        for _ in 0..<10 where !(card.exists && visible.contains(CGPoint(x: card.frame.midX, y: card.frame.midY))) {
+            right.press(forDuration: 0.02, thenDragTo: left, withVelocity: .fast, thenHoldForDuration: 0)
+        }
         card.tap()
         let subtitles = app.buttons["Subtitles"].firstMatch
         XCTAssertTrue(subtitles.waitForExistence(timeout: 10), "detail page")

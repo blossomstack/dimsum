@@ -33,7 +33,7 @@ final class Viewers: XCTestCase {
         app.launch()
         app.signInAsOwner()
 
-        tap(app.tabBars.buttons["Settings"], "Settings")
+        tap(app.tabBars.buttons["Owner"], "profile tab")
         tap(app.buttons["Viewers"], "Viewers")
         tap(app.buttons["Add Viewer"], "Add Viewer")
         let name = app.textFields["Name"]
@@ -53,7 +53,7 @@ final class Viewers: XCTestCase {
 
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Night Garden'")).firstMatch.waitForExistence(timeout: 15), "Kid sees the show")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats'")).firstMatch.exists, "but not the film")
-        XCTAssertFalse(app.tabBars.buttons["Listen"].exists, "nor the music")
-        shot("v5-kid-watch")
+        XCTAssertFalse(app.tabBars.buttons["Music"].exists, "nor the music")
+        shot("v5-kid-home")
     }
 }

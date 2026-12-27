@@ -47,8 +47,8 @@ It builds the server from `../server` into `~/Library/Caches/dimsum/target` and 
 
 | Scheme | Target | Tests |
 |---|---|---|
-| `Dimsum` | `DimsumUITests` (iOS) | `Smoke`; `Tour` walks every screen by touch and favorites a film, an album and a song; `Viewers` limits a viewer to one folder |
-| `DimsumTV` | `DimsumTVUITests` (tvOS) | `TVTour.testSmoke`; `TVTour.testTour` walks connect, sign-in, Watch, Listen, Favorites, Search, Settings, Viewers and the PIN pad with Siri Remote presses |
+| `Dimsum` | `DimsumUITests` (iOS) | `Smoke`; `Tour` walks Home, Movies & Shows, detail and show pages, Music, album, artist, Now Playing, Search and Profile by touch; `Viewers` limits a viewer to one folder |
+| `DimsumTV` | `DimsumTVUITests` (tvOS) | `TVTour.testSmoke`; `TVTour.testTour` walks connect, sign-in, Home, Movies & Shows, detail and show pages, Music, Favorites, Search, Profile, Viewers and the PIN pad with Siri Remote presses |
 
 Without `ui-test.sh`, point the tests at a server yourself:
 
@@ -61,9 +61,13 @@ TEST_RUNNER_DIMSUM_TEST_SERVER=http://localhost:18096 \
 
 Screenshots of each screen go to `DIMSUM_SHOTS` (`/tmp/dimsum-ui` for iOS, `/tmp/dimsum-tv-ui` for tvOS); look through them, since the tests only check that screens are reachable. `TVTour.testOwnerSetup` also runs the first-run setup when `TEST_RUNNER_DIMSUM_FRESH_SERVER` points at a server with no owner yet.
 
+## Design
+
+The Apple TV–style design is in `Design/DESIGN.md` (research in `Design/RESEARCH.md`); its tokens and components are in `Dimsum/Design/`. Build screens from them: `Shelf`, `LandscapeCard`, `HeroHeader`, `.dsButton(...)`.
+
 ## Apple TV notes
 
-- Every control must be reachable with the arrows. Prefer the system button style for rows (`rowButtonStyle()`, `cardButtonStyle()`); `.plain` buttons barely show focus on TV.
+- Every control must be reachable with the arrows. Use the design system's styles (`.lockupButton()` for cards, `.dsButton(...)`, `RowButtonStyle`, `PillButtonStyle`); `.plain` buttons barely show focus on TV. Rows of pills or buttons above a grid need `.wideFocusRow()`.
 - Keep toolbar buttons off tvOS screens; put the action in the content (Add Viewer, Save).
 - A List row holding a `NavigationLink` takes focus as one cell, hiding any other buttons in it.
 - Menu backs out of everything: pushed pages, the player, the PIN pad and code screen (full-screen covers).

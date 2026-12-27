@@ -7,6 +7,7 @@ struct DimsumApp: App {
     var body: some Scene {
         WindowGroup {
             RootView().environment(model)
+                .preferredColorScheme(.dark)
         }
     }
 }
@@ -52,13 +53,15 @@ struct RootView: View {
         let music = libraries.filter { $0.tracks > 0 }
         return TabView {
             if !video.isEmpty {
-                WatchView(libraries: video).tabItem { Label("Watch", systemImage: "play.tv") }
+                HomeView().tabItem { Label("Home", systemImage: "house") }
+                BrowseView().tabItem { Label("Movies & Shows", systemImage: "film.stack") }
             }
             if !music.isEmpty {
-                ListenView().tabItem { Label("Listen", systemImage: "music.note") }
+                MusicView().tabItem { Label("Music", systemImage: "music.note") }
             }
             SearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }
-            SettingsView().tabItem { Label("Settings", systemImage: "gear") }
+            // Settings live behind the profile, as in Apple's apps.
+            ProfileView().tabItem { Label(model.viewer?.name ?? "Profile", systemImage: "person.crop.circle") }
         }
         #if os(tvOS)
         // Play/Pause on the remote reaches the focused view, not the system's remote
@@ -96,46 +99,96 @@ struct RootView: View {
     }
 }
 
-struct SettingsView: View {
+/// The profile tab: who is watching, switching viewer, and the settings.
+struct ProfileView: View {
     @Environment(AppModel.self) private var model
     @State private var scanned = false
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Watching as") {
+            ScrollView {
+                VStack(spacing: DS.shelfGap * 0.6) {
                     if let viewer = model.viewer {
-                        HStack(spacing: 12) {
-                            ViewerBadge(viewer: viewer, size: rowBadge, named: false)
-                            Text(viewer.name)
+                        VStack(spacing: DS.headerGap) {
+                            ViewerBadge(viewer: viewer, size: badge, named: false)
+                            Text(viewer.name).font(DS.Font.pageTitle).foregroundStyle(.white)
+                            Text(viewer.owner ? "Owner" : "Viewer").font(DS.Font.meta).foregroundStyle(DS.Color.secondary)
+                            Button { model.signOut() } label: { Label("Switch Viewer", systemImage: "person.2.circle") }
+                                .dsButton(.secondary)
+                                .padding(.top, DS.headerGap)
                         }
-                        if viewer.owner {
-                            NavigationLink { ManageViewersView() } label: { Label("Viewers", systemImage: "person.2") }
+                        .padding(.top, DS.headerGap * 2)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        group("Library") {
+                            if model.viewer?.owner == true {
+                                NavigationLink { ManageViewersView() } label: { item("Viewers", "person.2", chevron: true) }
+                                    .buttonStyle(RowButtonStyle())
+                                Button {
+                                    guard let api = model.api else { return }
+                                    scanned = true
+                                    Task { try? await api.scan() }
+                                } label: { item(scanned ? "Looking for new files…" : "Look for New Files", "arrow.clockwise") }
+                                    .buttonStyle(RowButtonStyle())
+                                    .disabled(scanned)
+                            }
                         }
-                    }
-                    Button("Switch Viewer") { model.signOut() }
-                }
-                Section("Server") {
-                    Text(model.server?.absoluteString ?? "")
-                    if model.viewer?.owner == true {
-                        Button(scanned ? "Looking for new files…" : "Look for New Files") {
-                            guard let api = model.api else { return }
-                            scanned = true
-                            Task { try? await api.scan() }
+                        group("Server") {
+                            HStack {
+                                item("Address", "server.rack")
+                                Text(model.server?.absoluteString ?? "").foregroundStyle(DS.Color.secondary)
+                            }
+                            .padding(.horizontal, rowInset)
+                            Button(role: .destructive) {
+                                model.audio.stop()
+                                model.server = nil
+                            } label: { item("Change server", "rectangle.portrait.and.arrow.right") }
+                                .buttonStyle(RowButtonStyle())
                         }
-                        .disabled(scanned)
+                        Text("Dimsum \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                            .font(DS.Font.cardSubtitle).foregroundStyle(DS.Color.tertiary)
+                            .padding(.leading, rowInset).padding(.top, DS.headerGap)
                     }
-                    Button("Change server", role: .destructive) {
-                        model.audio.stop()
-                        model.server = nil
-                    }
+                    .frame(maxWidth: 1000)
                 }
-                Section {
-                    Text("Dimsum \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
-                        .foregroundStyle(.secondary)
-                }
+                .frame(maxWidth: .infinity)
+                .pageMargins()
+                .padding(.bottom, DS.shelfGap)
             }
-            .navigationTitle("Settings")
+            .canvas()
+            .pageTitle(model.viewer?.name ?? "Profile")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
         }
     }
+
+    @ViewBuilder private func group(_ title: String, @ViewBuilder _ rows: () -> some View) -> some View {
+        Text(title.uppercased()).font(DS.Font.eyebrow).kerning(1).foregroundStyle(DS.Color.tertiary)
+            .padding(.leading, rowInset).padding(.top, DS.headerGap)
+        VStack(alignment: .leading, spacing: 4) { rows() }
+            .padding(.vertical, 6)
+            .background(DS.Color.raised, in: RoundedRectangle(cornerRadius: DS.radius + 4, style: .continuous))
+            .tvFocusSection()
+    }
+
+    private func item(_ title: String, _ symbol: String, chevron: Bool = false) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: symbol).frame(width: symbolWidth).opacity(0.7)
+            Text(title)
+            Spacer()
+            if chevron { Image(systemName: "chevron.right").opacity(0.4) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    #if os(tvOS)
+    private let badge: CGFloat = 160
+    private let rowInset: CGFloat = 24
+    private let symbolWidth: CGFloat = 40
+    #else
+    private let badge: CGFloat = 88
+    private let rowInset: CGFloat = 12
+    private let symbolWidth: CGFloat = 24
+    #endif
 }

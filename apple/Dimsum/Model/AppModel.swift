@@ -11,6 +11,7 @@ final class AppModel {
             UserDefaults.standard.set(server?.absoluteString, forKey: Self.serverKey)
             music = nil
             favorites.reset()
+            videos = nil
             token = server.flatMap(Keychain.token(for:))
             viewer = nil
         }
@@ -38,6 +39,7 @@ final class AppModel {
         viewer = s.viewer
         music = nil
         favorites.reset()
+        videos = nil
         libraries = []
         audio.stop()
     }
@@ -56,6 +58,7 @@ final class AppModel {
         viewer = nil
         music = nil
         favorites.reset()
+        videos = nil
         audio.stop()
     }
 
@@ -67,6 +70,11 @@ final class AppModel {
 
     func image(_ id: Int) -> URL {
         api?.image(id) ?? URL(string: "about:blank")!
+    }
+
+    /// A frame from the video itself, even when a poster sits beside it: episode rows, backdrops.
+    func still(_ item: Item) -> URL {
+        api?.image(item.id, still: true) ?? URL(string: "about:blank")!
     }
 
     /// A track's album cover, which may be another track's picture.
@@ -96,6 +104,19 @@ final class AppModel {
 
     /// Every track in the music libraries, loaded once.
     private(set) var music: MusicCatalog?
+
+    /// Every film and episode in the video libraries; reloaded when progress changes.
+    private(set) var videos: VideoCatalog?
+
+    @MainActor
+    func loadVideos() async {
+        guard let api else { return }
+        var items: [Item] = []
+        for lib in libraries where lib.videos > 0 {
+            items += (try? await api.items(in: lib)) ?? []
+        }
+        videos = VideoCatalog(items: items)
+    }
 
     init() {
         server = UserDefaults.standard.string(forKey: Self.serverKey).flatMap(URL.init(string:))
