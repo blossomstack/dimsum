@@ -1,15 +1,18 @@
-//! Automatic album cover lookup for tracks missing local or embedded art.
+//! Background album cover lookup for tracks missing local or embedded art.
+//!
+//! Lookups run strictly on a single gently rate-limited background worker
+//! (<= 1 req/s) so `/api/items/{id}/image` never blocks on external HTTP calls
+//! and scanning a large music library never stalls or hammers upstream APIs.
 //!
 //! Queries iTunes Search first (strong CJK/Mandopop coverage), then falls back
-//! to MusicBrainz + Cover Art Archive (respecting MusicBrainz's 1 req/s limit).
-//! Fetched images and negative lookups (misses) are cached on disk under
-//! `data_dir/cache/albums/` keyed by `(album_artist, album)`.
+//! to MusicBrainz + Cover Art Archive. Fetched images and negative lookups
+//! (misses) are cached on disk under `data_dir/cache/albums/` keyed by
+//! `(album_artist, album)`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -23,10 +26,25 @@ const DEFAULT_ITUNES_BASE: &str = "https://itunes.apple.com";
 const DEFAULT_MB_BASE: &str = "https://musicbrainz.org";
 const DEFAULT_CAA_BASE: &str = "https://coverartarchive.org";
 const DEFAULT_MISS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-const DEFAULT_MB_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_JOB_INTERVAL: Duration = Duration::from_secs(1);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const IMAGE_EXTS: &[&str] = &["jpg", "png", "webp"];
+
+#[derive(Debug, Clone)]
+struct CoverJob {
+    key: String,
+    artist: Option<String>,
+    album: String,
+    year: Option<i64>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    pending: VecDeque<CoverJob>,
+    /// Album keys currently queued or being fetched by the background worker.
+    active: HashSet<String>,
+}
 
 pub struct Covers {
     dir: PathBuf,
@@ -35,9 +53,10 @@ pub struct Covers {
     mb_base: String,
     caa_base: String,
     miss_ttl: Duration,
-    mb_interval: Duration,
+    job_interval: Duration,
     mb_last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
-    in_flight: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    queue: std::sync::Mutex<QueueState>,
+    notify: tokio::sync::Notify,
 }
 
 impl Covers {
@@ -48,7 +67,7 @@ impl Covers {
             DEFAULT_MB_BASE.into(),
             DEFAULT_CAA_BASE.into(),
             DEFAULT_MISS_TTL,
-            DEFAULT_MB_INTERVAL,
+            DEFAULT_JOB_INTERVAL,
         )
     }
 
@@ -58,7 +77,7 @@ impl Covers {
         mb_base: String,
         caa_base: String,
         miss_ttl: Duration,
-        mb_interval: Duration,
+        job_interval: Duration,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
@@ -71,92 +90,92 @@ impl Covers {
             mb_base,
             caa_base,
             miss_ttl,
-            mb_interval,
+            job_interval,
             mb_last: tokio::sync::Mutex::new(None),
-            in_flight: std::sync::Mutex::new(HashMap::new()),
+            queue: std::sync::Mutex::new(QueueState::default()),
+            notify: tokio::sync::Notify::new(),
         })
     }
 
-    /// Look up or fetch a cached album cover for a track. Returns `None` if the
-    /// track has no album tag, if a fresh negative cache entry exists, or if no
-    /// provider returned a matching cover.
-    pub async fn get(&self, item: &Item) -> Option<PathBuf> {
+    /// Return the already-cached cover image path on disk without doing any
+    /// network I/O. Safe to call on the `/api/items/{id}/image` hot path.
+    pub fn cached(&self, item: &Item) -> Option<PathBuf> {
         let album = item.album.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
         let key = album_key(item.album_artist.as_deref(), album);
+        self.cached_image(&key)
+    }
 
-        // Fast path: check disk cache before acquiring the per-album lock.
-        if let Some(path) = self.cached_image(&key) {
-            return Some(path);
-        }
-        if self.is_fresh_miss(&key, now_unix()) {
-            return None;
-        }
-
-        // Deduplicate concurrent lookups for the same album.
-        let lock = self.key_lock(&key);
-        let _guard = lock.lock().await;
-
-        // Re-check disk cache after acquiring the lock.
-        if let Some(path) = self.cached_image(&key) {
-            return Some(path);
-        }
-        if self.is_fresh_miss(&key, now_unix()) {
-            return None;
-        }
-
-        let artist = item
+    /// Non-blocking: queue a track's album for background cover lookup if it is
+    /// not already cached, not a fresh miss, and not already queued/in-flight.
+    /// Returns `true` if a new job was enqueued.
+    pub fn enqueue(&self, item: &Item) -> bool {
+        let Some(album) = item.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let search_artist = item
             .album_artist
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| item.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-        let query = AlbumQuery { artist, album, year: item.year };
+        self.enqueue_album(item.album_artist.as_deref(), search_artist, album, item.year)
+    }
 
-        let mut any_error = false;
-        let fetched = match self.fetch_itunes(&query).await {
-            Ok(Some(img)) => Some(img),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::debug!(album, ?artist, "iTunes cover lookup failed: {e:#}");
-                any_error = true;
-                None
+    /// Non-blocking: queue an album by `(album_artist, album)` for background
+    /// cover lookup. Deduplicated across queued and in-flight jobs.
+    pub fn enqueue_album(
+        &self,
+        album_artist: Option<&str>,
+        search_artist: Option<&str>,
+        album: &str,
+        year: Option<i64>,
+    ) -> bool {
+        let album = album.trim();
+        if album.is_empty() {
+            return false;
+        }
+        let key = album_key(album_artist, album);
+        if self.cached_image(&key).is_some() || self.is_fresh_miss(&key, now_unix()) {
+            return false;
+        }
+        let mut q = self.queue.lock().unwrap();
+        if !q.active.insert(key.clone()) {
+            return false;
+        }
+        q.pending.push_back(CoverJob {
+            key,
+            artist: search_artist.map(str::trim).filter(|s| !s.is_empty()).map(Into::into),
+            album: album.into(),
+            year,
+        });
+        drop(q);
+        self.notify.notify_one();
+        true
+    }
+
+    /// Run the single gently rate-limited background worker loop. Processes
+    /// queued album lookups one at a time at `<= 1 / job_interval`.
+    pub async fn run_worker(&self) {
+        let mut last_run: Option<tokio::time::Instant> = None;
+        loop {
+            let job = loop {
+                let notified = self.notify.notified();
+                if let Some(job) = self.pop_next() {
+                    break job;
+                }
+                notified.await;
+            };
+            if !self.job_interval.is_zero()
+                && let Some(prev) = last_run
+            {
+                let elapsed = prev.elapsed();
+                if elapsed < self.job_interval {
+                    tokio::time::sleep(self.job_interval - elapsed).await;
+                }
             }
-        };
-
-        let fetched = match fetched {
-            Some(img) => Some(img),
-            None => match self.fetch_musicbrainz(&query).await {
-                Ok(Some(img)) => Some(img),
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::debug!(album, ?artist, "MusicBrainz cover lookup failed: {e:#}");
-                    any_error = true;
-                    None
-                }
-            },
-        };
-
-        match fetched {
-            Some((bytes, ext)) => match self.write_image(&key, &bytes, ext) {
-                Ok(path) => {
-                    tracing::info!(album, ?artist, "cached album cover");
-                    Some(path)
-                }
-                Err(e) => {
-                    tracing::warn!(album, ?artist, "failed to write album cover cache: {e:#}");
-                    None
-                }
-            },
-            None => {
-                // Only cache a negative result when lookups completed without
-                // transient transport/server errors.
-                if !any_error
-                    && let Err(e) = self.write_miss(&key, now_unix())
-                {
-                    tracing::warn!(album, ?artist, "failed to write album cover miss cache: {e:#}");
-                }
-                None
-            }
+            last_run = Some(tokio::time::Instant::now());
+            self.process_job(&job).await;
+            self.finish_job(&job.key);
         }
     }
 
@@ -177,17 +196,65 @@ impl Covers {
         Ok(removed)
     }
 
-    fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.in_flight.lock().unwrap();
-        if let Some(lock) = map.get(key).and_then(Weak::upgrade) {
-            return lock;
+    fn pop_next(&self) -> Option<CoverJob> {
+        self.queue.lock().unwrap().pending.pop_front()
+    }
+
+    fn finish_job(&self, key: &str) {
+        self.queue.lock().unwrap().active.remove(key);
+    }
+
+    async fn process_job(&self, job: &CoverJob) {
+        // Re-check disk cache right before hitting the network.
+        if self.cached_image(&job.key).is_some() || self.is_fresh_miss(&job.key, now_unix()) {
+            return;
         }
-        if map.len() > 64 {
-            map.retain(|_, v| v.strong_count() > 0);
+
+        let query = AlbumQuery {
+            artist: job.artist.as_deref(),
+            album: &job.album,
+            year: job.year,
+        };
+
+        let mut any_error = false;
+        let fetched = match self.fetch_itunes(&query).await {
+            Ok(Some(img)) => Some(img),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::debug!(album = %job.album, artist = ?job.artist, "iTunes cover lookup failed: {e:#}");
+                any_error = true;
+                None
+            }
+        };
+
+        let fetched = match fetched {
+            Some(img) => Some(img),
+            None => match self.fetch_musicbrainz(&query).await {
+                Ok(Some(img)) => Some(img),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::debug!(album = %job.album, artist = ?job.artist, "MusicBrainz cover lookup failed: {e:#}");
+                    any_error = true;
+                    None
+                }
+            },
+        };
+
+        match fetched {
+            Some((bytes, ext)) => match self.write_image(&job.key, &bytes, ext) {
+                Ok(_) => tracing::info!(album = %job.album, artist = ?job.artist, "cached album cover"),
+                Err(e) => tracing::warn!(album = %job.album, artist = ?job.artist, "failed to write album cover cache: {e:#}"),
+            },
+            None => {
+                // Only cache a negative result when lookups completed without
+                // transient transport/server errors.
+                if !any_error
+                    && let Err(e) = self.write_miss(&job.key, now_unix())
+                {
+                    tracing::warn!(album = %job.album, artist = ?job.artist, "failed to write album cover miss cache: {e:#}");
+                }
+            }
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(key.to_string(), Arc::downgrade(&lock));
-        lock
     }
 
     fn cached_image(&self, key: &str) -> Option<PathBuf> {
@@ -337,14 +404,14 @@ impl Covers {
     }
 
     async fn wait_mb_rate_limit(&self) {
-        if self.mb_interval.is_zero() {
+        if self.job_interval.is_zero() {
             return;
         }
         let mut last = self.mb_last.lock().await;
         if let Some(prev) = *last {
             let elapsed = prev.elapsed();
-            if elapsed < self.mb_interval {
-                tokio::time::sleep(self.mb_interval - elapsed).await;
+            if elapsed < self.job_interval {
+                tokio::time::sleep(self.job_interval - elapsed).await;
             }
         }
         *last = Some(tokio::time::Instant::now());
@@ -364,6 +431,17 @@ impl Covers {
             return Ok(None);
         };
         Ok(Some((bytes.to_vec(), ext)))
+    }
+
+    #[cfg(test)]
+    pub async fn drain_once(&self) -> usize {
+        let mut count = 0;
+        while let Some(job) = self.pop_next() {
+            self.process_job(&job).await;
+            self.finish_job(&job.key);
+            count += 1;
+        }
+        count
     }
 }
 
@@ -638,10 +716,12 @@ struct MbArtist {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use axum::Router;
     use axum::extract::State;
-    use axum::http::{HeaderMap, StatusCode};
+    use axum::http::HeaderMap;
     use axum::routing::get;
     use serde_json::json;
 
@@ -695,7 +775,6 @@ mod tests {
 
     #[test]
     fn scoring_handles_editions_cjk_and_mismatches() {
-        // Exact & edition suffix
         let q = AlbumQuery { artist: Some("Daft Punk"), album: "Random Access Memories", year: Some(2013) };
         let exact = Candidate { artist: "Daft Punk", album: "Random Access Memories", year: Some(2013) };
         let deluxe = Candidate { artist: "Daft Punk", album: "Random Access Memories (10th Anniversary Edition)", year: Some(2023) };
@@ -769,19 +848,25 @@ mod tests {
         .unwrap();
 
         let it = track(Some("孙燕姿"), Some("我要的幸福"), Some(2000));
-        let path = covers.get(&it).await.expect("should fetch cover");
+        assert!(covers.cached(&it).is_none());
+        assert!(covers.enqueue(&it));
+        assert!(!covers.enqueue(&it), "duplicate enqueue should be deduplicated");
+        assert_eq!(covers.drain_once().await, 1);
+
+        let path = covers.cached(&it).expect("should be cached on disk");
         assert_eq!(std::fs::read(&path).unwrap(), FAKE_JPEG);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Second call hits disk cache without calling iTunes again.
-        let path2 = covers.get(&it).await.expect("should hit cache");
-        assert_eq!(path, path2);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Already cached: enqueue is a no-op.
+        assert!(!covers.enqueue(&it));
 
-        // Clear removes cached file; next call fetches again.
+        // Clear removes cached file; next enqueue + drain fetches again.
         assert!(covers.clear(Some("孙燕姿"), "我要的幸福").unwrap());
         assert!(!covers.clear(Some("孙燕姿"), "我要的幸福").unwrap());
-        let _ = covers.get(&it).await.expect("should refetch after clear");
+        assert!(covers.cached(&it).is_none());
+        assert!(covers.enqueue(&it));
+        assert_eq!(covers.drain_once().await, 1);
+        assert!(covers.cached(&it).is_some());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
@@ -817,7 +902,9 @@ mod tests {
         .unwrap();
 
         let it = track(Some("Daft Punk"), Some("Discovery"), Some(2001));
-        let path = covers.get(&it).await.expect("should fall back to MB/CAA");
+        assert!(covers.enqueue(&it));
+        assert_eq!(covers.drain_once().await, 1);
+        let path = covers.cached(&it).expect("should fall back to MB/CAA");
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
         assert_eq!(std::fs::read(&path).unwrap(), FAKE_PNG);
     }
@@ -849,27 +936,31 @@ mod tests {
         .unwrap();
 
         let it = track(Some("Unknown"), Some("Missing Album"), None);
-        assert!(covers.get(&it).await.is_none());
+        assert!(covers.enqueue(&it));
+        assert_eq!(covers.drain_once().await, 1);
+        assert!(covers.cached(&it).is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Cached miss prevents re-querying.
-        assert!(covers.get(&it).await.is_none());
+        // Fresh miss prevents re-enqueueing.
+        assert!(!covers.enqueue(&it));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // Simulate expired miss by writing an old timestamp.
         let key = album_key(Some("Unknown"), "Missing Album");
         std::fs::write(dir.path().join("albums").join(format!("{key}.miss")), "1").unwrap();
-        assert!(covers.get(&it).await.is_none());
+        assert!(covers.enqueue(&it));
+        assert_eq!(covers.drain_once().await, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         // Clear removes the miss marker too.
         assert!(covers.clear(Some("Unknown"), "Missing Album").unwrap());
-        assert!(covers.get(&it).await.is_none());
+        assert!(covers.enqueue(&it));
+        assert_eq!(covers.drain_once().await, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
-    async fn deduplicates_concurrent_in_flight_lookups() {
+    async fn background_worker_paces_and_deduplicates_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let hits = Arc::new(AtomicU64::new(0));
         let hits_search = hits.clone();
@@ -884,20 +975,25 @@ mod tests {
                     let base = base_for_route.clone();
                     async move {
                         hits.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(80)).await;
                         let b = base.get().unwrap();
                         axum::Json(json!({
-                            "results": [{
-                                "artistName": "Daft Punk",
-                                "collectionName": "RAM",
-                                "artworkUrl100": format!("{b}/img/100x100bb.jpg")
-                            }]
+                            "results": [
+                                {
+                                    "artistName": "Daft Punk",
+                                    "collectionName": "RAM",
+                                    "artworkUrl100": format!("{b}/img/100x100bb.jpg")
+                                },
+                                {
+                                    "artistName": "Daft Punk",
+                                    "collectionName": "Discovery",
+                                    "artworkUrl100": format!("{b}/img/100x100bb.jpg")
+                                }
+                            ]
                         }))
                     }
                 }),
             )
-            .route("/img/600x600bb.jpg", get(|| async { FAKE_JPEG }))
-            .route("/ws/2/release-group/", get(|| async { StatusCode::NOT_FOUND }));
+            .route("/img/600x600bb.jpg", get(|| async { FAKE_JPEG }));
 
         let base = spawn_mock(mock).await;
         base_holder.set(base.clone()).unwrap();
@@ -909,14 +1005,36 @@ mod tests {
                 base.clone(),
                 base,
                 Duration::from_secs(3600),
-                Duration::ZERO,
+                Duration::from_millis(80),
             )
             .unwrap(),
         );
+        let worker = {
+            let c = covers.clone();
+            tokio::spawn(async move { c.run_worker().await })
+        };
 
-        let it = track(Some("Daft Punk"), Some("RAM"), Some(2013));
-        let (a, b, c) = tokio::join!(covers.get(&it), covers.get(&it), covers.get(&it));
-        assert!(a.is_some() && b.is_some() && c.is_some());
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "concurrent lookups should deduplicate");
+        let a1 = track(Some("Daft Punk"), Some("RAM"), Some(2013));
+        let a2 = track(Some("Daft Punk"), Some("RAM"), Some(2013));
+        let b1 = track(Some("Daft Punk"), Some("Discovery"), Some(2001));
+
+        let started = tokio::time::Instant::now();
+        assert!(covers.enqueue(&a1));
+        assert!(!covers.enqueue(&a2), "same album should not enqueue twice");
+        assert!(covers.enqueue(&b1));
+
+        // Wait until both albums are cached on disk.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while covers.cached(&a1).is_none() || covers.cached(&b1).is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "worker did not finish in time");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        worker.abort();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "two distinct albums = two lookups");
+        assert!(
+            started.elapsed() >= Duration::from_millis(75),
+            "worker should pace lookups by job_interval"
+        );
     }
 }

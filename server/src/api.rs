@@ -285,6 +285,47 @@ pub async fn rescan(app: &App) {
             Err(e) => tracing::error!(library = %lib.name, "scan failed: {e:#}"),
         }
     }
+    enqueue_missing_covers(app);
+}
+
+/// Queue albums that have neither local nor embedded art for background cover
+/// lookup. Non-blocking; the background worker paces requests at <= 1 req/s.
+pub fn enqueue_missing_covers(app: &App) {
+    if !app.config.fetch_covers {
+        return;
+    }
+    let mut by_album: std::collections::HashMap<String, Vec<Item>> = std::collections::HashMap::new();
+    for lib in &app.config.libraries {
+        match app.db.items(0, &lib.name) {
+            Ok(items) => {
+                for it in items {
+                    if it.kind != "track" {
+                        continue;
+                    }
+                    let Some(album) = it.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let key = crate::covers::album_key(it.album_artist.as_deref(), album);
+                    by_album.entry(key).or_default().push(it);
+                }
+            }
+            Err(e) => tracing::warn!(library = %lib.name, "reading tracks for cover lookup failed: {e:#}"),
+        }
+    }
+    let mut queued = 0usize;
+    for group in by_album.into_values() {
+        if group.iter().any(|t| t.info.has_cover || art::local(t).is_some()) {
+            continue;
+        }
+        if let Some(first) = group.first()
+            && app.covers.enqueue(first)
+        {
+            queued += 1;
+        }
+    }
+    if queued > 0 {
+        tracing::info!(albums = queued, "queued missing album covers for background lookup");
+    }
 }
 
 async fn scan(_: Owner, State(app): Shared) -> StatusCode {
@@ -646,7 +687,13 @@ async fn image(access: Access, State(app): Shared, Path(id): Path<i64>, Query(q)
                 art::extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
                 dest
             } else if app.config.fetch_covers && it.kind == "track" {
-                app.covers.get(&it).await.ok_or_else(|| not_found("image"))?
+                if let Some(cached) = app.covers.cached(&it) {
+                    cached
+                } else {
+                    // Non-blocking: queue for background fetch and return 404 right away.
+                    app.covers.enqueue(&it);
+                    return Err(not_found("image"));
+                }
             } else {
                 return Err(not_found("image"));
             }
@@ -1386,15 +1433,20 @@ mod tests {
         assert_eq!(bytes, LOCAL_JPEG);
         assert_eq!(hits.load(Ordering::SeqCst), 0, "local cover must win without online lookup");
 
-        // 2. Missing local/embedded art fetches online and caches.
+        // 2. Missing local/embedded art does NOT block /image: returns 404 right
+        //    away and queues a background lookup.
+        let (status, _) = get_img(remote_id, &owner_token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "/image must not block on remote fetch");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no synchronous HTTP call during /image");
+
+        // Background worker fetches and caches the cover.
+        assert_eq!(s.app.covers.drain_once().await, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Now /image serves the cached cover immediately without hitting upstream.
         let (status, bytes) = get_img(remote_id, &owner_token).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, REMOTE_JPEG);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        // Second request serves from cache.
-        let (status, _) = get_img(remote_id, &owner_token).await;
-        assert_eq!(status, StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // 3. DELETE /api/albums/cover is owner-only and clears the cache.
@@ -1410,10 +1462,35 @@ mod tests {
             StatusCode::NO_CONTENT
         );
 
-        // After clearing, next image request re-queries online.
+        // After clearing, /image returns 404 right away and re-queues in background.
+        let (status, _) = get_img(remote_id, &owner_token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(s.app.covers.drain_once().await, 1);
         let (status, bytes) = get_img(remote_id, &owner_token).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, REMOTE_JPEG);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 4. enqueue_missing_covers skips albums with local/embedded art and only
+        //    queues albums missing both.
+        let missing_dir = s._dir.path().join("Music").join("MissingOnly");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let missing_path = missing_dir.join("01.flac");
+        std::fs::write(&missing_path, b"").unwrap();
+        s.app.db.upsert(&Item {
+            library: "Music".into(),
+            kind: "track".into(),
+            path: missing_path.to_string_lossy().into_owned(),
+            title: "Missing Track".into(),
+            album: Some("Homework".into()),
+            album_artist: Some("Daft Punk".into()),
+            artist: Some("Daft Punk".into()),
+            duration: 200.0,
+            ..Default::default()
+        })
+        .unwrap();
+        enqueue_missing_covers(&s.app);
+        // Only "Homework" is queued (Discovery is already cached and has a local-art track).
+        assert_eq!(s.app.covers.drain_once().await, 1);
     }
 }

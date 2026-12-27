@@ -58,6 +58,10 @@ async fn main() -> Result<()> {
         app.db.set_catalog_version(CATALOG)?;
         tracing::info!(items = n, reprobe, "re-described the catalog");
     }
+    if app.config.fetch_covers {
+        let fetcher = app.clone();
+        tokio::spawn(async move { fetcher.covers.run_worker().await });
+    }
     let scanner = app.clone();
     tokio::spawn(async move { api::rescan(&scanner).await });
     let reaper = app.clone();
