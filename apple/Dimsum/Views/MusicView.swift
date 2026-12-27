@@ -16,6 +16,7 @@ struct MusicView: View {
                         if music.albums.isEmpty {
                             EmptyState(title: "No music yet", message: "Add a folder of music on the server.", symbol: "music.note")
                         } else {
+                            favorites(music)
                             Shelf(title: "Artists") {
                                 ForEach(music.artists) { artist in
                                     NavigationLink(value: artist) {
@@ -40,7 +41,39 @@ struct MusicView: View {
             .pageTitle("Music")
             .musicDestinations()
             .task { await model.loadMusic() }
-            .refreshable { await model.loadMusic(force: true) }
+            .refreshable {
+                await model.loadMusic(force: true)
+                await model.loadFavorites()
+            }
+        }
+    }
+
+    /// Favorite albums and artists, then songs, newest first.
+    @ViewBuilder private func favorites(_ music: MusicCatalog) -> some View {
+        let favorites = model.favorites
+        let newest = { (a: Favorite, b: Favorite) in (favorites.rank(a) ?? .max) < (favorites.rank(b) ?? .max) }
+        let albums = music.albums.filter { favorites.contains($0.favorite) }.sorted { newest($0.favorite, $1.favorite) }
+        let artists = music.artists.filter { favorites.contains($0.favorite) }.sorted { newest($0.favorite, $1.favorite) }
+        let songs = favorites.items("track")
+        if !albums.isEmpty || !artists.isEmpty || !songs.isEmpty {
+            Shelf(title: "Favorites") {
+                ForEach(albums) { AlbumCard(album: $0).frame(width: DS.square) }
+                ForEach(artists) { artist in
+                    NavigationLink(value: artist) {
+                        CircleCard(url: model.image(artist.albums[0].cover), title: artist.name, subtitle: "Artist")
+                    }
+                    .lockupButton()
+                }
+                ForEach(Array(songs.enumerated()), id: \.element.id) { i, song in
+                    Button {
+                        if let api = model.api { model.audio.play(songs, from: i, api: api) }
+                    } label: {
+                        SquareCard(url: model.cover(song), title: song.title, subtitle: song.artist)
+                    }
+                    .lockupButton()
+                    .trackActions(song)
+                }
+            }
         }
     }
 }
@@ -134,7 +167,10 @@ struct ArtistView: View {
                         Text(artist.name).font(DS.Font.display).foregroundStyle(.white)
                         Text(artist.albums.count == 1 ? "1 album" : "\(artist.albums.count) albums")
                             .font(DS.Font.meta).foregroundStyle(DS.Color.secondary)
-                        PlayShuffleButtons(tracks: artist.tracks).frame(maxWidth: buttonsWidth)
+                        HStack(spacing: DS.gutter / 2) {
+                            PlayShuffleButtons(tracks: artist.tracks).frame(maxWidth: buttonsWidth)
+                            FavoriteButton(favorite: artist.favorite).dsButton(.icon)
+                        }
                     }
                 }
                 .pageMargins()
@@ -193,7 +229,11 @@ struct AlbumView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     cover.frame(width: 500)
                     titleBlock
-                    PlayShuffleButtons(tracks: album.tracks).padding(.top, 8)
+                    HStack(spacing: DS.gutter / 2) {
+                        PlayShuffleButtons(tracks: album.tracks)
+                        FavoriteButton(favorite: album.favorite).dsButton(.icon)
+                    }
+                    .padding(.top, 8)
                 }
                 .frame(width: 500)
                 .tvFocusSection()
@@ -213,7 +253,11 @@ struct AlbumView: View {
                 VStack(spacing: 10) {
                     cover.frame(maxWidth: 260).padding(.bottom, 6)
                     titleBlock.multilineTextAlignment(.center)
-                    PlayShuffleButtons(tracks: album.tracks).padding(.top, 6)
+                    HStack(spacing: DS.gutter / 2) {
+                        PlayShuffleButtons(tracks: album.tracks)
+                        FavoriteButton(favorite: album.favorite).dsButton(.icon)
+                    }
+                    .padding(.top, 6)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 20)
@@ -285,6 +329,7 @@ struct AlbumView: View {
                 }
                 .lineLimit(1)
                 Spacer()
+                FavoriteMark(favorite: track.favorite)
                 Text(track.durationText).opacity(0.5).monospacedDigit()
             }
             .contentShape(Rectangle())
@@ -295,6 +340,7 @@ struct AlbumView: View {
             #endif
         }
         .buttonStyle(RowButtonStyle())
+        .trackActions(track)
     }
 
     /// Release date, length and label.
@@ -465,6 +511,7 @@ struct TVNowPlayingView: View {
                             }
                             .dsButton(.icon)
                             .accessibilityLabel("Shuffle")
+                            FavoriteButton(favorite: track.favorite, item: track).dsButton(.icon)
                         }
                         .font(.title2)
                         .padding(.top, 10)
@@ -532,7 +579,7 @@ struct NowPlayingView: View {
                                 Button { audio.toggle() } label: { Image(systemName: audio.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 64)) }
                                     .accessibilityLabel(audio.isPlaying ? "Pause" : "Play")
                                 Button { audio.next() } label: { Image(systemName: "forward.fill") }
-                                Color.clear.frame(width: 20, height: 1)
+                                FavoriteButton(favorite: track.favorite, item: track)
                             }
                             .font(.title2)
                             .foregroundStyle(.white)

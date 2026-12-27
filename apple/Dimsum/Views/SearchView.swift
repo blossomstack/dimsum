@@ -51,6 +51,7 @@ struct SearchView: View {
                             ForEach(songs) { song in
                                 Button { play(song) } label: { songRow(song) }
                                     .buttonStyle(RowButtonStyle())
+                                    .trackActions(song, swipe: true)
                             }
                         }
                         .pageMargins()

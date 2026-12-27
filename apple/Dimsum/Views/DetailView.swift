@@ -113,6 +113,9 @@ struct ItemDetailView: View {
             .accessibilityLabel("Subtitles")
             .onChange(of: subtitle) { _, new in model.subtitleLanguage = new?.language }
         }
+        if item.kind != "episode" {
+            FavoriteButton(favorite: item.favorite, item: item).dsButton(.icon)
+        }
         Button { toggleWatched() } label: {
             Label(item.watched ? "Mark as Unwatched" : "Mark as Watched",
                   systemImage: item.watched ? "checkmark.circle.fill" : "checkmark")

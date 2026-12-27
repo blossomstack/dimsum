@@ -67,6 +67,8 @@ final class TVTour: XCTestCase {
         let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10), "detail page")
         shot("08-detail")
+        select(app.buttons["Add to Favorites"], "film heart")
+        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "film marked")
         select(play, "Play")
         sleep(5)
         shot("09-player")
@@ -101,6 +103,8 @@ final class TVTour: XCTestCase {
         shot("13-music")
         select(button(containing: "Quiet Hours"), "album")
         XCTAssertTrue(app.staticTexts["Tidewater Records"].waitForExistence(timeout: 10), "album page")
+        select(app.buttons["Add to Favorites"], "album heart")
+        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "album marked")
         select(app.buttons["Play"].firstMatch, "Play album")
         sleep(2)
         shot("14-album-playing")
@@ -121,6 +125,8 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "remote pauses")
         remote.press(.playPause)
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), "remote resumes")
+        select(app.buttons["Add to Favorites"], "Now Playing heart")
+        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "playing song marked")
         remote.press(.menu)
         XCTAssertTrue(button(containing: "Glass Rooms").waitForExistence(timeout: 10), "Menu leaves Now Playing")
         XCTAssertTrue(button(beginningWith: "Now Playing").exists, "and the music keeps playing")
@@ -135,8 +141,11 @@ final class TVTour: XCTestCase {
         remote.press(.menu)
 
         // Play/Pause on the remote works on other tabs too, not only on Now Playing.
+        XCTAssertTrue(app.staticTexts["Favorites"].exists, "Music favorites")
+        shot("18b-music-favorites")
         select(tabs.buttons["Home"], "Home tab")
         XCTAssertTrue(resume.waitForExistence(timeout: 10), "Home tab")
+        XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Home favorites")
         remote.press(.down)
         remote.press(.playPause)
         select(tabs.buttons["Music"], "Music tab")

@@ -45,6 +45,12 @@ struct VideoCatalog {
             case .show(let s): "show:\(s.ref.library)/\(s.name)"
             }
         }
+        var favorite: Favorite {
+            switch self {
+            case .film(let i): i.favorite
+            case .show(let s): s.ref.favorite
+            }
+        }
         var newest: Int {
             switch self {
             case .film(let i): i.id

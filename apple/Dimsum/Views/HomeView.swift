@@ -75,6 +75,7 @@ struct HomeView: View {
                         } else {
                             hero(videos)
                             upNext
+                            favoritesShelf(videos)
                             shelves(videos)
                         }
                     } else {
@@ -149,6 +150,18 @@ struct HomeView: View {
         }
     }
 
+    /// Favorite films and shows, newest first.
+    @ViewBuilder private func favoritesShelf(_ videos: VideoCatalog) -> some View {
+        let favorites = model.favorites
+        let entries = (videos.films.map(VideoCatalog.Entry.film) + videos.shows.map(VideoCatalog.Entry.show))
+            .compactMap { e -> (VideoCatalog.Entry, Int)? in favorites.rank(e.favorite).map { (e, $0) } }
+            .sorted { $0.1 < $1.1 }
+            .map(\.0)
+        if !entries.isEmpty {
+            Shelf(title: "Favorites") { ForEach(entries) { EntryCard(entry: $0) } }
+        }
+    }
+
     @ViewBuilder private func shelves(_ videos: VideoCatalog) -> some View {
         let recent = Array(videos.recentlyAdded.prefix(12))
         if recent.count > 1 {
@@ -186,6 +199,7 @@ struct HomeView: View {
         guard let api = model.api else { return }
         async let cont = try? api.continueWatching()
         await model.loadVideos()
+        await model.loadFavorites()
         resume = await cont ?? resume
         loaded = true
     }
@@ -359,6 +373,7 @@ struct ShowView: View {
                 }
                 .dsButton(.primary)
             }
+            FavoriteButton(favorite: data.ref.favorite, cover: data.episodes[0].id).dsButton(.icon)
         }
     }
 
