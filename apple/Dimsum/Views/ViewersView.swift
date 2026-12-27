@@ -270,7 +270,9 @@ struct ViewerPickerView: View {
             }
             .onboardingBackdrop()
             .task { await load() }
+            #if !os(tvOS)
             .refreshable { await load() }
+            #endif
             #if os(tvOS)
             // A tvOS sheet is too small for the number pad; Menu still closes this.
             .fullScreenCover(item: $asking) { CodeSheet(viewer: $0) }

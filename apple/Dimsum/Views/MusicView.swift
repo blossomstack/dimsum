@@ -48,10 +48,12 @@ struct MusicView: View {
             .musicDestinations()
             .onAppear { visits += 1 }
             .task { await model.loadMusic() }
+            #if !os(tvOS)
             .refreshable {
                 await model.loadMusic(force: true)
                 await model.loadFavorites()
             }
+            #endif
         }
     }
 
@@ -99,8 +101,8 @@ struct AlbumGrid: View {
     var showArtist = true
 
     var body: some View {
-        CardGrid(width: DS.square) {
-            ForEach(albums) { AlbumCard(album: $0, showArtist: showArtist) }
+        CardGrid(items: albums, width: DS.square) { album in
+            AlbumCard(album: album, showArtist: showArtist)
         }
     }
 }

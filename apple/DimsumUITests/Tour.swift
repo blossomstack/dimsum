@@ -119,6 +119,15 @@ final class Tour: XCTestCase {
         tap(app.buttons["Mira"], "album artist")
         XCTAssertTrue(app.navigationBars["Mira"].waitForExistence(timeout: 10), "artist page")
 
+        // Verify multi-row album scrolling in MusicView clears the floating mini-player (#Dimsum/31).
+        tap(app.tabBars.buttons["Music"], "Music tab")
+        tap(app.tabBars.buttons["Music"], "Music tab, back to root")
+        let lastAlbum = button(beginningWith: "Vesper 14")
+        for _ in 0..<6 where !(lastAlbum.exists && lastAlbum.isHittable && lastAlbum.frame.maxY < app.frame.height - 140) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(lastAlbum.exists && lastAlbum.isHittable, "can scroll to bottom album row on iOS")
+
         tap(app.tabBars.buttons["Search"], "Search tab")
         let field = app.searchFields.firstMatch
         tap(field, "search field")

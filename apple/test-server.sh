@@ -77,8 +77,8 @@ song() {
 cover() { sips -Z 600 -s format jpeg "$art/$2.png" --out "$1" > /dev/null; }
 
 # Albums: dated and labelled, one artist with two, a guest feature, a compilation,
-# a two-disc album and a 24-bit/96 kHz FLAC with its cover embedded.
-if [ ! -f "$media/Music/.v3" ]; then
+# a two-disc album, a 24-bit/96 kHz FLAC, and a multi-row discography for scroll tests.
+if [ ! -f "$media/Music/.v4" ]; then
     rm -rf "$media/Music"
     m=$media/Music
     mkdir -p "$m/Lumen/Quiet Hours" "$m/Lumen/First Light" "$m/Okra Ensemble/Long Weekend" \
@@ -113,7 +113,14 @@ if [ ! -f "$media/Music/.v3" ]; then
             -metadata track=$n -metadata date=2024-02-09 -metadata genre=Electronic -metadata label="Prism Audio" \
             -y "$m/Mira/$a/0$n.flac"
     done
-    touch "$m/.v3"
+    # 14 short albums sorted after the fixtures above so Music has 4+ rows on TV and 7+ on iPhone.
+    for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14; do
+        a="Vesper $i"
+        mkdir -p "$m/Vesper/$a"
+        cover "$m/Vesper/$a/cover.jpg" quiet-hours
+        song "$m/Vesper/$a/01.m4a" 3 "Track $i" Vesper "$a" 1 "album_artist=Vesper" "date=2020-01-$i" "genre=Ambient"
+    done
+    touch "$m/.v4"
 fi
 
 unlock "$cache/media.lock"
