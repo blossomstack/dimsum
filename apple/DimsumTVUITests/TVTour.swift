@@ -243,6 +243,85 @@ final class TVTour: XCTestCase {
         shot("s3-back")
     }
 
+    /// Verifies tvOS player UX: swipe-down Info panel metadata, transport bar Subtitles/Audio menus,
+    /// and episode playback metadata.
+    func testPlayerUX() {
+        app.launchArguments = ["-server", "", "-subtitleLanguage", ""]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
+        type(server, into: app.textFields.firstMatch, "address field")
+        select(app.buttons["Connect"], "Connect")
+
+        let picker = app.staticTexts["Who's watching?"]
+        let tabs = app.tabBars.firstMatch
+        for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
+        if !picker.exists {
+            select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
+            select(app.buttons["Switch Viewer"], "Switch Viewer")
+        }
+        XCTAssertTrue(picker.waitForExistence(timeout: 10), "viewer picker")
+        select(button(containing: "Owner"), "Owner")
+        type("123456", into: app.secureTextFields["Owner code"], "owner code")
+        select(app.buttons["Sign In"], "Sign In")
+
+        // Resume the top Continue Watching item (Night Garden S01E02) from the Home hero.
+        let resume = app.buttons["Resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 15), "home hero")
+        select(resume, "Resume")
+        sleep(4)
+
+        // Swipe down opens the native Info panel with episode metadata and artwork.
+        remote.press(.down)
+        sleep(1)
+        shot("p1-episode-info")
+        XCTAssertTrue(app.staticTexts["Night Garden · S01E02"].waitForExistence(timeout: 5), "Episode info subtitle")
+
+        // Leave the player back to Home.
+        for _ in 0..<3 where !resume.exists {
+            remote.press(.menu)
+            sleep(1)
+        }
+        XCTAssertTrue(resume.waitForExistence(timeout: 10), "back on Home")
+
+        // Open Paper Boats (film with .en.srt subtitles) and verify transport bar menus & Info panel.
+        select(tabs.buttons["Movies & Shows"], "Movies & Shows tab")
+        XCTAssertTrue(app.buttons["Movies"].waitForExistence(timeout: 10), "Movies filter")
+        select(app.buttons["Movies"], "Movies filter")
+        select(button(beginningWith: "Paper Boats"), "Paper Boats")
+        let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
+        XCTAssertTrue(play.waitForExistence(timeout: 10), "Paper Boats detail")
+        select(play, "Play Paper Boats")
+        sleep(4)
+
+        // Show transport bar controls (Subtitles & Audio custom menu items).
+        remote.press(.up)
+        sleep(1)
+        shot("p2-film-controls")
+        XCTAssertTrue(app.buttons["Subtitles"].waitForExistence(timeout: 5), "Subtitles transport menu")
+
+        // Open the native Subtitles menu and verify the server subtitle option appears.
+        remote.press(.select)
+        sleep(1)
+        shot("p3-subtitles-menu")
+        XCTAssertTrue(app.staticTexts["Off"].waitForExistence(timeout: 5), "Subtitles Off option")
+        XCTAssertTrue(app.staticTexts["English"].waitForExistence(timeout: 5), "English subtitle option")
+        remote.press(.menu)
+        sleep(1)
+
+        // Swipe down into the native Info panel.
+        remote.press(.down)
+        sleep(1)
+        shot("p4-film-info")
+        XCTAssertTrue(app.staticTexts["2021 · 4 min · Mono · CC"].waitForExistence(timeout: 5), "Film info subtitle")
+
+        // Leave the player back to the detail page.
+        for _ in 0..<3 where !play.exists {
+            remote.press(.menu)
+            sleep(1)
+        }
+        XCTAssertTrue(play.waitForExistence(timeout: 10), "back on detail page")
+    }
+
     /// Sets up a new server. Runs only with DIMSUM_FRESH_SERVER, a server that has no owner yet.
     func testOwnerSetup() throws {
         guard let fresh = ProcessInfo.processInfo.environment["DIMSUM_FRESH_SERVER"] else {

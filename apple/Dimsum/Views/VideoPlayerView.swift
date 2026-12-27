@@ -314,10 +314,6 @@ final class PlaybackSession: NSObject {
             out.append(metadataItem(.commonIdentifierDescription, value: details as NSString))
         }
 
-        if let date = item.releaseDate ?? item.year.map(String.init) {
-            out.append(metadataItem(.commonIdentifierCreationDate, value: date as NSString))
-        }
-
         if let genre = item.genre, !genre.isEmpty {
             out.append(metadataItem(.quickTimeMetadataGenre, value: genre as NSString))
         }
@@ -368,7 +364,7 @@ final class PlaybackSession: NSObject {
         var lines: [String] = []
         var summary: [String] = []
         if item.kind == "episode" {
-            if let show = item.show { summary.append(show) }
+            summary.append(item.title)
             if let s = item.season, let e = item.episode { summary.append("Season \(s), Episode \(e)") }
         }
         if item.duration > 0 { summary.append(Item.length(item.duration)) }
