@@ -17,7 +17,7 @@ use crate::albums;
 use crate::art;
 use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
-use crate::db::{Db, Favorite, Item};
+use crate::db::{Db, Favorite, Item, Recent, Sort};
 use crate::hls::{self, Hls};
 use crate::playback::{self, Plan, VideoMode};
 use crate::probe;
@@ -56,6 +56,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/subtitles", get(subtitles))
         .route("/api/items/{id}/subtitles/{sub}", get(subtitle))
         .route("/api/continue", get(continue_watching))
+        .route("/api/recent", get(recent))
         .route("/api/search", get(search))
         .route("/api/favorites", get(favorites).put(add_favorite).delete(remove_favorite))
         .route("/api/hls/{session}/{file}", get(hls_file))
@@ -315,9 +316,23 @@ fn seen_library(access: &Access, name: &str) -> Result<()> {
     Ok(())
 }
 
-async fn library_items(access: Access, State(app): Shared, Path(name): Path<String>) -> Result<Json<Vec<Item>>> {
+#[derive(Deserialize)]
+struct ItemsIn {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    sort: Option<Sort>,
+}
+
+async fn library_items(access: Access, State(app): Shared, Path(name): Path<String>, Query(q): Query<ItemsIn>) -> Result<Response> {
     seen_library(&access, &name)?;
-    Ok(Json(app.db.items(access.viewer, &name)?))
+    let (items, total) = if q.limit.is_none() && q.offset.is_none() && q.sort.is_none() {
+        let items = app.db.items(access.viewer, &name)?;
+        let total = items.len();
+        (items, total)
+    } else {
+        app.db.items_page(access.viewer, &name, q.sort.unwrap_or(Sort::Title), q.limit, q.offset.unwrap_or(0))?
+    };
+    Ok(([("x-total-count", total.to_string())], Json(items)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -531,6 +546,16 @@ async fn continue_watching(access: Access, State(app): Shared) -> Result<Json<Ve
 }
 
 #[derive(Deserialize)]
+struct RecentIn {
+    limit: Option<usize>,
+}
+
+async fn recent(access: Access, State(app): Shared, Query(q): Query<RecentIn>) -> Result<Json<Vec<Recent>>> {
+    let limit = q.limit.unwrap_or(20).min(100);
+    Ok(Json(app.db.recent(access.viewer, access.libraries(), limit)?))
+}
+
+#[derive(Deserialize)]
 struct SearchIn {
     q: String,
 }
@@ -677,7 +702,7 @@ mod tests {
             Server { app, _dir: dir }
         }
 
-        async fn call(&self, method: &str, uri: &str, token: Option<&str>, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        async fn call_full(&self, method: &str, uri: &str, token: Option<&str>, body: serde_json::Value) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
             let mut req = HttpRequest::builder().method(method).uri(uri).header("content-type", "application/json");
             if let Some(t) = token {
                 req = req.header("authorization", format!("Bearer {t}"));
@@ -685,8 +710,14 @@ mod tests {
             let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
             let res = router(self.app.clone()).oneshot(req.body(body).unwrap()).await.unwrap();
             let status = res.status();
+            let headers = res.headers().clone();
             let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-            (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+            (status, headers, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+
+        async fn call(&self, method: &str, uri: &str, token: Option<&str>, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let (status, _, body) = self.call_full(method, uri, token, body).await;
+            (status, body)
         }
 
         fn id(&self, title: &str) -> i64 {
@@ -1108,5 +1139,84 @@ mod tests {
         assert_eq!(s.call("DELETE", &format!("/api/viewers/{teen_id}"), o, null.clone()).await.0, StatusCode::NO_CONTENT);
         let (_, list) = s.call("GET", "/api/viewers", None, null.clone()).await;
         assert_eq!(list.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recent_and_paged_library_items_are_scoped_and_sorted() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        // Set explicit added times on the default items and add a show + extra film.
+        let cartoon = s.id("Cartoon");
+        let thriller = s.id("Thriller");
+        let song = s.id("Song");
+        s.app.db.upsert(&Item {
+            library: "Kids".into(), kind: "movie".into(), path: s.app.db.item(0, cartoon).unwrap().unwrap().path,
+            title: "Cartoon".into(), year: Some(2021), duration: 1000.0, ..Default::default()
+        }).unwrap();
+        for (lib, file, title, kind, show, season, episode, added) in [
+            ("Kids", "Bluey.S01E01.mkv", "Magic Xylophone", "episode", Some("Bluey"), Some(1), Some(1), 200),
+            ("Kids", "Bluey.S02E01.mkv", "Dance Mode", "episode", Some("Bluey"), Some(2), Some(1), 500),
+            ("Kids", "Older.mp4", "Older", "movie", None, None, None, 100),
+            ("Adults", "Drama.S01E01.mkv", "Pilot", "episode", Some("Drama"), Some(1), Some(1), 600),
+        ] {
+            let path = s._dir.path().join(lib).join(file).to_string_lossy().into_owned();
+            s.app.db.upsert(&Item {
+                library: lib.into(), kind: kind.into(), path, title: title.into(), duration: 500.0,
+                show: show.map(Into::into), season, episode, added, ..Default::default()
+            }).unwrap();
+        }
+        let (owner_token, _, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let o = Some(owner_token.as_str());
+        let k = Some(kid_token.as_str());
+
+        // Auth required.
+        assert_eq!(s.call("GET", "/api/recent", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+
+        // Kid sees only Kids: Cartoon (added=now), Bluey (added=500), Older (added=100); Song excluded.
+        let (status, kid_recent) = s.call("GET", "/api/recent", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{kid_recent}");
+        let entries = kid_recent.as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["type"], "movie");
+        assert_eq!(entries[0]["title"], "Cartoon");
+        assert!(entries[0]["added"].as_i64().unwrap() > 500);
+        assert_eq!(entries[1], json!({
+            "type": "show", "library": "Kids", "name": "Bluey", "added": 500,
+            "latest": s.id("Dance Mode"), "cover": s.id("Magic Xylophone"), "seasons": 2, "episodes": 2,
+        }));
+        assert_eq!(entries[2]["type"], "movie");
+        assert_eq!(entries[2]["title"], "Older");
+        assert_eq!(entries[2]["added"], 100);
+
+        // `?limit=` caps the entries returned.
+        let (_, limited) = s.call("GET", "/api/recent?limit=2", k, null.clone()).await;
+        assert_eq!(limited.as_array().unwrap().len(), 2);
+
+        // Owner sees Adults too: Thriller & Cartoon (added=now), Drama (600), Bluey (500), Older (100).
+        let (_, owner_recent) = s.call("GET", "/api/recent?limit=10", o, null.clone()).await;
+        let owner_names: Vec<&str> = owner_recent.as_array().unwrap().iter()
+            .map(|e| e["title"].as_str().or_else(|| e["name"].as_str()).unwrap())
+            .collect();
+        assert_eq!(owner_names.len(), 5);
+        assert!(owner_names.contains(&"Thriller") && owner_names.contains(&"Drama"));
+        assert_eq!(owner_names[2..], ["Drama", "Bluey", "Older"]);
+        let _ = (thriller, song);
+
+        // Paged and sorted library items: Kids has 5 items (Cartoon, Song, Magic Xylophone, Dance Mode, Older).
+        let (status, headers, page) = s.call_full("GET", "/api/libraries/Kids/items?sort=added&limit=2&offset=2", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap().to_str().unwrap(), "5");
+        assert_eq!(titles(&page), ["Dance Mode", "Magic Xylophone"]);
+        assert_eq!(page[0]["added"], 500);
+
+        // Default (no params) keeps title order and returns all items.
+        let (status, headers, all) = s.call_full("GET", "/api/libraries/Kids/items", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap().to_str().unwrap(), "5");
+        assert_eq!(all.as_array().unwrap().len(), 5);
+
+        // Invalid sort value is rejected; hidden library stays 404.
+        assert_eq!(s.call("GET", "/api/libraries/Kids/items?sort=bogus", k, null.clone()).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(s.call("GET", "/api/libraries/Adults/items?sort=added&limit=10", k, null.clone()).await.0, StatusCode::NOT_FOUND);
     }
 }

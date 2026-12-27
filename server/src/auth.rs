@@ -94,6 +94,10 @@ impl Access {
         self.libraries.iter().any(|l| l == library)
     }
 
+    pub fn libraries(&self) -> &[String] {
+        &self.libraries
+    }
+
     /// Appended to URLs the server hands out, for players that can't send headers.
     pub fn query(&self) -> String {
         format!("?t={}", self.token)

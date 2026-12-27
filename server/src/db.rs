@@ -74,6 +74,7 @@ const ADDED: &[(&str, &str)] = &[
     ("genre", "TEXT"),
     ("label", "TEXT"),
     ("composer", "TEXT"),
+    ("added", "INTEGER"), // unix seconds the scanner first saw the path
 ];
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -85,6 +86,12 @@ fn migrate(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("ALTER TABLE items ADD COLUMN {name} {ty}"))?;
         }
     }
+    // Rows from before `added` was kept: the file's mtime is the best guess. Tracks
+    // waiting to be probed again (mtime -1) get theirs on the next scan, in `upsert`.
+    conn.execute_batch(
+        "UPDATE items SET added = min(mtime, unixepoch()) WHERE added IS NULL AND mtime >= 0;
+         CREATE INDEX IF NOT EXISTS items_added ON items(library, added);",
+    )?;
     Ok(())
 }
 
@@ -129,6 +136,8 @@ pub struct Item {
     pub watched: bool,
     /// The viewer marked it a favorite.
     pub favorite: bool,
+    /// Unix seconds it joined the catalog; see `scan::scan`.
+    pub added: i64,
 }
 
 /// Something a viewer marks as a favorite. Shows, albums and artists aren't
@@ -164,13 +173,48 @@ impl Favorite {
     }
 }
 
-const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0), album_artist, release_date, genre, label, composer, f.item_id IS NOT NULL";
+const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0), album_artist, release_date, genre, label, composer, f.item_id IS NOT NULL, coalesce(items.added, 0)";
 /// Items with one viewer's progress and favorites; ids are integers, so formatting them in is safe.
 fn from(viewer: i64) -> String {
     format!(
         "items LEFT JOIN watch p ON p.item_id = items.id AND p.viewer_id = {viewer}
          LEFT JOIN (SELECT item_id FROM favorites WHERE viewer_id = {viewer} AND kind = 'item') f ON f.item_id = items.id"
     )
+}
+
+const TITLE_ORDER: &str =
+    "coalesce(show, album_artist, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE";
+
+/// How a page of a folder's items is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    /// Shows, artists and albums together, as `GET /items` without paging.
+    Title,
+    /// Newest first.
+    Added,
+}
+
+/// An entry in Recently Added.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Recent {
+    Movie(Box<Item>),
+    Show(RecentShow),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentShow {
+    pub library: String,
+    pub name: String,
+    /// When its newest episode was added.
+    pub added: i64,
+    /// The newest episode.
+    pub latest: i64,
+    /// The first episode, for `/image`.
+    pub cover: i64,
+    pub seasons: usize,
+    pub episodes: usize,
 }
 
 fn row(r: &Row) -> rusqlite::Result<Item> {
@@ -203,6 +247,7 @@ fn row(r: &Row) -> rusqlite::Result<Item> {
         label: r.get(22)?,
         composer: r.get(23)?,
         favorite: r.get(24)?,
+        added: r.get(25)?,
     })
 }
 
@@ -237,18 +282,20 @@ impl Db {
     pub fn upsert(&self, it: &Item) -> Result<()> {
         self.conn().execute(
             "INSERT INTO items (library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info,
-                                album_artist, release_date, genre, label, composer)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                                album_artist, release_date, genre, label, composer, added)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                     coalesce(nullif(?22, 0), unixepoch()))
              ON CONFLICT(path) DO UPDATE SET library=excluded.library, kind=excluded.kind, mtime=excluded.mtime,
                size=excluded.size, title=excluded.title, year=excluded.year, show=excluded.show, season=excluded.season,
                episode=excluded.episode, artist=excluded.artist, album=excluded.album, disc=excluded.disc,
                track=excluded.track, duration=excluded.duration, info=excluded.info, keyframes=NULL,
                album_artist=excluded.album_artist, release_date=excluded.release_date, genre=excluded.genre,
-               label=excluded.label, composer=excluded.composer",
+               label=excluded.label, composer=excluded.composer,
+               added=coalesce(items.added, min(excluded.mtime, unixepoch()))",
             params![
                 it.library, it.kind, it.path, it.mtime, it.size, it.title, it.year, it.show, it.season, it.episode,
                 it.artist, it.album, it.disc, it.track, it.duration, serde_json::to_string(&it.info)?,
-                it.album_artist, it.release_date, it.genre, it.label, it.composer
+                it.album_artist, it.release_date, it.genre, it.label, it.composer, it.added
             ],
         )?;
         Ok(())
@@ -303,13 +350,85 @@ impl Db {
 
     pub fn items(&self, viewer: i64, library: &str) -> Result<Vec<Item>> {
         let conn = self.conn();
-        let mut st = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM {} WHERE library = ?1
-             ORDER BY coalesce(show, album_artist, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE",
-            from(viewer)
-        ))?;
+        let mut st = conn.prepare(&format!("SELECT {COLUMNS} FROM {} WHERE library = ?1 ORDER BY {TITLE_ORDER}", from(viewer)))?;
         let rows = st.query_map([library], row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One page of a folder's items, `sort`ed by title (as `items`) or newest first.
+    /// Also returns how many there are in all.
+    pub fn items_page(&self, viewer: i64, library: &str, sort: Sort, limit: Option<usize>, offset: usize) -> Result<(Vec<Item>, usize)> {
+        let order = match sort {
+            Sort::Title => TITLE_ORDER,
+            Sort::Added => "coalesce(items.added, 0) DESC, items.id DESC",
+        };
+        let conn = self.conn();
+        let total: i64 = conn.query_row("SELECT count(*) FROM items WHERE library = ?1", [library], |r| r.get(0))?;
+        let mut st = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM {} WHERE library = ?1 ORDER BY {order} LIMIT ?2 OFFSET ?3",
+            from(viewer)
+        ))?;
+        let limit = limit.map_or(-1_i64, |n| n as i64);
+        let rows = st.query_map(params![library, limit, offset as i64], row)?;
+        Ok((rows.collect::<rusqlite::Result<_>>()?, total as usize))
+    }
+
+    /// Films and shows in `libraries`, newest first. A show is as new as its newest
+    /// episode; it comes with its first episode for a cover.
+    pub fn recent(&self, viewer: i64, libraries: &[String], limit: usize) -> Result<Vec<Recent>> {
+        struct Row { id: i64, library: String, kind: String, show: Option<String>, season: i64, episode: i64, added: i64 }
+        let rows: Vec<Row> = {
+            let conn = self.conn();
+            let mut st = conn.prepare(
+                "SELECT id, library, kind, show, coalesce(season, 0), coalesce(episode, 0), coalesce(added, 0) FROM items
+                 WHERE kind IN ('movie', 'episode') AND library IN (SELECT value FROM json_each(?1))
+                 ORDER BY coalesce(added, 0) DESC, id DESC",
+            )?;
+            let rows = st.query_map([serde_json::to_string(libraries)?], |r| {
+                Ok(Row { id: r.get(0)?, library: r.get(1)?, kind: r.get(2)?, show: r.get(3)?, season: r.get(4)?, episode: r.get(5)?, added: r.get(6)? })
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        struct Show { library: String, name: String, added: i64, latest: i64, first: (i64, i64, i64), seasons: Vec<i64>, episodes: usize }
+        let mut order: Vec<Result<i64, usize>> = Vec::new(); // a film's id, or an index into `shows`
+        let mut shows: Vec<Show> = Vec::new();
+        for r in rows {
+            let Some(name) = r.show.filter(|_| r.kind == "episode") else {
+                order.push(Ok(r.id));
+                continue;
+            };
+            let key = name.to_lowercase();
+            match shows.iter_mut().find(|s| s.library == r.library && s.name.to_lowercase() == key) {
+                Some(s) => {
+                    s.episodes += 1;
+                    s.first = s.first.min((r.season, r.episode, r.id));
+                    if !s.seasons.contains(&r.season) {
+                        s.seasons.push(r.season);
+                    }
+                }
+                None => {
+                    order.push(Err(shows.len()));
+                    shows.push(Show {
+                        library: r.library, name, added: r.added, latest: r.id,
+                        first: (r.season, r.episode, r.id), seasons: vec![r.season], episodes: 1,
+                    });
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for entry in order.into_iter().take(limit) {
+            match entry {
+                Ok(id) => out.extend(self.item(viewer, id)?.map(|it| Recent::Movie(Box::new(it)))),
+                Err(i) => {
+                    let s = &shows[i];
+                    out.push(Recent::Show(RecentShow {
+                        library: s.library.clone(), name: s.name.clone(), added: s.added, latest: s.latest,
+                        cover: s.first.2, seasons: s.seasons.len(), episodes: s.episodes,
+                    }));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Records where playback stopped. The last 8% (the credits) counts as
@@ -352,7 +471,7 @@ impl Db {
             from(viewer)
         ))?;
         let recent: Vec<(Item, i64)> = st
-            .query_map([], |r| Ok((row(r)?, r.get(25)?)))?
+            .query_map([], |r| Ok((row(r)?, r.get(26)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let recent = recent.into_iter().filter(|(it, _)| sees(it));
         let mut out = Vec::new();
@@ -720,5 +839,89 @@ mod tests {
         assert_eq!(titles("blue t"), ["Blue Train"]);
         assert_eq!(titles("0%"), ["100% Pure"]);
         assert!(titles("%").len() == 1);
+    }
+
+    #[test]
+    fn migrating_backfills_added_from_mtime_and_upsert_preserves_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, library TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+                mtime INTEGER NOT NULL, size INTEGER NOT NULL, title TEXT NOT NULL, year INTEGER, show TEXT, season INTEGER,
+                episode INTEGER, artist TEXT, album TEXT, disc INTEGER, track INTEGER, duration REAL NOT NULL, info TEXT NOT NULL, keyframes TEXT);
+             INSERT INTO items VALUES (1, 'M', 'movie', '/old.mkv', 1700000000, 5, 'Old', 2020, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 60.0, '{}', NULL);
+             INSERT INTO items VALUES (2, 'M', 'movie', '/future.mkv', 9999999999, 5, 'Future', 2020, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 60.0, '{}', NULL);
+             INSERT INTO items VALUES (3, 'M', 'track', '/reprobe.flac', -1, 5, 'Reprobe', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 60.0, '{}', NULL);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let db = Db(Arc::new(Mutex::new(conn)));
+
+        assert_eq!(db.item(0, 1).unwrap().unwrap().added, 1_700_000_000, "old row backfilled from mtime");
+        let future_added = db.item(0, 2).unwrap().unwrap().added;
+        assert!(future_added > 1_700_000_000 && future_added < 9_999_999_999, "future mtime clamped to now: {future_added}");
+        assert_eq!(db.item(0, 3).unwrap().unwrap().added, 0, "mtime -1 waits for next scan");
+
+        // Next scan of the mtime -1 track fills in its added from the real mtime.
+        db.upsert(&Item {
+            library: "M".into(), kind: "track".into(), path: "/reprobe.flac".into(),
+            mtime: 1_650_000_000, size: 5, title: "Reprobe".into(), duration: 60.0, ..Default::default()
+        }).unwrap();
+        assert_eq!(db.item(0, 3).unwrap().unwrap().added, 1_650_000_000);
+
+        // Rescanning an already catalogued path preserves its original added time.
+        db.upsert(&Item {
+            library: "M".into(), kind: "movie".into(), path: "/old.mkv".into(),
+            mtime: 1_750_000_000, size: 6, title: "Old Updated".into(), added: 1_750_000_000, ..Default::default()
+        }).unwrap();
+        let updated = db.item(0, 1).unwrap().unwrap();
+        assert_eq!((updated.title.as_str(), updated.added), ("Old Updated", 1_700_000_000));
+    }
+
+    #[test]
+    fn recent_groups_shows_and_items_page_sorts_and_slices() {
+        let db = Db::memory();
+        let add = |lib: &str, kind: &str, path: &str, title: &str, show: Option<&str>, s: Option<i64>, e: Option<i64>, added: i64| {
+            db.upsert(&Item {
+                library: lib.into(), kind: kind.into(), path: path.into(), title: title.into(),
+                show: show.map(Into::into), season: s, episode: e, added, ..Default::default()
+            }).unwrap();
+        };
+        add("A", "movie", "/a/zeta.mkv", "Zeta", None, None, None, 100);
+        add("A", "movie", "/a/alpha.mkv", "Alpha", None, None, None, 300);
+        add("A", "episode", "/a/s1e1.mkv", "Pilot", Some("Show"), Some(1), Some(1), 50);
+        add("A", "episode", "/a/s1e2.mkv", "Two", Some("show"), Some(1), Some(2), 200);
+        add("A", "episode", "/a/s2e1.mkv", "Return", Some("Show"), Some(2), Some(1), 400);
+        add("A", "track", "/a/song.flac", "Song", None, None, None, 500);
+        add("B", "movie", "/b/other.mkv", "Other", None, None, None, 350);
+
+        // Recent: tracks excluded, shows grouped at newest episode time, cover is S01E01 even with limit=1.
+        let got = db.recent(0, &["A".into()], 1).unwrap();
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            Recent::Show(s) => {
+                let pilot = db.items(0, "A").unwrap().into_iter().find(|i| i.title == "Pilot").unwrap().id;
+                let ret = db.items(0, "A").unwrap().into_iter().find(|i| i.title == "Return").unwrap().id;
+                assert_eq!((s.library.as_str(), s.name.as_str(), s.added, s.latest, s.cover, s.seasons, s.episodes),
+                    ("A", "Show", 400, ret, pilot, 2, 3));
+            }
+            other => panic!("expected show, got {other:?}"),
+        }
+
+        // Across libraries: Show(400), Other(350), Alpha(300), Zeta(100).
+        let all = db.recent(0, &["A".into(), "B".into()], 10).unwrap();
+        let names: Vec<String> = all.iter().map(|r| match r {
+            Recent::Movie(m) => m.title.clone(),
+            Recent::Show(s) => s.name.clone(),
+        }).collect();
+        assert_eq!(names, ["Show", "Other", "Alpha", "Zeta"]);
+
+        // Paging & sorting on library A (6 items total).
+        let (page, total) = db.items_page(0, "A", Sort::Added, Some(2), 1).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(page.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Return", "Alpha"]);
+
+        let (all_title, total) = db.items_page(0, "A", Sort::Title, None, 0).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(all_title, db.items(0, "A").unwrap());
     }
 }
