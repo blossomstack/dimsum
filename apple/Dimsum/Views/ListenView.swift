@@ -4,7 +4,7 @@ struct ListenView: View {
     @Environment(AppModel.self) private var model
     @State private var mode = Mode.albums
 
-    enum Mode: String, CaseIterable { case albums = "Albums", artists = "Artists" }
+    enum Mode: String, CaseIterable { case albums = "Albums", artists = "Artists", favorites = "Favorites" }
 
     var body: some View {
         NavigationStack {
@@ -23,6 +23,7 @@ struct ListenView: View {
                     switch mode {
                     case .albums: AlbumGrid(albums: music.albums)
                     case .artists: ArtistList(artists: music.artists)
+                    case .favorites: FavoriteMusic(music: music)
                     }
                 }
             }
@@ -33,7 +34,10 @@ struct ListenView: View {
             .navigationTitle("Listen")
             .musicDestinations()
             .task { await model.loadMusic() }
-            .refreshable { await model.loadMusic(force: true) }
+            .refreshable {
+                await model.loadMusic(force: true)
+                await model.loadFavorites()
+            }
         }
     }
 }
@@ -130,6 +134,94 @@ struct PlayShuffleButtons: View {
     }
 }
 
+/// Favorite albums, artists and songs, newest first, with Play and Shuffle for the songs.
+struct FavoriteMusic: View {
+    @Environment(AppModel.self) private var model
+    let music: MusicCatalog
+
+    var body: some View {
+        let favorites = model.favorites
+        let newest = { (a: Favorite, b: Favorite) in (favorites.rank(a) ?? .max) < (favorites.rank(b) ?? .max) }
+        let albums = music.albums.filter { favorites.contains($0.favorite) }.sorted { newest($0.favorite, $1.favorite) }
+        let artists = music.artists.filter { favorites.contains($0.favorite) }.sorted { newest($0.favorite, $1.favorite) }
+        let songs = favorites.items("track")
+        if albums.isEmpty && artists.isEmpty && songs.isEmpty {
+            Text("No favorites yet. Tap the heart on an album, an artist or a song.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(40)
+        } else {
+            VStack(alignment: .leading, spacing: 16) {
+                if !albums.isEmpty {
+                    Text("Albums").font(.title2.bold()).padding(.horizontal)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: gridSpacing) {
+                            ForEach(albums) { AlbumCard(album: $0).frame(width: cardWidth) }
+                        }
+                        .padding(.horizontal)
+                        #if os(tvOS)
+                        .padding(.vertical, 30)
+                        #endif
+                    }
+                }
+                if !artists.isEmpty {
+                    Text("Artists").font(.title2.bold()).padding(.horizontal)
+                    ArtistList(artists: artists)
+                }
+                if !songs.isEmpty {
+                    Text("Songs").font(.title2.bold()).padding(.horizontal)
+                    PlayShuffleButtons(tracks: songs).padding(.horizontal)
+                    VStack(spacing: 0) {
+                        ForEach(Array(songs.enumerated()), id: \.element.id) { i, song in
+                            SongRow(track: song) {
+                                if let api = model.api { model.audio.play(songs, from: i, api: api) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+            }
+            .padding(.vertical)
+        }
+    }
+}
+
+/// A song with its cover, artist and album; tapping it plays.
+struct SongRow: View {
+    @Environment(AppModel.self) private var model
+    let track: Item
+    let play: () -> Void
+
+    var body: some View {
+        let playing = model.audio.current?.id == track.id
+        Button(action: play) {
+            HStack(spacing: 12) {
+                Artwork(url: model.cover(track), aspect: 1, symbol: "music.note").frame(width: songThumb)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title)
+                        .fontWeight(playing ? .bold : .regular)
+                        .foregroundStyle(playing ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary))
+                    Text([track.artist, track.album].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(Color.secondary)
+                }
+                .lineLimit(1)
+                Spacer()
+                Text(track.durationText).foregroundStyle(Color.secondary).monospacedDigit()
+            }
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .rowButtonStyle()
+        .trackActions(track)
+    }
+}
+
+#if os(tvOS)
+private let songThumb: CGFloat = 80
+#else
+private let songThumb: CGFloat = 44
+#endif
+
 /// "Hi-Res 24-bit/96 kHz", "Lossless 16-bit/44.1 kHz", or the codec for lossy audio.
 struct QualityBadge: View {
     let quality: Quality
@@ -157,7 +249,11 @@ struct ArtistView: View {
 
     var body: some View {
         ScrollView {
-            PlayShuffleButtons(tracks: artist.tracks).padding(.horizontal)
+            HStack {
+                PlayShuffleButtons(tracks: artist.tracks)
+                FavoriteButton(favorite: artist.favorite).buttonStyle(.bordered).controlSize(.large)
+            }
+            .padding(.horizontal)
             // Oldest first, each with its year.
             AlbumGrid(albums: artist.albums, showArtist: false)
         }
@@ -219,6 +315,7 @@ struct AlbumView: View {
                 }
                 .lineLimit(1)
                 Spacer()
+                FavoriteMark(favorite: track.favorite)
                 Text(track.durationText).foregroundStyle(Color.secondary).monospacedDigit()
             }
             .padding(.vertical, 10)
@@ -230,6 +327,7 @@ struct AlbumView: View {
             #endif
         }
         .rowButtonStyle()
+        .trackActions(track)
     }
 
     /// Release date, length and label.
@@ -262,7 +360,11 @@ struct AlbumView: View {
                 kind?.font(.callout).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 4) { details }.font(.callout).foregroundStyle(.secondary)
                 if let quality = album.quality { QualityBadge(quality: quality) }
-                PlayShuffleButtons(tracks: album.tracks).frame(maxWidth: 640).padding(.top, 20)
+                HStack {
+                    PlayShuffleButtons(tracks: album.tracks)
+                    FavoriteButton(favorite: album.favorite).buttonStyle(.bordered).controlSize(.large)
+                }
+                .frame(maxWidth: 760).padding(.top, 20)
             }
             Spacer(minLength: 0)
         }
@@ -276,7 +378,11 @@ struct AlbumView: View {
             artistLink.font(.title3)
             kind?.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             if let quality = album.quality { QualityBadge(quality: quality) }
-            PlayShuffleButtons(tracks: album.tracks).padding(.top, 8)
+            HStack {
+                PlayShuffleButtons(tracks: album.tracks)
+                FavoriteButton(favorite: album.favorite).buttonStyle(.bordered).controlSize(.large)
+            }
+            .padding(.top, 8)
         }
         .frame(maxWidth: .infinity)
         #endif
@@ -379,6 +485,7 @@ struct TVNowPlayingView: View {
                                 Image(systemName: "shuffle").foregroundStyle(audio.shuffled ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                             }
                             .accessibilityLabel("Shuffle")
+                            FavoriteButton(favorite: track.favorite, item: track)
                         }
                         .font(.title2)
                         if let next = audio.upNext.first {
@@ -442,7 +549,7 @@ struct NowPlayingView: View {
                                 Button { audio.previous() } label: { Image(systemName: "backward.fill") }
                                 Button { audio.toggle() } label: { Image(systemName: audio.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 56)).foregroundStyle(.tint) }
                                 Button { audio.next() } label: { Image(systemName: "forward.fill") }
-                                Color.clear.frame(width: 20, height: 1)
+                                FavoriteButton(favorite: track.favorite, item: track)
                             }
                             .font(.title2)
                             .buttonStyle(.plain)
@@ -466,6 +573,7 @@ struct NowPlayingView: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .trackActions(next, swipe: true)
                             }
                         }
                     }

@@ -26,12 +26,12 @@ There is no CI for the app, so run both tours before merging app changes. They n
 ./test-server.sh   # from apple/; http://localhost:18096, owner "Owner" with code 123456
 ```
 
-It makes the test media with ffmpeg (once, under `/tmp/dimsum-test`), runs the server from `../server`, creates the owner and sets the progress the tours expect. Pass a directory and port to run another (`./test-server.sh /tmp/other 18097`). Restart it before the iOS tour: the tours change progress and viewers.
+It makes the test media with ffmpeg (once, under `/tmp/dimsum-test`), runs the server from `../server`, creates the owner, sets the progress the tours expect and clears the owner's favorites. Pass a directory and port to run another (`./test-server.sh /tmp/other 18097`). Restart it before the iOS tour: the tours change progress and viewers.
 
 | Scheme | Target | Tests |
 |---|---|---|
-| `Dimsum` | `DimsumUITests` (iOS) | `Tour` walks every screen by touch; `Viewers` limits a viewer to one folder |
-| `DimsumTV` | `DimsumTVUITests` (tvOS) | `TVTour` walks connect, sign-in, Watch, Listen, Search, Settings, Viewers and the PIN pad with Siri Remote presses |
+| `Dimsum` | `DimsumUITests` (iOS) | `Tour` walks every screen by touch and favorites a film, an album and a song; `Viewers` limits a viewer to one folder |
+| `DimsumTV` | `DimsumTVUITests` (tvOS) | `TVTour` walks connect, sign-in, Watch, Listen, Favorites, Search, Settings, Viewers and the PIN pad with Siri Remote presses |
 
 ```sh
 TEST_RUNNER_DIMSUM_TEST_SERVER=http://localhost:18096 \

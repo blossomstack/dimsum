@@ -48,6 +48,8 @@ struct WatchView: View {
     @Environment(AppModel.self) private var model
     let libraries: [Library]
     @State private var resume: [Item] = []
+    /// Bumped each time Watch shows again: a card added while a page covered it had its picture load cancelled.
+    @State private var visits = 0
 
     var body: some View {
         NavigationStack {
@@ -68,6 +70,7 @@ struct WatchView: View {
                             .padding(.horizontal)
                         }
                     }
+                    FavoriteVideos().id(visits)
                     if libraries.count == 1, let only = libraries.first {
                         VideoGrid(library: only)
                     } else {
@@ -95,6 +98,7 @@ struct WatchView: View {
                 .padding(.vertical)
             }
             .navigationTitle(libraries.count == 1 ? libraries[0].name : "Watch")
+            .onAppear { visits += 1 }
             .videoDestinations()
             .task(id: model.progressVersion) { await load() }
             .refreshable { await load() }
@@ -104,6 +108,63 @@ struct WatchView: View {
     private func load() async {
         guard let api = model.api else { return }
         resume = (try? await api.continueWatching()) ?? resume
+        await model.loadFavorites()
+    }
+}
+
+/// Favorite films and shows, newest first, in a row.
+struct FavoriteVideos: View {
+    @Environment(AppModel.self) private var model
+
+    private enum Entry: Identifiable {
+        case film(Item)
+        case show(ShowRef, Int?)
+        var id: String {
+            switch self {
+            case .film(let item): "film:\(item.id)"
+            case .show(let ref, _): "show:\(ref.library)/\(ref.name)"
+            }
+        }
+        var favorite: Favorite {
+            switch self {
+            case .film(let item): item.favorite
+            case .show(let ref, _): ref.favorite
+            }
+        }
+    }
+
+    var body: some View {
+        let favorites = model.favorites
+        let entries = (favorites.items("movie").map(Entry.film) + favorites.shows.map { Entry.show($0.show, $0.cover) })
+            .sorted { (favorites.rank($0.favorite) ?? .max) < (favorites.rank($1.favorite) ?? .max) }
+        if !entries.isEmpty {
+            Text("Favorites").font(.title2.bold()).padding(.horizontal)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: gridSpacing) {
+                    ForEach(entries) { entry in
+                        switch entry {
+                        case .film(let item):
+                            NavigationLink(value: item) {
+                                VideoCard(item: item, title: item.title, subtitle: item.subtitle)
+                                    .frame(width: cardWidth * 1.4)
+                            }
+                            .cardButtonStyle()
+                        case .show(let ref, let cover):
+                            NavigationLink(value: ref) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Artwork(url: cover.map(model.image) ?? URL(string: "about:blank")!, symbol: "tv")
+                                    Text(ref.name).font(.headline).lineLimit(2)
+                                    Text("Show").font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(width: cardWidth * 1.4)
+                            }
+                            .cardButtonStyle()
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
     }
 }
 
@@ -240,8 +301,8 @@ struct ShowView: View {
 
     var body: some View {
         List {
-            if let next = upNext {
-                Section {
+            Section {
+                if let next = upNext {
                     Button {
                         playing = PlayRequest(item: next, start: next.position, following: after(next))
                     } label: {
@@ -253,6 +314,7 @@ struct ShowView: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
                 }
+                FavoriteButton(favorite: show.favorite, cover: episodes.first?.id, labelled: true)
             }
             ForEach(seasons, id: \.self) { season in
                 Section(season.map { "Season \($0)" } ?? "Episodes") {

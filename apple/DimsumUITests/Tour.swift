@@ -126,6 +126,64 @@ final class Tour: XCTestCase {
         shot("14-change-server")
     }
 
+    /// Favorites a film, an album and a song, finds them under Favorites, then unmarks them,
+    /// the song from Now Playing. Expects a server with no favorites (test-server.sh clears them).
+    func testFavorites() {
+        app.signInAsOwner()
+        XCTAssertTrue(app.staticTexts["Continue Watching"].waitForExistence(timeout: 15))
+        sleep(1)
+        let paperBoats = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats'"))
+        tap(paperBoats.firstMatch, "Paper Boats card")
+        tap(app.buttons["Add to Favorites"], "film heart")
+        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "film marked")
+        shot("20-film-favorite")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Favorites row on Watch")
+        XCTAssertEqual(paperBoats.count, 2, "in Continue Watching and Favorites")
+        shot("21-watch-favorites")
+
+        tap(app.tabBars.buttons["Listen"], "Listen tab")
+        tap(button(containing: "Quiet Hours"), "album")
+        tap(app.buttons["Add to Favorites"], "album heart")
+        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "album marked")
+        let lowTide = button(containing: "Low Tide")
+        XCTAssertTrue(lowTide.waitForExistence(timeout: 10), "track row")
+        lowTide.press(forDuration: 1.2)
+        tap(app.buttons["Add to Favorites"], "track context menu")
+        XCTAssertTrue(button(containing: "Low Tide, Favorite").waitForExistence(timeout: 5), "track marked")
+        shot("22-album-favorites")
+        app.navigationBars.buttons.firstMatch.tap()
+
+        tap(app.buttons["Favorites"], "Favorites")
+        XCTAssertTrue(app.staticTexts["Songs"].waitForExistence(timeout: 10), "favorite songs")
+        XCTAssertTrue(app.staticTexts["Albums"].exists, "favorite albums")
+        XCTAssertTrue(button(containing: "Low Tide").exists, "the song")
+        XCTAssertTrue(button(containing: "Quiet Hours").exists, "the album")
+        shot("23-listen-favorites")
+
+        tap(app.buttons["Play"].firstMatch, "Play favorite songs")
+        tap(button(beginningWith: "Now Playing"), "now playing bar")
+        tap(app.buttons["Remove from Favorites"], "Now Playing heart")
+        XCTAssertTrue(app.buttons["Add to Favorites"].waitForExistence(timeout: 5), "song unmarked")
+        shot("24-now-playing-favorite")
+        app.swipeDown(velocity: .fast)
+        XCTAssertTrue(app.navigationBars["Now Playing"].waitForNonExistence(timeout: 10), "Now Playing closed")
+        XCTAssertTrue(app.staticTexts["Songs"].waitForNonExistence(timeout: 10), "song gone from Favorites")
+        sleep(1)
+        tap(button(containing: "Quiet Hours"), "favorite album")
+        tap(app.buttons["Remove from Favorites"], "album heart")
+        app.navigationBars.buttons.firstMatch.tap()
+        let empty = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'No favorites yet'")).firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 10), "no music favorites left")
+        tap(app.buttons["Albums"], "Albums")
+
+        tap(app.tabBars.buttons["Watch"], "Watch tab")
+        tap(paperBoats.firstMatch, "Paper Boats card")
+        tap(app.buttons["Remove from Favorites"], "film heart")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Favorites"].waitForNonExistence(timeout: 10), "Favorites row gone")
+    }
+
     /// Plays the last episode of season 1 through; the first of season 2 should follow.
     /// Check the server afterwards: the first is watched and the second has a position.
     func testNextEpisodeFollows() {

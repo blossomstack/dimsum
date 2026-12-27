@@ -63,6 +63,9 @@ struct ItemDetailView: View {
             Label(item.watched ? "Mark as Unwatched" : "Mark as Watched",
                   systemImage: item.watched ? "checkmark.circle.fill" : "checkmark.circle")
         }
+        if item.kind != "episode" {
+            FavoriteButton(favorite: item.favorite, item: item, labelled: true)
+        }
         if let next = following.first {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Next Episode").font(.headline)

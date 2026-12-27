@@ -37,6 +37,7 @@ struct SearchView: View {
                         ForEach(songs) { song in
                             Button { play(song) } label: { row(song, symbol: "music.note") }
                                 .buttonStyle(.plain)
+                                .trackActions(song, swipe: true)
                         }
                     }
                 }
