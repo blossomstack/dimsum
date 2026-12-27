@@ -110,8 +110,13 @@ struct AlbumCard: View {
     }
 }
 
-/// Play and Shuffle, side by side.
+/// Play and Shuffle, side by side: sized to their labels on TV, sharing the width on iPhone.
 struct PlayShuffleButtons: View {
+    #if os(tvOS)
+    private let fill: CGFloat? = nil
+    #else
+    private let fill: CGFloat? = .infinity
+    #endif
     @Environment(AppModel.self) private var model
     let tracks: [Item]
 
@@ -119,11 +124,11 @@ struct PlayShuffleButtons: View {
         HStack(spacing: DS.gutter / 2) {
             Button {
                 if let api = model.api { model.audio.play(tracks, from: 0, api: api) }
-            } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity) }
+            } label: { Label("Play", systemImage: "play.fill").frame(maxWidth: fill) }
                 .dsButton(.primary)
             Button {
                 if let api = model.api { model.audio.shuffle(tracks, api: api) }
-            } label: { Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity) }
+            } label: { Label("Shuffle", systemImage: "shuffle").frame(maxWidth: fill) }
                 .dsButton(.secondary)
         }
     }
