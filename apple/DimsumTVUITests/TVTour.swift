@@ -84,7 +84,7 @@ final class TVTour: XCTestCase {
         select(button(containing: "Quiet Hours"), "album")
         XCTAssertTrue(app.staticTexts["Tidewater Records"].waitForExistence(timeout: 10), "album page")
         select(app.buttons["Add to Favorites"], "album heart")
-        XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "album marked")
+        if !app.buttons["Remove from Favorites"].waitForExistence(timeout: 5) { fail("album marked") }
         longPress(button(containing: "Low Tide"), "track")
         choose("Add to Favorites")
         XCTAssertTrue(button(containing: "Low Tide, Favorite").waitForExistence(timeout: 5), "track marked")
@@ -138,7 +138,7 @@ final class TVTour: XCTestCase {
 
         // Favorites: the album and both songs, then unmarked again.
         select(app.buttons["Favorites"], "Favorites")
-        XCTAssertTrue(app.staticTexts["Songs"].waitForExistence(timeout: 10), "favorite songs")
+        if !app.staticTexts["Songs"].waitForExistence(timeout: 10) { fail("favorite songs") }
         // Song rows start with the title; Now Playing above also names the current one.
         XCTAssertTrue(button(beginningWith: "First Hour").exists && button(beginningWith: "Low Tide").exists, "both songs")
         XCTAssertTrue(button(containing: "Quiet Hours").exists, "the album")
