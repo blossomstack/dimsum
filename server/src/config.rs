@@ -31,10 +31,20 @@ pub struct Ffmpeg {
     #[serde(default = "default_ffprobe")]
     pub ffprobe: String,
     /// "auto" tries each hardware encoder and falls back to software.
+    /// Accepted values: "auto", "nvenc", "qsv", "vaapi", "videotoolbox", "software".
     #[serde(default = "default_hwaccel")]
     pub hwaccel: String,
     #[serde(default = "default_vaapi_device")]
     pub vaapi_device: String,
+    /// Optional render device for Quick Sync; defaults to `vaapi_device`.
+    #[serde(default)]
+    pub qsv_device: Option<String>,
+}
+
+impl Ffmpeg {
+    pub fn qsv_device(&self) -> &str {
+        self.qsv_device.as_deref().unwrap_or(&self.vaapi_device)
+    }
 }
 
 impl Default for Ffmpeg {
@@ -44,6 +54,7 @@ impl Default for Ffmpeg {
             ffprobe: default_ffprobe(),
             hwaccel: default_hwaccel(),
             vaapi_device: default_vaapi_device(),
+            qsv_device: None,
         }
     }
 }
@@ -103,5 +114,39 @@ mod tests {
         assert_eq!(c.libraries.len(), 2);
         assert_eq!(c.libraries[1].name, "Music");
         assert_eq!(c.ffmpeg.hwaccel, "auto");
+        assert_eq!(c.ffmpeg.qsv_device(), "/dev/dri/renderD128");
+    }
+
+    #[test]
+    fn parses_hwaccel_and_devices() {
+        for mode in ["auto", "nvenc", "qsv", "vaapi", "videotoolbox", "software"] {
+            let json = format!(r#"{{"data_dir": "/tmp", "ffmpeg": {{"hwaccel": "{mode}"}}}}"#);
+            let c: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(c.ffmpeg.hwaccel, mode);
+            assert_eq!(c.ffmpeg.vaapi_device, "/dev/dri/renderD128");
+            assert_eq!(c.ffmpeg.qsv_device(), "/dev/dri/renderD128");
+        }
+
+        let json = r#"{
+            "data_dir": "/tmp",
+            "ffmpeg": {
+                "hwaccel": "qsv",
+                "vaapi_device": "/dev/dri/renderD129"
+            }
+        }"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(c.ffmpeg.qsv_device(), "/dev/dri/renderD129");
+
+        let json = r#"{
+            "data_dir": "/tmp",
+            "ffmpeg": {
+                "hwaccel": "auto",
+                "vaapi_device": "/dev/dri/renderD128",
+                "qsv_device": "/dev/dri/renderD129"
+            }
+        }"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(c.ffmpeg.vaapi_device, "/dev/dri/renderD128");
+        assert_eq!(c.ffmpeg.qsv_device(), "/dev/dri/renderD129");
     }
 }
