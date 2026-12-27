@@ -19,11 +19,13 @@ Music in a format Apple players can't open (Ogg, Opus, WMA, ...) is converted to
 
 `hwaccel = "auto"` (the default) runs a one-second test encode at startup and uses the first encoder that works:
 
-| Encoder | Config | Status |
+| Encoder | Config | Notes |
 |---|---|---|
-| VAAPI (AMD, Intel on Linux) | `vaapi` | supported |
-| CPU (libx264) | `software` | supported |
-| NVENC, Quick Sync, VideoToolbox | | planned |
+| VideoToolbox (Apple Silicon / Mac) | `videotoolbox` | macOS |
+| NVENC (NVIDIA) | `nvenc` | Linux / Docker with NVIDIA Container Toolkit |
+| Quick Sync (Intel) | `qsv` | Linux (`/dev/dri/renderD128` by default, or `qsv_device`) |
+| VAAPI (AMD, Intel on Linux) | `vaapi` | Linux (`/dev/dri/renderD128` by default, or `vaapi_device`) |
+| CPU (libx264) | `software` | fallback everywhere |
 
 HDR video is never re-encoded (the encoders above produce 8-bit SDR), so HDR files need H.264 or HEVC to play.
 
