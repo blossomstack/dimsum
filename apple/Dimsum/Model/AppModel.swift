@@ -19,6 +19,8 @@ final class AppModel {
     private(set) var token: String?
     /// Who is signed in, once the server has said.
     var viewer: Viewer?
+    /// A video is on screen; its player handles the remote's Play/Pause.
+    var watching = false
 
     var api: API? {
         server.map { base in

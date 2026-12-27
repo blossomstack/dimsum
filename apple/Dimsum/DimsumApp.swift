@@ -60,7 +60,11 @@ struct RootView: View {
             SearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }
             SettingsView().tabItem { Label("Settings", systemImage: "gear") }
         }
-        #if os(iOS)
+        #if os(tvOS)
+        // Play/Pause on the remote reaches the focused view, not the system's remote
+        // commands, so music needs a handler wherever focus is. A video's player has its own.
+        .onPlayPauseCommand(perform: model.audio.current != nil && !model.watching ? { model.audio.toggle() } : nil)
+        #else
         .safeAreaInset(edge: .bottom) {
             // Hidden while typing, when the tab bar it sits on is under the keyboard.
             if !typing { NowPlayingCard().padding(.horizontal).padding(.bottom, 56) }

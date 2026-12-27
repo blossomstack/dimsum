@@ -97,8 +97,11 @@ final class TVTour: XCTestCase {
         shot("11-now-playing")
         remote.press(.playPause)
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "remote pauses")
+        remote.press(.playPause)
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), "remote resumes")
         remote.press(.menu)
         XCTAssertTrue(button(containing: "Glass Rooms").waitForExistence(timeout: 10), "Menu leaves Now Playing")
+        XCTAssertTrue(app.buttons["Pause"].exists, "and the music keeps playing")
 
         select(button(containing: "Long Weekend"), "two-disc album")
         XCTAssertTrue(app.staticTexts["Disc 2"].waitForExistence(timeout: 10), "disc headers")
@@ -108,6 +111,19 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(app.staticTexts["Hi-Res"].waitForExistence(timeout: 10), "hi-res badge")
         shot("13-hi-res")
         remote.press(.menu)
+
+        // Play/Pause on the remote works on other tabs too, not only on Now Playing.
+        select(tabs.buttons["Watch"], "Watch tab")
+        XCTAssertTrue(folders.waitForExistence(timeout: 10), "Watch tab")
+        remote.press(.down)
+        remote.press(.playPause)
+        select(tabs.buttons["Listen"], "Listen tab")
+        XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "remote pauses from Watch")
+        select(tabs.buttons["Settings"], "Settings tab")
+        XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10), "Settings tab")
+        remote.press(.playPause)
+        select(tabs.buttons["Listen"], "Listen tab")
+        XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), "remote resumes from Settings")
 
         select(tabs.buttons["Search"], "Search tab")
         // tvOS search has its keyboard on the page, below the tab bar.

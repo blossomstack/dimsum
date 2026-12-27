@@ -100,6 +100,9 @@ final class AudioPlayer {
     func pause() {
         player.pause()
         isPlaying = false
+        // Where it stopped, not the last periodic tick, so Now Playing shows the right time.
+        let now = player.currentTime().seconds
+        if now.isFinite { elapsed = now }
         updateNowPlaying()
     }
 
