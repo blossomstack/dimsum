@@ -114,10 +114,6 @@ final class Tour: XCTestCase {
         sleep(1)
         shot("14-search")
 
-        tap(app.tabBars.buttons["Owner"], "profile tab")
-        XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10))
-        shot("15-profile")
-
         // Changing server with screens and music still loaded used to crash.
         app.terminate()
         app.launch()
@@ -126,6 +122,8 @@ final class Tour: XCTestCase {
         tap(button(beginningWith: "Quiet Hours"), "album")
         tap(app.buttons["Play"].firstMatch, "Play album")
         tap(app.tabBars.buttons["Owner"], "profile tab")
+        XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10), "profile")
+        shot("15-profile")
         tap(app.buttons["Change server"], "Change server")
         XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Dimsum'")).firstMatch.waitForExistence(timeout: 15), "found server")

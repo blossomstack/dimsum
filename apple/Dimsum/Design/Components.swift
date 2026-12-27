@@ -52,7 +52,8 @@ struct LandscapeCard: View {
     var subtitle: String? = nil
     var progress: Double? = nil
     var watched = false
-    var width: CGFloat = DS.landscape
+    /// nil fills a grid column.
+    var width: CGFloat? = DS.landscape
     /// What the generated card says when there is no picture (defaults to the title).
     var artTitle: String? = nil
     var symbol: String? = "film"

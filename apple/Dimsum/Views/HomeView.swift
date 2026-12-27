@@ -209,7 +209,7 @@ struct HomeView: View {
 struct EntryCard: View {
     @Environment(AppModel.self) private var model
     let entry: VideoCatalog.Entry
-    var width: CGFloat = DS.landscape
+    var width: CGFloat? = DS.landscape
 
     var body: some View {
         switch entry {
@@ -253,13 +253,13 @@ struct BrowseView: View {
                         if filter != .movies && !videos.shows.isEmpty {
                             SectionHeader(title: "Shows", subtitle: count(videos.shows.count, "show")).pageMargins()
                             CardGrid(width: DS.landscape) {
-                                ForEach(videos.shows) { EntryCard(entry: .show($0)) }
+                                ForEach(videos.shows) { EntryCard(entry: .show($0), width: gridWidth) }
                             }
                         }
                         if filter != .shows && !videos.films.isEmpty {
                             SectionHeader(title: "Movies", subtitle: count(videos.films.count, "video")).pageMargins()
                             CardGrid(width: DS.landscape) {
-                                ForEach(videos.films) { EntryCard(entry: .film($0)) }
+                                ForEach(videos.films) { EntryCard(entry: .film($0), width: gridWidth) }
                             }
                         }
                     } else {
@@ -285,6 +285,12 @@ struct BrowseView: View {
         }
         .wideFocusRow()
     }
+
+    #if os(tvOS)
+    private let gridWidth: CGFloat? = DS.landscape
+    #else
+    private let gridWidth: CGFloat? = nil
+    #endif
 
     private func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
 }
