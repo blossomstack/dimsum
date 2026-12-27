@@ -71,15 +71,18 @@ struct HomeView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.shelfGap) {
-                    if let videos = model.videos {
-                        if videos.isEmpty && resume.isEmpty {
+                    let hasContent = !resume.isEmpty || !(model.recent ?? []).isEmpty || !(model.videos?.isEmpty ?? true)
+                    let isReady = model.videos != nil || model.recent != nil || !resume.isEmpty
+                    if isReady {
+                        if !hasContent && loaded && model.videos != nil {
                             TVPageTitle(title: "Home")
                             EmptyState(title: "No videos yet", message: "Add a folder of films or shows on the server, then Look for New Files.")
                         } else {
-                            hero(videos)
+                            hero
                             upNext
-                            favoritesShelf(videos)
-                            shelves(videos)
+                            if let videos = model.videos { favoritesShelf(videos) }
+                            recentlyAddedShelf
+                            if let videos = model.videos { catalogShelves(videos) }
                         }
                     } else {
                         TVPageTitle(title: "Home")
@@ -103,7 +106,7 @@ struct HomeView: View {
     }
 
     /// What to watch now: the latest thing in progress, else the newest film or show.
-    @ViewBuilder private func hero(_ videos: VideoCatalog) -> some View {
+    @ViewBuilder private var hero: some View {
         if let item = resume.first {
             HeroHeader(prominent: true, backdrop: model.still(item), eyebrow: "Continue Watching", title: item.show ?? item.title,
                        meta: [item.episodeCode.map { "\($0) · \(item.title)" }, item.year.map(String.init), Item.length(item.duration)].compactMap { $0 },
@@ -115,7 +118,44 @@ struct HomeView: View {
                 NavigationLink(value: item) { Label("Details", systemImage: "info.circle") }
                     .dsButton(.secondary)
             }
-        } else if let entry = videos.recentlyAdded.first {
+        } else if let entry = model.recent?.first {
+            switch entry {
+            case .movie(let film):
+                HeroHeader(prominent: true, backdrop: model.still(film), eyebrow: "New in \(film.library)", title: film.title,
+                           meta: [film.year.map(String.init), Item.length(film.duration)].compactMap { $0 }) {
+                    Button { play(film, resume: false) } label: { Label("Play", systemImage: "play.fill") }
+                        .dsButton(.primary)
+                        .focused($playFocused)
+                        .heroDefaultFocus(in: heroScope)
+                    NavigationLink(value: film) { Label("Details", systemImage: "info.circle") }
+                        .dsButton(.secondary)
+                }
+            case .show(let show):
+                if let loadedShow = model.videos?.show(show.ref) {
+                    HeroHeader(prominent: true, backdrop: model.still(loadedShow.upNext ?? loadedShow.episodes[0]), eyebrow: "New Episodes", title: loadedShow.name,
+                               meta: [loadedShow.summary]) {
+                        if let next = loadedShow.upNext {
+                            Button { playing = PlayRequest(item: next, start: next.position, following: loadedShow.after(next)) } label: {
+                                Label("Play \(next.episodeCode ?? "")", systemImage: "play.fill")
+                            }
+                            .dsButton(.primary)
+                            .focused($playFocused)
+                            .heroDefaultFocus(in: heroScope)
+                        }
+                        NavigationLink(value: loadedShow.ref) { Label("Episodes", systemImage: "list.bullet") }
+                            .dsButton(.secondary)
+                    }
+                } else {
+                    HeroHeader(prominent: true, backdrop: model.still(show.latest), eyebrow: "New Episodes", title: show.name,
+                               meta: [show.summary]) {
+                        NavigationLink(value: show.ref) { Label("Episodes", systemImage: "list.bullet") }
+                            .dsButton(.primary)
+                            .focused($playFocused)
+                            .heroDefaultFocus(in: heroScope)
+                    }
+                }
+            }
+        } else if let entry = model.videos?.recentlyAdded.first {
             switch entry {
             case .film(let film):
                 HeroHeader(prominent: true, backdrop: model.still(film), eyebrow: "New in \(film.library)", title: film.title,
@@ -146,7 +186,7 @@ struct HomeView: View {
     }
 
     @ViewBuilder private var upNext: some View {
-        if resume.count > 1 || (resume.count == 1 && model.videos?.isEmpty == false) {
+        if resume.count > 1 || (resume.count == 1 && (model.videos?.isEmpty == false || model.recent?.isEmpty == false)) {
             Shelf(title: "Up Next") {
                 ForEach(resume) { item in
                     Button { play(item, resume: true) } label: {
@@ -173,11 +213,21 @@ struct HomeView: View {
         }
     }
 
-    @ViewBuilder private func shelves(_ videos: VideoCatalog) -> some View {
-        let recent = Array(videos.recentlyAdded.prefix(12))
-        if recent.count > 1 {
-            Shelf(title: "Recently Added") { ForEach(recent) { EntryCard(entry: $0) } }
+    @ViewBuilder private var recentlyAddedShelf: some View {
+        if let recent = model.recent {
+            let items = Array(recent.prefix(12))
+            if items.count > 1 {
+                Shelf(title: "Recently Added") { ForEach(items) { RecentEntryCard(entry: $0) } }
+            }
+        } else if let videos = model.videos {
+            let recent = Array(videos.recentlyAdded.prefix(12))
+            if recent.count > 1 {
+                Shelf(title: "Recently Added") { ForEach(recent) { EntryCard(entry: $0) } }
+            }
         }
+    }
+
+    @ViewBuilder private func catalogShelves(_ videos: VideoCatalog) -> some View {
         if !videos.shows.isEmpty {
             Shelf(title: "Shows") { ForEach(videos.shows) { EntryCard(entry: .show($0)) } }
         }
@@ -209,10 +259,36 @@ struct HomeView: View {
     private func load() async {
         guard let api = model.api else { return }
         async let cont = try? api.continueWatching()
-        await model.loadVideos()
-        await model.loadFavorites()
-        resume = await cont ?? resume
+        async let recentTask: Void = model.loadRecent(limit: 20)
+        async let favTask: Void = model.loadFavorites()
+        async let videosTask: Void = model.loadVideos()
+        if let c = await cont { resume = c }
+        await recentTask
         loaded = true
+        await favTask
+        await videosTask
+    }
+}
+
+/// A film or show from `/api/recent` as a 16:9 lockup that opens its page.
+struct RecentEntryCard: View {
+    @Environment(AppModel.self) private var model
+    let entry: RecentEntry
+    var width: CGFloat? = DS.landscape
+
+    var body: some View {
+        switch entry {
+        case .movie(let film):
+            EntryCard(entry: .film(film), width: width)
+        case .show(let show):
+            let loaded = model.videos?.show(show.ref)
+            NavigationLink(value: show.ref) {
+                LandscapeCard(url: model.image(show.cover), title: show.name,
+                              subtitle: loaded.map { $0.unwatched == 0 ? "All watched" : $0.summary } ?? show.summary,
+                              watched: loaded?.unwatched == 0, width: width, symbol: "tv")
+            }
+            .lockupButton()
+        }
     }
 }
 
@@ -273,6 +349,20 @@ struct BrowseView: View {
                             CardGrid(width: DS.landscape) {
                                 ForEach(videos.films) { EntryCard(entry: .film($0), width: gridWidth) }
                             }
+                        }
+                        if model.hasMoreVideos {
+                            HStack {
+                                Spacer()
+                                if model.isLoadingMoreVideos {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Button("Load More") { Task { await model.loadMoreVideos() } }
+                                        .dsButton(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.top, DS.headerGap)
+                            .onAppear { Task { await model.loadMoreVideos() } }
                         }
                     } else {
                         LoadingShelves(rows: 2)
@@ -351,9 +441,10 @@ struct ShowView: View {
     @State private var season: Int??
     @State private var playing: PlayRequest?
     @State private var detail: Item?
+    @State private var fetched: Show?
 
     var body: some View {
-        let data = model.videos?.show(show)
+        let data = model.videos?.show(show) ?? fetched
         ScrollView {
             if let data {
                 VStack(alignment: .leading, spacing: DS.shelfGap * 0.6) {
@@ -375,7 +466,12 @@ struct ShowView: View {
         .hidesTabBarOnTV()
         .navigationDestination(item: $detail) { ItemDetailView(item: $0) }
         .modifier(VideoLauncher(request: $playing))
-        .task(id: model.progressVersion) { await model.loadVideos() }
+        .task(id: model.progressVersion) {
+            await model.loadVideos()
+            if model.videos?.show(show) == nil {
+                fetched = await model.loadShow(show)
+            }
+        }
     }
 
     private func header(_ data: Show) -> some View {

@@ -33,9 +33,11 @@ struct Item: Decodable, Identifiable, Hashable {
     /// Seconds where playback stopped; 0 when not started or finished.
     var position: Double
     var watched: Bool
+    /// Unix seconds when the server first added this item; 0 on older servers.
+    let added: Int
 
     enum CodingKeys: String, CodingKey {
-        case id, library, kind, title, year, show, season, episode, artist, album, disc, track, duration, position, watched
+        case id, library, kind, title, year, show, season, episode, artist, album, disc, track, duration, position, watched, added
         case albumArtist = "album_artist", releaseDate = "release_date", genre, label, quality
     }
 
@@ -61,7 +63,60 @@ struct Item: Decodable, Identifiable, Hashable {
         duration = try c.decode(Double.self, forKey: .duration)
         position = try c.decodeIfPresent(Double.self, forKey: .position) ?? 0
         watched = try c.decodeIfPresent(Bool.self, forKey: .watched) ?? false
+        added = try c.decodeIfPresent(Int.self, forKey: .added) ?? 0
     }
+}
+
+/// A show entry from `GET /api/recent`.
+struct RecentShow: Decodable, Hashable {
+    let library: String
+    let name: String
+    let added: Int
+    let latest: Int
+    let cover: Int
+    let seasons: Int
+    let episodes: Int
+
+    var ref: ShowRef { ShowRef(library: library, name: name) }
+
+    var summary: String {
+        seasons > 1 ? "\(seasons) Seasons" : "\(episodes) Episode\(episodes == 1 ? "" : "s")"
+    }
+}
+
+/// An entry in `GET /api/recent`: either a movie or a show, newest first.
+enum RecentEntry: Decodable, Identifiable, Hashable {
+    case movie(Item)
+    case show(RecentShow)
+
+    var id: String {
+        switch self {
+        case .movie(let item): "movie:\(item.id)"
+        case .show(let show): "show:\(show.library)/\(show.name)"
+        }
+    }
+
+    private enum TypeKey: String, CodingKey { case type }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: TypeKey.self)
+        switch try c.decode(String.self, forKey: .type) {
+        case "movie": self = .movie(try Item(from: decoder))
+        case "show": self = .show(try RecentShow(from: decoder))
+        case let other:
+            throw DecodingError.dataCorruptedError(forKey: .type, in: c, debugDescription: "Unknown recent type: \(other)")
+        }
+    }
+}
+
+enum ItemSort: String {
+    case title
+    case added
+}
+
+struct ItemPage {
+    let items: [Item]
+    let total: Int
 }
 
 /// How a track or album is encoded.
@@ -175,17 +230,22 @@ struct API {
         return url(path + (path.contains("?") ? "&" : "?") + "t=" + token)
     }
 
-    private func send(_ request: URLRequest) async throws -> Data {
+    private func sendWithResponse(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
         var request = request
         request.timeoutInterval = 30
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+        let http = response as? HTTPURLResponse
+        if let http, !(200..<300).contains(http.statusCode) {
             if http.statusCode == 401, token != nil { signedOut?() }
             let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"]
             throw Failure.status(http.statusCode, message)
         }
-        return data
+        return (data, http)
+    }
+
+    private func send(_ request: URLRequest) async throws -> Data {
+        try await sendWithResponse(request).0
     }
 
     private func send<T: Decodable>(_ method: String, _ path: String, _ body: some Encodable) async throws -> T {
@@ -260,6 +320,19 @@ struct API {
 
     func items(in library: Library) async throws -> [Item] {
         try await get("/api/libraries/\(escape(library.name))/items")
+    }
+
+    /// Paged items in a library; reads `X-Total-Count` (falling back to `items.count` on older servers).
+    func itemsPage(in library: Library, limit: Int, offset: Int = 0, sort: ItemSort = .title) async throws -> ItemPage {
+        let path = "/api/libraries/\(escape(library.name))/items?limit=\(limit)&offset=\(offset)&sort=\(sort.rawValue)"
+        let (data, http) = try await sendWithResponse(URLRequest(url: url(path)))
+        let items = try JSONDecoder().decode([Item].self, from: data)
+        let total = http?.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init) ?? items.count
+        return ItemPage(items: items, total: total)
+    }
+
+    func recent(limit: Int = 20) async throws -> [RecentEntry] {
+        try await get("/api/recent?limit=\(limit)")
     }
 
     /// The item as the server has it now, with its audio tracks.
