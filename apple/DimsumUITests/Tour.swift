@@ -22,6 +22,14 @@ final class Tour: XCTestCase {
         try? XCUIScreen.main.screenshot().pngRepresentation.write(to: dir.appendingPathComponent("\(name).png"))
     }
 
+    private func button(containing text: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
+    private func button(beginningWith text: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", text)).firstMatch
+    }
+
     private func tap(_ element: XCUIElement, _ what: String = "") {
         XCTAssertTrue(element.waitForExistence(timeout: 10), "missing \(what.isEmpty ? element.debugDescription : what)")
         element.tap()
@@ -61,23 +69,48 @@ final class Tour: XCTestCase {
         shot("05-albums")
         tap(app.buttons["Artists"], "Artists")
         shot("06-artists")
-        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Lumen'")).firstMatch, "Lumen")
+        tap(button(containing: "Lumen"), "Lumen")
+        let first = button(containing: "First Light"), later = button(containing: "Quiet Hours")
+        XCTAssertTrue(first.waitForExistence(timeout: 10), "Lumen's older album")
+        XCTAssertLessThan(first.frame.minX + first.frame.minY * 10, later.frame.minX + later.frame.minY * 10, "albums by release date")
         shot("07-artist")
-        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Quiet Hours'")).firstMatch, "album")
+        tap(later, "album")
+        XCTAssertTrue(app.staticTexts["Tidewater Records"].waitForExistence(timeout: 10), "label")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'March' AND label CONTAINS '2021'")).firstMatch.exists, "release date")
         tap(app.buttons["Shuffle"].firstMatch, "Shuffle")
         sleep(2)
         shot("08-album-playing")
-        tap(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Track'")).firstMatch, "now playing bar")
+        tap(button(beginningWith: "Now Playing"), "now playing bar")
         XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Quiet Hours · 2021"].exists, "album and year")
         shot("09-now-playing")
         app.swipeDown(velocity: .fast)
+
+        // A compilation shows each track's artist; a two-disc album has disc headers.
+        tap(app.tabBars.buttons["Listen"], "Listen tab")
+        tap(app.tabBars.buttons["Listen"], "Listen tab, back to the top")
+        tap(app.buttons["Albums"], "Albums")
+        tap(button(containing: "Harbour Sessions"), "compilation")
+        XCTAssertTrue(app.staticTexts["Okra Ensemble"].waitForExistence(timeout: 10), "track artist")
+        shot("10-compilation")
+        app.navigationBars.buttons.firstMatch.tap()
+        tap(button(containing: "Long Weekend"), "two-disc album")
+        XCTAssertTrue(app.staticTexts["Disc 2"].waitForExistence(timeout: 10), "disc header")
+        shot("11-two-discs")
+        app.navigationBars.buttons.firstMatch.tap()
+        tap(button(containing: "Glass Rooms"), "hi-res album")
+        XCTAssertTrue(app.staticTexts["Hi-Res"].waitForExistence(timeout: 10), "hi-res badge")
+        XCTAssertTrue(app.staticTexts["24-bit/96 kHz"].exists, "bit depth and rate")
+        shot("12-hi-res")
+        tap(app.buttons["Mira"], "album artist")
+        XCTAssertTrue(app.navigationBars["Mira"].waitForExistence(timeout: 10), "artist page")
 
         tap(app.tabBars.buttons["Search"], "Search tab")
         let field = app.searchFields.firstMatch
         tap(field, "search field")
         field.typeText("night")
         XCTAssertTrue(app.staticTexts["Shows"].waitForExistence(timeout: 10))
-        shot("10-search")
+        shot("13-search")
 
         // Changing server with screens and music still loaded used to crash.
         app.terminate()
@@ -90,7 +123,7 @@ final class Tour: XCTestCase {
         tap(app.buttons["Change server"], "Change server")
         XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Dimsum'")).firstMatch.waitForExistence(timeout: 15), "found server")
-        shot("12-change-server")
+        shot("14-change-server")
     }
 
     /// Plays the last episode of season 1 through; the first of season 2 should follow.
@@ -102,7 +135,7 @@ final class Tour: XCTestCase {
         tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Night Garden'")).firstMatch, "Roots in Continue Watching")
         tap(app.buttons["Play"].firstMatch, "Play")
         sleep(120)
-        shot("11-next-episode")
+        shot("15-next-episode")
     }
 }
 
