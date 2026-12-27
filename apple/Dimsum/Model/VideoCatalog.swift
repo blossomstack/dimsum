@@ -36,6 +36,8 @@ struct VideoCatalog {
     /// Films and other single videos (home videos too), by title.
     let films: [Item]
     let shows: [Show]
+    /// Newest first: the server numbers items as it finds them.
+    let recentlyAdded: [Entry]
 
     enum Entry: Identifiable, Hashable {
         case film(Item), show(Show)
@@ -68,11 +70,7 @@ struct VideoCatalog {
                 Show(ref: ref, episodes: eps.sorted { ($0.season ?? 0, $0.episode ?? 0, $0.title) < ($1.season ?? 0, $1.episode ?? 0, $1.title) })
             }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    /// Newest first: the server numbers items as it finds them.
-    var recentlyAdded: [Entry] {
-        (films.map(Entry.film) + shows.map(Entry.show)).sorted { $0.newest > $1.newest }
+        recentlyAdded = (films.map(Entry.film) + shows.map(Entry.show)).sorted { $0.newest > $1.newest }
     }
 
     func show(_ ref: ShowRef) -> Show? { shows.first { $0.ref == ref } }

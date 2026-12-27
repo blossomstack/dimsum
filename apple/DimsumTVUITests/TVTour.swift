@@ -228,10 +228,12 @@ final class TVTour: XCTestCase {
         // Down from the tab bar lands on the hero's Resume.
         XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
         remote.press(.down)
-        XCTAssertTrue(focusReturns(to: app.buttons["Resume"]), "Resume has the default focus")
+        if !focusReturns(to: app.buttons["Resume"]) { fail("Resume has the default focus") }
         shot("s1-home")
         // The Movies shelf opens a film's page; Up Next cards play.
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats' AND label CONTAINS '2021'")).firstMatch
+        let card = app.buttons.matching(identifier: "film:Paper Boats").firstMatch
+        focus(app.buttons.matching(identifier: "film:City of Glass").firstMatch, "Movies shelf")
+        for _ in 0..<8 where !card.exists { remote.press(.right); sleep(1) }
         select(card, "Paper Boats")
         let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10), "detail page")
@@ -310,7 +312,7 @@ final class TVTour: XCTestCase {
 
     private func select(_ element: XCUIElement, _ what: String) {
         // Menu takes focus up to the tab bar from anywhere on a tab's root page.
-        if element.elementType == .button, app.tabBars.firstMatch.buttons.containing(.any, identifier: nil).count > 0,
+        if element.exists, element.elementType == .button, app.tabBars.firstMatch.buttons.containing(.any, identifier: nil).count > 0,
            app.tabBars.firstMatch.exists, element.frame.maxY < 140, !hasFocus(element) {
             for _ in 0..<3 where !app.tabBars.firstMatch.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.exists {
                 remote.press(.menu)

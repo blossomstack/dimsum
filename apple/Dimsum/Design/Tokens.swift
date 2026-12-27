@@ -55,7 +55,7 @@ enum DS {
         static let display = SwiftUI.Font.system(.largeTitle, design: .default, weight: .bold)
         /// Home's hero title, a size up from `display` (scales with it).
         #if os(tvOS)
-        static let heroDisplay = SwiftUI.Font.custom("SF Pro Display", size: 104, relativeTo: .largeTitle).weight(.heavy)
+        static let heroDisplay = SwiftUI.Font.system(size: 100, weight: .heavy)
         #else
         static let heroDisplay = SwiftUI.Font.system(.largeTitle, design: .default, weight: .heavy)
         #endif

@@ -90,7 +90,7 @@ struct HomeView: View {
             }
             .ignoresSafeArea(edges: [.top, .horizontal])
             .canvas()
-            .defaultFocus($playFocused, true)
+            .defaultFocus($playFocused, true, priority: .userInitiated)
             .tvFocusScope(heroScope)
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
@@ -231,6 +231,7 @@ struct EntryCard: View {
                               progress: film.progress, watched: film.watched, width: width)
             }
             .lockupButton()
+            .accessibilityIdentifier("film:\(film.title)")
         case .show(let show):
             NavigationLink(value: show.ref) {
                 LandscapeCard(url: model.image(show.episodes[0]), title: show.name,
