@@ -77,7 +77,7 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | | |
 |---|---|
 | `GET /api/libraries` | registered folders: `[{name, videos, tracks}]` |
-| `GET /api/libraries/{name}/items` | items in a folder (`kind`: movie, episode or track). Tracks also have `artist`, `album_artist`, `release_date` (`YYYY[-MM[-DD]]`), `genre`, `label`, `composer` and `quality: {codec, lossless, sample_rate, bit_depth, bitrate, channels}` |
+| `GET /api/libraries/{name}/items?limit=&offset=&sort=added\|title` | items in a folder (`kind`: movie, episode or track), each with `added` (unix seconds). Optional paging and sorting (`X-Total-Count` carries the folder's total). Tracks also have `artist`, `album_artist`, `release_date` (`YYYY[-MM[-DD]]`), `genre`, `label`, `composer` and `quality: {codec, lossless, sample_rate, bit_depth, bitrate, channels}` |
 | `GET /api/albums?library=` | albums in the viewer's folders (or one of them): `[{library, album, album_artist, cover, year, release_date, genre, label, tracks, duration, quality, track_ids}]`; `cover` is an item id for `/image` |
 | `GET /api/items/{id}` | one item with its media details |
 | `GET /api/items/{id}/play?max_height=&max_bitrate=&audio=` | `{mode, url}` to hand to the player |
@@ -86,6 +86,7 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/items/{id}/subtitles` | text subtitles inside the file and beside it (`Film.en.srt`) |
 | `GET /api/items/{id}/subtitles/{id}.vtt` | one of them as WebVTT |
 | `GET /api/continue` | videos stopped part-way, and the next episode of shows in progress |
+| `GET /api/recent?limit=` | films and shows in the viewer's folders, newest first (`{type: "movie", ...item}` or `{type: "show", library, name, added, latest, cover, seasons, episodes}`) |
 | `GET /api/search?q=` | items whose title, show, artist, album artist or album contains `q` |
 | `GET /api/favorites` | the viewer's favorites in their folders, newest first: `{movies, episodes, tracks: [item], shows: [{library, name, episodes, cover}], albums: [album], artists: [{name, albums, tracks, cover}]}` |
 | `PUT /api/favorites`, `DELETE /api/favorites` | mark or unmark one: `{"type": "item", "id"}`, `{"type": "show", library, name}`, `{"type": "album", library?, album_artist, album}` (no `library`: in any folder) or `{"type": "artist", name}`. Items and albums carry `favorite: bool` |
