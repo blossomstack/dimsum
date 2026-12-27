@@ -21,8 +21,21 @@ pub struct Summary {
     pub failed: usize,
 }
 
+/// Walks a library folder and keeps the catalog in step with the disk.
+///
+/// How `added` is chosen for a file not yet in the catalog:
+/// - On a folder's first scan (nothing catalogued for it yet), use the file's
+///   mtime clamped to now, so an existing archive isn't all "added today".
+/// - On later scans, use the scan time (`unixepoch()` in `Db::upsert`), so a
+///   newly added file appears at the top of Recently Added even with an old mtime.
+///
+/// Rescans of an already catalogued path always keep its original `added`.
 pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
     let mut known = db.stamps(&lib.name)?;
+    let initial = known.is_empty();
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     let mut summary = Summary::default();
 
     let files: Vec<_> = WalkDir::new(&lib.path)
@@ -53,6 +66,9 @@ pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
                 let mut item = describe(lib, path, info);
                 item.mtime = mtime;
                 item.size = size;
+                if initial && mtime > 0 {
+                    item.added = mtime.min(now);
+                }
                 db.upsert(&item)?;
                 summary.added_or_changed += 1;
             }
