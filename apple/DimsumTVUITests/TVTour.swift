@@ -142,10 +142,14 @@ final class TVTour: XCTestCase {
 
         // Play/Pause on the remote works on other tabs too, not only on Now Playing.
         XCTAssertTrue(app.staticTexts["Favorites"].exists, "Music favorites")
-        shot("18b-music-favorites")
         select(tabs.buttons["Home"], "Home tab")
         XCTAssertTrue(resume.waitForExistence(timeout: 10), "Home tab")
         XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Home favorites")
+        remote.press(.down)
+        remote.press(.down)
+        shot("18b-home-favorites")
+        remote.press(.up)
+        remote.press(.up)
         remote.press(.down)
         remote.press(.playPause)
         select(tabs.buttons["Music"], "Music tab")

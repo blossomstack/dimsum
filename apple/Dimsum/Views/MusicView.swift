@@ -227,7 +227,7 @@ struct AlbumView: View {
             #if os(tvOS)
             HStack(alignment: .top, spacing: 80) {
                 VStack(alignment: .leading, spacing: 18) {
-                    cover.frame(width: 500)
+                    cover.frame(width: 560)
                     titleBlock
                     HStack(spacing: DS.gutter / 2) {
                         PlayShuffleButtons(tracks: album.tracks)
@@ -235,7 +235,7 @@ struct AlbumView: View {
                     }
                     .padding(.top, 8)
                 }
-                .frame(width: 500)
+                .frame(width: 560)
                 .tvFocusSection()
                 VStack(alignment: .leading, spacing: 0) {
                     tracks
