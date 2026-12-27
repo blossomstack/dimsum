@@ -25,12 +25,18 @@ struct VideoLauncher: ViewModifier {
                 guard let request, let api = model.api else { return }
                 model.audio.pause()
                 Task {
-                    do { ready = ReadyVideo(request: request, url: try await api.play(request.item, audio: request.audio)) }
+                    do {
+                        ready = ReadyVideo(request: request, url: try await api.play(request.item, audio: request.audio))
+                        model.watching = true
+                    }
                     catch { self.error = error.localizedDescription }
                     self.request = nil
                 }
             }
-            .fullScreenCover(item: $ready, onDismiss: { model.progressVersion += 1 }) { video in
+            .fullScreenCover(item: $ready, onDismiss: {
+                model.watching = false
+                model.progressVersion += 1
+            }) { video in
                 VideoPlayerView(video: video).ignoresSafeArea()
             }
             .alert("Can't play this", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
