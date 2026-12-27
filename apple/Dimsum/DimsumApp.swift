@@ -48,10 +48,13 @@ struct RootView: View {
         .task(id: Session(server: model.server, token: model.token)) { await load() }
     }
 
-    private func tabs(_ libraries: [Library]) -> some View {
+    @ViewBuilder private func tabs(_ libraries: [Library]) -> some View {
+        #if os(tvOS)
+        TVRootTabs(libraries: libraries)
+        #else
         let video = libraries.filter { $0.videos > 0 }
         let music = libraries.filter { $0.tracks > 0 }
-        return TabView {
+        TabView {
             if !video.isEmpty {
                 HomeView().tabItem { Label("Home", systemImage: "house") }
                 BrowseView().tabItem { Label("Movies & Shows", systemImage: "film.stack") }
@@ -63,11 +66,6 @@ struct RootView: View {
             // Settings live behind the profile, as in Apple's apps.
             ProfileView().tabItem { Label(model.viewer?.name ?? "Profile", systemImage: "person.crop.circle") }
         }
-        #if os(tvOS)
-        // Play/Pause on the remote reaches the focused view, not the system's remote
-        // commands, so music needs a handler wherever focus is. A video's player has its own.
-        .onPlayPauseCommand(perform: model.audio.current != nil && !model.watching ? { model.audio.toggle() } : nil)
-        #else
         .safeAreaInset(edge: .bottom) {
             // Hidden while typing, when the tab bar it sits on is under the keyboard.
             if !typing { NowPlayingCard().padding(.horizontal).padding(.bottom, 56) }
@@ -156,6 +154,7 @@ struct ProfileView: View {
                 .padding(.bottom, DS.shelfGap)
             }
             .canvas()
+            .miniPlayerClearance()
             .pageTitle(model.viewer?.name ?? "Profile")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -192,3 +191,108 @@ struct ProfileView: View {
     private let symbolWidth: CGFloat = 24
     #endif
 }
+
+#if os(tvOS)
+private enum TVTab: Hashable {
+    case home, browse, music, search, profile
+}
+
+/// Pinned top navigation bar on tvOS: stays fixed while tab content scrolls below it.
+private struct TVRootTabs: View {
+    @Environment(AppModel.self) private var model
+    let libraries: [Library]
+    @State private var selected: TVTab = .home
+    @FocusState private var focusedTab: TVTab?
+
+    private var hasVideo: Bool { libraries.contains { $0.videos > 0 } }
+    private var hasMusic: Bool { libraries.contains { $0.tracks > 0 } }
+
+    private var items: [(tab: TVTab, title: String)] {
+        var result: [(TVTab, String)] = []
+        if hasVideo {
+            result.append((.home, "Home"))
+            result.append((.browse, "Movies & Shows"))
+        }
+        if hasMusic {
+            result.append((.music, "Music"))
+        }
+        result.append((.search, "Search"))
+        result.append((.profile, model.viewer?.name ?? "Profile"))
+        return result
+    }
+
+    private var active: TVTab {
+        if items.contains(where: { $0.tab == selected }) { return selected }
+        return items.first?.tab ?? .profile
+    }
+
+    var body: some View {
+        let hideNav = model.tvNavHiddenCount > 0
+        ZStack(alignment: .top) {
+            tabContent
+                .padding(.top, !hideNav && active != .home ? 64 : 0)
+                .onExitCommand(perform: !hideNav && focusedTab == nil ? { focusedTab = active } : nil)
+            if !hideNav {
+                navBar(floating: active == .home)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DS.Color.canvas.ignoresSafeArea())
+        // Play/Pause on the remote reaches the focused view, not the system's remote
+        // commands, so music needs a handler wherever focus is. A video's player has its own.
+        .onPlayPauseCommand(perform: model.audio.current != nil && !model.watching ? { model.audio.toggle() } : nil)
+        .onChange(of: focusedTab) { old, new in
+            if old != nil && new == nil && active == .home && !hideNav {
+                model.homeFocusTrigger += 1
+            }
+        }
+    }
+
+    @ViewBuilder private var tabContent: some View {
+        Group {
+            switch active {
+            case .home: HomeView()
+            case .browse: BrowseView()
+            case .music: MusicView()
+            case .search: SearchView()
+            case .profile: ProfileView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func navBar(floating: Bool) -> some View {
+        HStack(spacing: 12) {
+            ForEach(items, id: \.tab) { item in
+                Button {
+                    selected = item.tab
+                } label: {
+                    Text(item.title)
+                }
+                .buttonStyle(PillButtonStyle(selected: active == item.tab))
+                .focused($focusedTab, equals: item.tab)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .environment(\.colorScheme, .dark)
+        .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
+        .padding(.top, 36)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background {
+            if floating {
+                LinearGradient(colors: [DS.Color.canvas.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+            } else {
+                DS.Color.canvas
+            }
+        }
+        .ignoresSafeArea(edges: .top)
+        .focusSection()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tv-nav-bar")
+    }
+}
+#endif

@@ -29,13 +29,14 @@ struct Caption: View {
     let title: String
     var subtitle: String? = nil
     var alignment: HorizontalAlignment = .leading
+    var accentTitle = false
 
     var body: some View {
         VStack(alignment: alignment, spacing: 2) {
             if let eyebrow {
                 Text(eyebrow.uppercased()).font(DS.Font.eyebrow).kerning(0.5).foregroundStyle(DS.Color.tertiary)
             }
-            Text(title).font(DS.Font.cardTitle).foregroundStyle(DS.Color.primary).lineLimit(1)
+            Text(title).font(DS.Font.cardTitle).foregroundStyle(accentTitle ? DS.Color.accent : DS.Color.primary).lineLimit(1)
             if let subtitle {
                 Text(subtitle).font(DS.Font.cardSubtitle).foregroundStyle(DS.Color.secondary).lineLimit(1)
             }
@@ -90,20 +91,51 @@ struct PosterCard: View {
     }
 }
 
-/// 1:1 lockup: albums.
+/// Equalizer/waveform when playing, paused icon when paused, tinted in Dimsum accent.
+struct TrackPlayingIndicator: View {
+    let isPlaying: Bool
+
+    var body: some View {
+        if isPlaying {
+            Image(systemName: "waveform")
+                .foregroundStyle(DS.Color.accent)
+                .symbolEffect(.variableColor.iterative, isActive: true)
+                .accessibilityLabel("Playing")
+        } else {
+            Image(systemName: "pause.fill")
+                .foregroundStyle(DS.Color.accent.opacity(0.75))
+                .accessibilityLabel("Paused")
+        }
+    }
+}
+
+/// 1:1 lockup: albums and songs.
 struct SquareCard: View {
     let url: URL
     let title: String
     var subtitle: String? = nil
     var width: CGFloat? = DS.square
+    /// nil = not active, true = playing, false = paused.
+    var playing: Bool? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ArtView(url: url, aspect: 1, title: title, subtitle: subtitle, symbol: "music.note").lockupArt()
-            Caption(title: title, subtitle: subtitle)
+            ArtView(url: url, aspect: 1, title: title, subtitle: subtitle, symbol: "music.note")
+                .overlay(alignment: .bottomTrailing) {
+                    if let playing {
+                        TrackPlayingIndicator(isPlaying: playing)
+                            .font(.system(.callout, weight: .semibold))
+                            .padding(8)
+                            .background(.black.opacity(0.72), in: Circle())
+                            .padding(10)
+                    }
+                }
+                .lockupArt()
+            Caption(title: title, subtitle: subtitle, accentTitle: playing != nil)
         }
         .frame(width: width)
         .accessibilityElement(children: .combine)
+        .accessibilityValue(playing.map { $0 ? "Playing" : "Paused" } ?? "")
     }
 }
 

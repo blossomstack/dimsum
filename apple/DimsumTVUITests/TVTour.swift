@@ -30,7 +30,7 @@ final class TVTour: XCTestCase {
 
         // A sign-in kept from an earlier run skips the picker; switch back to it.
         let picker = app.staticTexts["Who's watching?"]
-        let tabs = app.tabBars.firstMatch
+        let tabs = navBar
         for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
         if !picker.exists {
             select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
@@ -57,6 +57,7 @@ final class TVTour: XCTestCase {
         remote.press(.down)
         remote.press(.down)
         shot("06-home-movies")
+        XCTAssertTrue(tabs.exists && tabs.frame.minY >= 0, "top nav bar stays pinned on Home")
 
         select(tabs.buttons["Movies & Shows"], "Movies & Shows tab")
         XCTAssertTrue(app.buttons["All"].waitForExistence(timeout: 10), "browse filters")
@@ -108,19 +109,36 @@ final class TVTour: XCTestCase {
         select(app.buttons["Play"].firstMatch, "Play album")
         sleep(2)
         shot("14-album-playing")
+        // Quick Now Playing button is right on the pinned left column of AlbumView.
+        XCTAssertTrue(button(beginningWith: "Now Playing").waitForExistence(timeout: 5), "quick Now Playing on album")
+        // Selecting the active track toggles pause and resume instead of restarting.
+        let firstTrack = app.buttons.matching(NSPredicate(format: "value == 'Playing'")).firstMatch
+        XCTAssertTrue(firstTrack.waitForExistence(timeout: 5), "active track shows Playing indicator")
+        select(firstTrack, "active track to pause")
+        let pausedTrack = app.buttons.matching(NSPredicate(format: "value == 'Paused'")).firstMatch
+        XCTAssertTrue(pausedTrack.waitForExistence(timeout: 5), "tapping active track pauses it")
+        select(pausedTrack, "active track to resume")
+        XCTAssertTrue(firstTrack.waitForExistence(timeout: 5), "tapping paused track resumes it")
         select(app.buttons["Lumen"], "album artist")
         let first = button(containing: "First Light"), later = button(containing: "Quiet Hours")
         XCTAssertTrue(first.waitForExistence(timeout: 10), "artist page")
         XCTAssertLessThan(first.frame.minX, later.frame.minX, "albums by release date")
+        XCTAssertTrue(button(beginningWith: "Now Playing").exists, "quick Now Playing on artist")
         shot("15-artist")
         remote.press(.menu)
         remote.press(.menu)
 
-        // Now Playing sits atop Music and opens full screen; Play/Pause works on it.
+        // Now Playing sits atop Music and opens full screen; Play/Pause and Repeat work on it.
         select(button(beginningWith: "Now Playing"), "Now Playing")
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 10), "full-screen Now Playing")
         XCTAssertTrue(app.staticTexts["Quiet Hours · 2021"].exists, "album and year")
+        select(app.buttons["Repeat Off"], "Repeat Off -> All")
+        XCTAssertTrue(app.buttons["Repeat All"].waitForExistence(timeout: 5), "Repeat All")
+        select(app.buttons["Repeat All"], "Repeat All -> One")
+        XCTAssertTrue(app.buttons["Repeat One"].waitForExistence(timeout: 5), "Repeat One")
         shot("16-now-playing")
+        select(app.buttons["Repeat One"], "Repeat One -> Off")
+        XCTAssertTrue(app.buttons["Repeat Off"].waitForExistence(timeout: 5), "Repeat Off")
         remote.press(.playPause)
         XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5), "remote pauses")
         remote.press(.playPause)
@@ -214,7 +232,7 @@ final class TVTour: XCTestCase {
         select(app.buttons["Connect"], "Connect")
 
         let picker = app.staticTexts["Who's watching?"]
-        let tabs = app.tabBars.firstMatch
+        let tabs = navBar
         for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
         if !picker.exists {
             select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
@@ -227,7 +245,9 @@ final class TVTour: XCTestCase {
 
         // Down from the tab bar lands on the hero's Resume.
         XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
-        remote.press(.down)
+        if !focusReturns(to: app.buttons["Resume"]) {
+            remote.press(.down)
+        }
         if !focusReturns(to: app.buttons["Resume"]) { fail("Resume has the default focus") }
         shot("s1-home")
         // The Movies shelf opens a film's page; Up Next cards play.
@@ -253,7 +273,7 @@ final class TVTour: XCTestCase {
         select(app.buttons["Connect"], "Connect")
 
         let picker = app.staticTexts["Who's watching?"]
-        let tabs = app.tabBars.firstMatch
+        let tabs = navBar
         for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
         if !picker.exists {
             select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
@@ -335,10 +355,14 @@ final class TVTour: XCTestCase {
         type("123456", into: app.secureTextFields["Code again"], "code again")
         shot("00-owner-setup")
         select(app.buttons["Create Owner"], "Create Owner")
-        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 15), "signed in as the new owner")
+        XCTAssertTrue(navBar.waitForExistence(timeout: 15), "signed in as the new owner")
     }
 
     // MARK: Remote
+
+    private var navBar: XCUIElement {
+        app.otherElements["tv-nav-bar"]
+    }
 
     private func button(containing text: String) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
@@ -390,10 +414,10 @@ final class TVTour: XCTestCase {
     }
 
     private func select(_ element: XCUIElement, _ what: String) {
-        // Menu takes focus up to the tab bar from anywhere on a tab's root page.
-        if element.exists, element.elementType == .button, app.tabBars.firstMatch.buttons.containing(.any, identifier: nil).count > 0,
-           app.tabBars.firstMatch.exists, element.frame.maxY < 140, !hasFocus(element) {
-            for _ in 0..<3 where !app.tabBars.firstMatch.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.exists {
+        // Menu takes focus up to the pinned nav bar from anywhere on a tab's root page.
+        if element.exists, element.elementType == .button, navBar.exists,
+           element.frame.maxY < 140, !hasFocus(element) {
+            for _ in 0..<3 where !navBar.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.exists {
                 remote.press(.menu)
                 sleep(1)
             }

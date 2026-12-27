@@ -82,10 +82,23 @@ final class Tour: XCTestCase {
         tap(app.buttons["Shuffle"].firstMatch, "Shuffle")
         sleep(2)
         shot("09-album-playing")
+        let playingRow = app.buttons.matching(NSPredicate(format: "value == 'Playing'")).firstMatch
+        XCTAssertTrue(playingRow.waitForExistence(timeout: 5), "active track shows Playing")
+        playingRow.tap()
+        let pausedRow = app.buttons.matching(NSPredicate(format: "value == 'Paused'")).firstMatch
+        XCTAssertTrue(pausedRow.waitForExistence(timeout: 5), "tapping active track pauses")
+        pausedRow.tap()
+        XCTAssertTrue(playingRow.waitForExistence(timeout: 5), "tapping paused track resumes")
         tap(button(beginningWith: "Now Playing"), "now playing bar")
         XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Quiet Hours · 2021"].exists, "album and year")
+        tap(app.buttons["Repeat Off"], "Repeat Off -> All")
+        XCTAssertTrue(app.buttons["Repeat All"].waitForExistence(timeout: 5), "Repeat All")
+        tap(app.buttons["Repeat All"], "Repeat All -> One")
+        XCTAssertTrue(app.buttons["Repeat One"].waitForExistence(timeout: 5), "Repeat One")
         shot("10-now-playing")
+        tap(app.buttons["Repeat One"], "Repeat One -> Off")
+        XCTAssertTrue(app.buttons["Repeat Off"].waitForExistence(timeout: 5), "Repeat Off")
         app.swipeDown(velocity: .fast)
 
         // A compilation shows each track's artist; a two-disc album has disc headers.

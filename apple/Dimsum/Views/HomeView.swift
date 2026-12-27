@@ -93,8 +93,9 @@ struct HomeView: View {
             }
             .ignoresSafeArea(edges: [.top, .horizontal])
             .canvas()
+            .miniPlayerClearance()
             .defaultFocus($playFocused, true, priority: .userInitiated)
-            .tvFocusScope(heroScope)
+            .onChange(of: model.homeFocusTrigger) { _, _ in playFocused = true }
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             #endif
@@ -110,7 +111,7 @@ struct HomeView: View {
         if let item = resume.first {
             HeroHeader(prominent: true, backdrop: model.still(item), eyebrow: "Continue Watching", title: item.show ?? item.title,
                        meta: [item.episodeCode.map { "\($0) · \(item.title)" }, item.year.map(String.init), Item.length(item.duration)].compactMap { $0 },
-                       progress: item.progress.map { ($0, item.timeText) }) {
+                       progress: item.progress.map { ($0, item.timeText) }, focusScope: heroScope) {
                 Button { play(item, resume: true) } label: { Label("Resume", systemImage: "play.fill") }
                     .dsButton(.primary)
                     .focused($playFocused)
@@ -122,7 +123,7 @@ struct HomeView: View {
             switch entry {
             case .movie(let film):
                 HeroHeader(prominent: true, backdrop: model.still(film), eyebrow: "New in \(film.library)", title: film.title,
-                           meta: [film.year.map(String.init), Item.length(film.duration)].compactMap { $0 }) {
+                           meta: [film.year.map(String.init), Item.length(film.duration)].compactMap { $0 }, focusScope: heroScope) {
                     Button { play(film, resume: false) } label: { Label("Play", systemImage: "play.fill") }
                         .dsButton(.primary)
                         .focused($playFocused)
@@ -133,7 +134,7 @@ struct HomeView: View {
             case .show(let show):
                 if let loadedShow = model.videos?.show(show.ref) {
                     HeroHeader(prominent: true, backdrop: model.still(loadedShow.upNext ?? loadedShow.episodes[0]), eyebrow: "New Episodes", title: loadedShow.name,
-                               meta: [loadedShow.summary]) {
+                               meta: [loadedShow.summary], focusScope: heroScope) {
                         if let next = loadedShow.upNext {
                             Button { playing = PlayRequest(item: next, start: next.position, following: loadedShow.after(next)) } label: {
                                 Label("Play \(next.episodeCode ?? "")", systemImage: "play.fill")
@@ -147,7 +148,7 @@ struct HomeView: View {
                     }
                 } else {
                     HeroHeader(prominent: true, backdrop: model.still(show.latest), eyebrow: "New Episodes", title: show.name,
-                               meta: [show.summary]) {
+                               meta: [show.summary], focusScope: heroScope) {
                         NavigationLink(value: show.ref) { Label("Episodes", systemImage: "list.bullet") }
                             .dsButton(.primary)
                             .focused($playFocused)
@@ -159,7 +160,7 @@ struct HomeView: View {
             switch entry {
             case .film(let film):
                 HeroHeader(prominent: true, backdrop: model.still(film), eyebrow: "New in \(film.library)", title: film.title,
-                           meta: [film.year.map(String.init), Item.length(film.duration)].compactMap { $0 }) {
+                           meta: [film.year.map(String.init), Item.length(film.duration)].compactMap { $0 }, focusScope: heroScope) {
                     Button { play(film, resume: false) } label: { Label("Play", systemImage: "play.fill") }
                         .dsButton(.primary)
                     .focused($playFocused)
@@ -169,7 +170,7 @@ struct HomeView: View {
                 }
             case .show(let show):
                 HeroHeader(prominent: true, backdrop: model.still(show.upNext ?? show.episodes[0]), eyebrow: "New Episodes", title: show.name,
-                           meta: [show.summary]) {
+                           meta: [show.summary], focusScope: heroScope) {
                     if let next = show.upNext {
                         Button { playing = PlayRequest(item: next, start: next.position, following: show.after(next)) } label: {
                             Label("Play \(next.episodeCode ?? "")", systemImage: "play.fill")
@@ -371,6 +372,7 @@ struct BrowseView: View {
                 .padding(.vertical, DS.headerGap)
             }
             .canvas()
+            .miniPlayerClearance()
             .pageTitle("Movies & Shows")
             .videoDestinations()
             .task(id: model.progressVersion) { await model.loadVideos() }
@@ -459,6 +461,7 @@ struct ShowView: View {
         }
         .ignoresSafeArea(edges: [.top, .horizontal])
         .canvas()
+        .miniPlayerClearance()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)

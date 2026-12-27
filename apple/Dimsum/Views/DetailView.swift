@@ -43,6 +43,7 @@ struct ItemDetailView: View {
         }
         .ignoresSafeArea(edges: [.top, .horizontal])
         .canvas()
+        .miniPlayerClearance()
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)

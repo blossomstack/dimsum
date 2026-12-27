@@ -5,6 +5,22 @@ import Observation
 import UIKit
 #endif
 
+enum RepeatMode: CaseIterable {
+    case off, all, one
+
+    var symbol: String {
+        self == .one ? "repeat.1" : "repeat"
+    }
+
+    var label: String {
+        switch self {
+        case .off: "Repeat Off"
+        case .all: "Repeat All"
+        case .one: "Repeat One"
+        }
+    }
+}
+
 /// Plays a queue of tracks, in the background too, and keeps the system's
 /// Now Playing screen and remote buttons in step.
 @Observable
@@ -14,6 +30,7 @@ final class AudioPlayer {
     private(set) var isPlaying = false
     private(set) var elapsed: Double = 0
     private(set) var shuffled = false
+    private(set) var repeatMode: RepeatMode = .off
     /// The queue in the order it was given, to undo shuffling.
     @ObservationIgnored private var original: [Item] = []
 
@@ -35,7 +52,7 @@ final class AudioPlayer {
         }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, (note.object as? AVPlayerItem) === self.player.currentItem else { return }
-            self.next()
+            self.trackEnded()
         }
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in self?.resume(); return .success }
@@ -57,6 +74,23 @@ final class AudioPlayer {
         index = start
         shuffled = false
         load()
+    }
+
+    /// Plays `tracks` from `start`, or toggles play/pause if that track is already loaded.
+    func playOrToggle(_ tracks: [Item], from start: Int, api: API) {
+        if tracks.indices.contains(start), current?.id == tracks[start].id {
+            toggle()
+        } else {
+            play(tracks, from: start, api: api)
+        }
+    }
+
+    func cycleRepeatMode() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
     }
 
     /// Plays everything in a random order.
@@ -115,9 +149,38 @@ final class AudioPlayer {
     }
 
     func next() {
-        guard index + 1 < queue.count else { pause(); return }
-        index += 1
-        load()
+        if index + 1 < queue.count {
+            index += 1
+            load()
+        } else if repeatMode == .all, !queue.isEmpty {
+            index = 0
+            load()
+        } else {
+            pause()
+        }
+    }
+
+    private func trackEnded() {
+        switch repeatMode {
+        case .one:
+            elapsed = 0
+            player.seek(to: .zero) { [weak self] _ in
+                self?.resume()
+            }
+        case .all:
+            guard !queue.isEmpty else { pause(); return }
+            if queue.count == 1 {
+                elapsed = 0
+                player.seek(to: .zero) { [weak self] _ in
+                    self?.resume()
+                }
+            } else {
+                index = (index + 1) % queue.count
+                load()
+            }
+        case .off:
+            next()
+        }
     }
 
     func previous() {
