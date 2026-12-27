@@ -445,7 +445,20 @@ async fn subtitle(access: Access, State(app): Shared, Path((id, sub)): Path<(i64
 }
 
 async fn serve(path: PathBuf, req: Request) -> Result<Response> {
-    Ok(ServeFile::new(path).oneshot(req).await?.map(Body::new))
+    let fixed = content_type(&path);
+    let mut res = ServeFile::new(path).oneshot(req).await?.map(Body::new);
+    if let Some(ty) = fixed {
+        res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(ty));
+    }
+    Ok(res)
+}
+
+/// Types the guess gets wrong for players: "audio/m4a" is no type AVPlayer knows.
+fn content_type(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "m4a" => Some("audio/mp4"),
+        _ => None,
+    }
 }
 
 async fn file(access: Access, State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
@@ -822,6 +835,12 @@ mod tests {
         let (_, it) = s.call("GET", &format!("/api/items/{lullaby}"), k, null.clone()).await;
         assert_eq!((it["artist"].as_str(), it["album_artist"].as_str(), it["release_date"].as_str()), (Some("Band feat. Guest"), Some("Band"), Some("2020-02-29")));
         assert_eq!(s.call("GET", "/api/albums", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn m4a_is_served_as_audio_mp4() {
+        assert_eq!(content_type(std::path::Path::new("/m/Song.M4A")), Some("audio/mp4"));
+        assert_eq!(content_type(std::path::Path::new("/m/Song.flac")), None);
     }
 
     #[tokio::test]
