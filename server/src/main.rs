@@ -1,3 +1,4 @@
+mod albums;
 mod api;
 mod art;
 mod auth;
@@ -46,11 +47,14 @@ async fn main() -> Result<()> {
     let app = Arc::new(api::App { config, db, hls, scanning: Default::default(), throttle: Default::default() });
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.
-    const CATALOG: i64 = 2;
-    if app.db.catalog_version()? < CATALOG {
+    const CATALOG: i64 = 3;
+    let version = app.db.catalog_version()?;
+    if version < CATALOG {
         let n = scan::redescribe(&app.db, &app.config.libraries)?;
+        // Version 3 reads audio quality, which only a fresh probe has.
+        let reprobe = if version < 3 { app.db.reprobe_tracks()? } else { 0 };
         app.db.set_catalog_version(CATALOG)?;
-        tracing::info!(items = n, "re-described the catalog");
+        tracing::info!(items = n, reprobe, "re-described the catalog");
     }
     let scanner = app.clone();
     tokio::spawn(async move { api::rescan(&scanner).await });

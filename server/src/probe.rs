@@ -37,12 +37,53 @@ pub struct VideoStream {
     pub dv_profile: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AudioStream {
     pub index: u32,
     pub codec: String,
     pub channels: u32,
     pub language: Option<String>,
+    // Defaults let catalogs probed before these existed still load.
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// Bits per sample of the decoded audio; only meaningful for lossless codecs.
+    #[serde(default)]
+    pub bit_depth: Option<u32>,
+    #[serde(default)]
+    pub bit_rate: Option<u64>,
+}
+
+/// How a music file sounds on paper, for display.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Quality {
+    pub codec: String,
+    pub lossless: bool,
+    pub sample_rate: Option<u32>,
+    /// Only for lossless codecs; lossy ones have no fixed bit depth.
+    pub bit_depth: Option<u32>,
+    /// Bits per second.
+    pub bitrate: Option<u64>,
+    pub channels: u32,
+}
+
+pub fn is_lossless(codec: &str) -> bool {
+    matches!(codec, "flac" | "alac" | "wavpack" | "ape" | "tta" | "truehd" | "mlp" | "shorten" | "tak") || codec.starts_with("pcm_")
+}
+
+impl MediaInfo {
+    /// Quality of the first audio stream.
+    pub fn quality(&self) -> Option<Quality> {
+        let a = self.audio.first()?;
+        let lossless = is_lossless(&a.codec);
+        Some(Quality {
+            codec: a.codec.clone(),
+            lossless,
+            sample_rate: a.sample_rate,
+            bit_depth: a.bit_depth.filter(|_| lossless),
+            bitrate: a.bit_rate.or(self.bit_rate),
+            channels: a.channels,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -63,6 +104,10 @@ struct RawStream {
     pix_fmt: Option<String>,
     color_transfer: Option<String>,
     channels: Option<u32>,
+    sample_rate: Option<String>,
+    bits_per_raw_sample: Option<String>,
+    bits_per_sample: Option<u32>,
+    bit_rate: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
     #[serde(default)]
@@ -127,12 +172,23 @@ pub fn parse(json: &[u8]) -> Result<MediaInfo> {
                     }),
                 })
             }
-            Some("audio") => info.audio.push(AudioStream {
-                index: s.index,
-                codec,
-                channels: s.channels.unwrap_or(2),
-                language: s.tags.get("language").cloned(),
-            }),
+            Some("audio") => {
+                // Ogg and Opus keep their tags on the stream rather than the container.
+                if info.audio.is_empty() {
+                    for (k, v) in &s.tags {
+                        info.tags.entry(k.to_lowercase()).or_insert_with(|| v.clone());
+                    }
+                }
+                info.audio.push(AudioStream {
+                    index: s.index,
+                    codec,
+                    channels: s.channels.unwrap_or(2),
+                    language: s.tags.get("language").cloned(),
+                    sample_rate: s.sample_rate.and_then(|r| r.parse().ok()).filter(|&r| r > 0),
+                    bit_depth: s.bits_per_raw_sample.and_then(|b| b.parse().ok()).or(s.bits_per_sample).filter(|&b| b > 0),
+                    bit_rate: s.bit_rate.and_then(|b| b.parse().ok()),
+                })
+            }
             _ => {}
         }
     }
@@ -189,5 +245,27 @@ mod tests {
         assert!(info.has_cover);
         assert_eq!(info.tags["title"], "Film");
         assert_eq!(info.duration, 7200.5);
+    }
+
+    #[test]
+    fn parses_audio_quality_and_stream_tags() {
+        let json = br#"{
+          "streams": [{"index":0,"codec_type":"audio","codec_name":"opus","channels":2,"sample_rate":"48000",
+                       "bits_per_sample":0,"bit_rate":"128000","tags":{"ARTIST":"Ogg Artist","language":"und"}}],
+          "format": {"format_name":"ogg","duration":"200","tags":{"title":"Container wins"}}
+        }"#;
+        let info = parse(json).unwrap();
+        let a = &info.audio[0];
+        assert_eq!((a.sample_rate, a.bit_depth, a.bit_rate), (Some(48000), None, Some(128000)));
+        assert_eq!((info.tags["artist"].as_str(), info.tags["title"].as_str()), ("Ogg Artist", "Container wins"));
+
+        let flac = br#"{"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"96000","bits_per_raw_sample":"24"}],
+                        "format":{"format_name":"flac","duration":"1"}}"#;
+        let a = &parse(flac).unwrap().audio[0];
+        assert_eq!((a.sample_rate, a.bit_depth), (Some(96000), Some(24)));
+
+        // Catalogs stored before quality fields existed still load.
+        let old: AudioStream = serde_json::from_str(r#"{"index":0,"codec":"mp3","channels":2,"language":null}"#).unwrap();
+        assert_eq!(old.sample_rate, None);
     }
 }
