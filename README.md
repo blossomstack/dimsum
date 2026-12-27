@@ -53,7 +53,21 @@ Register any folders under `libraries` in the config; any folder can hold anythi
 
 Subtitles: text ones inside the file, or `.srt`, `.vtt` and `.ass` files named like the video (`Film.srt`, `Film.en.srt`, `Film.en.forced.srt`). Picture subtitles (PGS, VobSub) aren't supported.
 
-Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to the file; otherwise embedded cover art or a frame from the video.
+Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to the file; otherwise embedded cover art or a frame from the video. When `fetch_covers` is enabled, music albums with neither local nor embedded art are looked up strictly in the background (after scans, rate-limited at ≤1 req/s via iTunes Search, then MusicBrainz / Cover Art Archive) and cached under `data_dir/cache/albums/`. `/api/items/{id}/image` serves cached covers immediately without blocking on external requests.
+
+### Configuration
+
+`dimsum.json` options:
+
+| Key | Default | Description |
+|---|---|---|
+| `listen` | `"0.0.0.0:8096"` | Address and port to bind |
+| `name` | `"Dimsum"` | Server name advertised on the local network |
+| `announce` | `true` | Advertise via Bonjour (`_dimsum._tcp`) |
+| `data_dir` | *(required)* | Directory for `dimsum.db`, transcodes, and caches |
+| `fetch_covers` | `false` | Look up missing album covers in the background (≤1 req/s; local and embedded art always win; audio files are never modified) |
+| `ffmpeg` | `{}` | Paths (`ffmpeg`, `ffprobe`) and hardware encoding (`hwaccel`, `vaapi_device`) |
+| `libraries` | `[]` | List of `{name, path}` media folders |
 
 ## Viewers
 
@@ -79,6 +93,7 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/libraries` | registered folders: `[{name, videos, tracks}]` |
 | `GET /api/libraries/{name}/items?limit=&offset=&sort=added\|title` | items in a folder (`kind`: movie, episode or track), each with `added` (unix seconds). Optional paging and sorting (`X-Total-Count` carries the folder's total). Tracks also have `artist`, `album_artist`, `release_date` (`YYYY[-MM[-DD]]`), `genre`, `label`, `composer` and `quality: {codec, lossless, sample_rate, bit_depth, bitrate, channels}` |
 | `GET /api/albums?library=` | albums in the viewer's folders (or one of them): `[{library, album, album_artist, cover, year, release_date, genre, label, tracks, duration, quality, track_ids}]`; `cover` is an item id for `/image` |
+| `DELETE /api/albums/cover` | owner only: `{"album_artist"?, "album"}` clears a cached online cover (or miss) so it can be re-fetched in the background |
 | `GET /api/items/{id}` | one item with its media details |
 | `GET /api/items/{id}/play?max_height=&max_bitrate=&audio=` | `{mode, url}` to hand to the player |
 | `GET /api/items/{id}/image` | poster, cover or a video frame |

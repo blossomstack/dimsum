@@ -3,6 +3,7 @@ mod api;
 mod art;
 mod auth;
 mod config;
+mod covers;
 mod discover;
 mod db;
 mod encoder;
@@ -44,7 +45,8 @@ async fn main() -> Result<()> {
     let db = db::Db::open(&config.data_dir.join("dimsum.db"))?;
     db.forget_unregistered(&config.libraries.iter().map(|l| l.name.clone()).collect::<Vec<_>>())?;
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
-    let app = Arc::new(api::App { config, db, hls, scanning: Default::default(), throttle: Default::default() });
+    let covers = covers::Covers::new(config.data_dir.join("cache").join("albums"))?;
+    let app = Arc::new(api::App { config, db, hls, covers, scanning: Default::default(), throttle: Default::default() });
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.
     const CATALOG: i64 = 3;
@@ -55,6 +57,10 @@ async fn main() -> Result<()> {
         let reprobe = if version < 3 { app.db.reprobe_tracks()? } else { 0 };
         app.db.set_catalog_version(CATALOG)?;
         tracing::info!(items = n, reprobe, "re-described the catalog");
+    }
+    if app.config.fetch_covers {
+        let fetcher = app.clone();
+        tokio::spawn(async move { fetcher.covers.run_worker().await });
     }
     let scanner = app.clone();
     tokio::spawn(async move { api::rescan(&scanner).await });

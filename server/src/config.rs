@@ -16,6 +16,9 @@ pub struct Config {
     pub announce: bool,
     /// Catalog database and the transcode cache live here.
     pub data_dir: PathBuf,
+    /// Fetch missing album covers online (iTunes Search, MusicBrainz / Cover Art Archive).
+    #[serde(default)]
+    pub fetch_covers: bool,
     #[serde(default)]
     pub ffmpeg: Ffmpeg,
     /// The registered folders. What's in them (films, episodes, music) is worked out per file.
@@ -103,5 +106,6 @@ mod tests {
         assert_eq!(c.libraries.len(), 2);
         assert_eq!(c.libraries[1].name, "Music");
         assert_eq!(c.ffmpeg.hwaccel, "auto");
+        assert!(!c.fetch_covers);
     }
 }
