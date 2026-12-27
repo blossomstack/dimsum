@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower::ServiceExt;
@@ -17,6 +17,7 @@ use crate::albums;
 use crate::art;
 use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
+use crate::covers::Covers;
 use crate::db::{Db, Favorite, Item, Recent, Sort};
 use crate::hls::{self, Hls};
 use crate::playback::{self, Plan, VideoMode};
@@ -27,6 +28,7 @@ pub struct App {
     pub config: Config,
     pub db: Db,
     pub hls: Hls,
+    pub covers: Covers,
     pub scanning: tokio::sync::Mutex<()>,
     pub throttle: Throttle,
 }
@@ -47,6 +49,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/libraries", get(libraries))
         .route("/api/libraries/{name}/items", get(library_items))
         .route("/api/albums", get(albums))
+        .route("/api/albums/cover", delete(clear_album_cover))
         .route("/api/items/{id}", get(item))
         .route("/api/items/{id}/play", get(play))
         .route("/api/items/{id}/file", get(file))
@@ -639,11 +642,33 @@ async fn image(access: Access, State(app): Shared, Path(id): Path<i64>, Query(q)
         Some(p) => p,
         None => {
             let dest = cache_dir(&app, "images")?.join(format!("{id}-{}-v2.jpg", it.mtime));
-            art::extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
-            dest
+            if it.info.video.is_some() || it.info.has_cover {
+                art::extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
+                dest
+            } else if app.config.fetch_covers && it.kind == "track" {
+                app.covers.get(&it).await.ok_or_else(|| not_found("image"))?
+            } else {
+                return Err(not_found("image"));
+            }
         }
     };
     serve(path, req).await
+}
+
+#[derive(Deserialize)]
+struct AlbumCoverIn {
+    album_artist: Option<String>,
+    album: String,
+}
+
+/// Owner only: clear a cached online album cover (or negative-cache marker) so
+/// the next image request retries the lookup.
+async fn clear_album_cover(_: Owner, State(app): Shared, Json(body): Json<AlbumCoverIn>) -> Result<StatusCode> {
+    if body.album.trim().is_empty() {
+        return Err(bad_request("an album needs a name"));
+    }
+    app.covers.clear(body.album_artist.as_deref(), &body.album)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn tempfile_in(dir: &std::path::Path) -> Result<PathBuf> {
@@ -705,7 +730,8 @@ mod tests {
                     .unwrap();
             }
             let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), crate::encoder::Encoder::Software).unwrap();
-            let app = Arc::new(App { config, db, hls, scanning: Default::default(), throttle: Default::default() });
+            let covers = Covers::new(config.data_dir.join("cache").join("albums")).unwrap();
+            let app = Arc::new(App { config, db, hls, covers, scanning: Default::default(), throttle: Default::default() });
             Server { app, _dir: dir }
         }
 
@@ -1225,5 +1251,169 @@ mod tests {
         // Invalid sort value is rejected; hidden library stays 404.
         assert_eq!(s.call("GET", "/api/libraries/Kids/items?sort=bogus", k, null.clone()).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(s.call("GET", "/api/libraries/Adults/items?sort=added&limit=10", k, null.clone()).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn album_cover_priority_and_owner_clear_endpoint() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        const LOCAL_JPEG: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        ];
+        const REMOTE_JPEG: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x02, 0x00, 0x00, 0x02,
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_route = hits.clone();
+        let base_holder: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+        let base_route = base_holder.clone();
+
+        let mock = Router::new()
+            .route(
+                "/search",
+                get(move || {
+                    let hits = hits_route.clone();
+                    let base = base_route.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let b = base.get().unwrap();
+                        axum::Json(json!({
+                            "results": [{
+                                "artistName": "Daft Punk",
+                                "collectionName": "Discovery",
+                                "artworkUrl100": format!("{b}/img/100x100bb.jpg")
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route("/img/600x600bb.jpg", get(|| async { REMOTE_JPEG }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        base_holder.set(base.clone()).unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut config: Config = serde_json::from_value(json!({
+            "data_dir": dir.path().join("data"),
+            "fetch_covers": true
+        }))
+        .unwrap();
+        config.libraries.push(Library { name: "Music".into(), path: dir.path().join("Music") });
+        let db = Db::memory();
+
+        // Album 1: has local cover.jpg beside the audio file.
+        let local_dir = dir.path().join("Music").join("LocalAlbum");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(local_dir.join("cover.jpg"), LOCAL_JPEG).unwrap();
+        let local_track_path = local_dir.join("01.flac");
+        std::fs::write(&local_track_path, b"").unwrap();
+        db.upsert(&Item {
+            library: "Music".into(),
+            kind: "track".into(),
+            path: local_track_path.to_string_lossy().into_owned(),
+            title: "Local Track".into(),
+            album: Some("Discovery".into()),
+            album_artist: Some("Daft Punk".into()),
+            artist: Some("Daft Punk".into()),
+            duration: 200.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Album 2: no local art and no embedded art -> fetched online.
+        let remote_dir = dir.path().join("Music").join("RemoteAlbum");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let remote_track_path = remote_dir.join("01.flac");
+        std::fs::write(&remote_track_path, b"").unwrap();
+        db.upsert(&Item {
+            library: "Music".into(),
+            kind: "track".into(),
+            path: remote_track_path.to_string_lossy().into_owned(),
+            title: "Remote Track".into(),
+            album: Some("Discovery".into()),
+            album_artist: Some("Daft Punk".into()),
+            artist: Some("Daft Punk".into()),
+            duration: 200.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), crate::encoder::Encoder::Software).unwrap();
+        let covers = Covers::with_options(
+            config.data_dir.join("cache").join("albums"),
+            base.clone(),
+            base.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let app = Arc::new(App { config, db, hls, covers, scanning: Default::default(), throttle: Default::default() });
+        let s = Server { app, _dir: dir };
+
+        let (owner_token, _, kid_token) = owner_and_viewer(&s, &["Music"]).await;
+        let items = s.app.db.items(0, "Music").unwrap();
+        let local_id = items.iter().find(|i| i.title == "Local Track").unwrap().id;
+        let remote_id = items.iter().find(|i| i.title == "Remote Track").unwrap().id;
+
+        // Helper to fetch raw image bytes.
+        let get_img = |id: i64, token: &str| {
+            let app = s.app.clone();
+            let token = token.to_string();
+            async move {
+                let req = HttpRequest::builder()
+                    .method("GET")
+                    .uri(format!("/api/items/{id}/image"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let res = router(app).oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                (status, bytes.to_vec())
+            }
+        };
+
+        // 1. Local cover.jpg wins; online API is NOT called.
+        let (status, bytes) = get_img(local_id, &owner_token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, LOCAL_JPEG);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "local cover must win without online lookup");
+
+        // 2. Missing local/embedded art fetches online and caches.
+        let (status, bytes) = get_img(remote_id, &owner_token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, REMOTE_JPEG);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second request serves from cache.
+        let (status, _) = get_img(remote_id, &owner_token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. DELETE /api/albums/cover is owner-only and clears the cache.
+        let clear_body = json!({ "album_artist": "Daft Punk", "album": "Discovery" });
+        assert_eq!(s.call("DELETE", "/api/albums/cover", None, clear_body.clone()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(s.call("DELETE", "/api/albums/cover", Some(&kid_token), clear_body.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            s.call("DELETE", "/api/albums/cover", Some(&owner_token), json!({ "album": "   " })).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            s.call("DELETE", "/api/albums/cover", Some(&owner_token), clear_body).await.0,
+            StatusCode::NO_CONTENT
+        );
+
+        // After clearing, next image request re-queries online.
+        let (status, bytes) = get_img(remote_id, &owner_token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, REMOTE_JPEG);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
