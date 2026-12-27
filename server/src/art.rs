@@ -49,7 +49,10 @@ pub async fn extract(ffmpeg: &str, item: &Item, dest: &Path) -> Result<()> {
     } else {
         bail!("no picture in {}", item.path);
     }
-    cmd.args(["-frames:v", "1", "-vf", "scale=600:-2", "-q:v", "4"]).arg(&tmp);
+    // From video, the most typical of ~2 s of frames (skips fades and black), wide
+    // enough for a TV backdrop. Covers stay small.
+    let vf = if item.info.video.is_some() { "thumbnail=48,scale='min(1280,iw)':-2" } else { "scale=600:-2" };
+    cmd.args(["-frames:v", "1", "-vf", vf, "-q:v", "3"]).arg(&tmp);
     let out = cmd.kill_on_drop(true).output().await?;
     if !out.status.success() || !tmp.exists() {
         bail!("ffmpeg picture failed: {}", String::from_utf8_lossy(&out.stderr).trim());

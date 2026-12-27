@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs a server for the UI tests: generated media, owner "Owner" with code 123456,
 # Paper Boats part-watched, Night Garden's first episode watched and no favorites.
-# Usage: apple/test-server.sh [dir] [port]  (defaults: /tmp/dimsum-test 18096). Needs ffmpeg and cargo.
+# Usage: apple/test-server.sh [dir] [port]  (defaults: /tmp/dimsum-test 18096). Needs ffmpeg, swift and cargo.
 # The server build and the media are shared by every checkout under ~/Library/Caches/dimsum;
 # <dir> holds only this run's config and data.
 set -eu
@@ -10,7 +10,7 @@ port=${2:-18096}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cache=${DIMSUM_CACHE:-$HOME/Library/Caches/dimsum}
 # Bump the version whenever the media below changes, so every checkout makes the new set.
-media=$cache/media-v2
+media=$cache/media-v3
 base=http://localhost:$port
 
 # lock <dir>: waits for a mkdir lock, taking over one whose holder has died.
@@ -28,20 +28,38 @@ mkdir -p "$cache" "$dir"
 lock "$cache/media.lock"
 trap 'unlock "$cache/media.lock"' EXIT
 
+# video <seconds> <file> <still>: a still from Design/test-art.swift with a slow push-in,
+# faded up from black, and a tone. Looks like a film frame when the server grabs one.
 video() {
-    ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=24 -f lavfi -i sine=frequency=440 -t "$1" \
-        -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 1 -y "$2"
+    ffmpeg -v error -loop 1 -framerate 24 -i "$art/$3.png" -f lavfi -i "sine=frequency=330" -t "$1" \
+        -vf "scale=1920:-2,zoompan=z='min(1.12,1+on/4000)':d=1:s=1280x720:fps=24,fade=in:0:36,format=yuv420p" \
+        -c:v libx264 -preset veryfast -tune stillimage -c:a aac -ac 1 -y "$2"
 }
 
+# Films (two with posters), shows (one with a poster) and home videos, like a real library.
+art=$cache/art-v1
+[ -f "$art/quiet-hours.png" ] || swift "$root/apple/Design/test-art.swift" "$art" > /dev/null
 if [ ! -f "$media/.videos" ]; then
-    rm -rf "$media/Movies" "$media/Shows"
-    mkdir -p "$media/Movies" "$media/Shows/Night Garden"
-    video 240 "$media/Movies/Paper Boats (2021).mp4"
+    rm -rf "$media/Movies" "$media/Shows" "$media/Family"
+    mkdir -p "$media/Movies" "$media/Shows/Night Garden" "$media/Shows/Coastline" "$media/Family"
+    video 240 "$media/Movies/Paper Boats (2021).mp4" paper-boats
     printf '1\n00:00:01,000 --> 00:00:08,000\nHello from the subtitles.\n' > "$media/Movies/Paper Boats (2021).en.srt"
-    video 180 "$media/Movies/The Long Tide (2019).mkv"
-    video 90 "$media/Shows/Night Garden/Night.Garden.S01E01.Seeds.mp4"
-    video 90 "$media/Shows/Night Garden/Night.Garden.S01E02.Roots.mp4"
-    video 90 "$media/Shows/Night Garden/Night.Garden.S02E01.Bloom.mp4"
+    video 180 "$media/Movies/The Long Tide (2019).mkv" long-tide
+    sips -s format jpeg "$art/long-tide-poster.png" --out "$media/Movies/The Long Tide (2019)-poster.jpg" > /dev/null
+    video 120 "$media/Movies/Northbound (2022).mp4" northbound
+    sips -s format jpeg "$art/northbound-poster.png" --out "$media/Movies/Northbound (2022)-poster.jpg" > /dev/null
+    video 120 "$media/Movies/City of Glass (2017).mp4" city-of-glass
+    video 120 "$media/Movies/Lantern Summer (2015).mp4" lantern-summer
+    video 90 "$media/Shows/Night Garden/Night.Garden.S01E01.Seeds.mp4" night-garden-1-1
+    video 90 "$media/Shows/Night Garden/Night.Garden.S01E02.Roots.mp4" night-garden-1-2
+    video 90 "$media/Shows/Night Garden/Night.Garden.S02E01.Bloom.mp4" night-garden-2-1
+    sips -s format jpeg "$art/night-garden-poster.png" --out "$media/Shows/Night Garden/poster.jpg" > /dev/null
+    n=0; for t in Headland Low.Water Saltmarsh Lighthouse; do n=$((n + 1))
+        video 60 "$media/Shows/Coastline/Coastline.S01E0$n.$t.mp4" "coastline-1-$n"
+    done
+    video 45 "$media/Family/Beach Day (2023).mp4" beach-day
+    video 45 "$media/Family/Maya's Birthday (2024).mp4" birthday
+    video 45 "$media/Family/First Snow (2022).mp4" first-snow
     touch "$media/.videos"
 fi
 
@@ -55,39 +73,39 @@ song() {
         "$@" -movflags use_metadata_tags -y "$file"
 }
 
-# cover <file> <from colour> <to colour>
-cover() { ffmpeg -v error -f lavfi -i "gradients=s=600x600:c0=$2:c1=$3:nb_colors=2:speed=0" -frames:v 1 -y "$1"; }
+# cover <file> <name>: an album sleeve from Design/test-art.swift.
+cover() { sips -Z 600 -s format jpeg "$art/$2.png" --out "$1" > /dev/null; }
 
 # Albums: dated and labelled, one artist with two, a guest feature, a compilation,
 # a two-disc album and a 24-bit/96 kHz FLAC with its cover embedded.
-if [ ! -f "$media/Music/.v2" ]; then
+if [ ! -f "$media/Music/.v3" ]; then
     rm -rf "$media/Music"
     m=$media/Music
     mkdir -p "$m/Lumen/Quiet Hours" "$m/Lumen/First Light" "$m/Okra Ensemble/Long Weekend" \
         "$m/Compilations/Harbour Sessions" "$m/Mira/Glass Rooms"
     a="Quiet Hours"
-    cover "$m/Lumen/$a/cover.jpg" 0x1d3557 0x83c5be
+    cover "$m/Lumen/$a/cover.jpg" quiet-hours
     n=0; for t in "First Hour" "Low Tide" "Lanterns"; do n=$((n + 1))
         song "$m/Lumen/$a/0$n.m4a" 40 "$t" Lumen "$a" $n "album_artist=Lumen" "date=2021-03-12" \
             "genre=Ambient" "publisher=Tidewater Records"
     done
     a="First Light"
-    cover "$m/Lumen/$a/cover.jpg" 0xf4a261 0xe76f51
+    cover "$m/Lumen/$a/cover.jpg" first-light
     song "$m/Lumen/$a/01.m4a" 30 "Dawn Chorus" Lumen "$a" 1 "album_artist=Lumen" "date=2018-06-01" "genre=Ambient"
     song "$m/Lumen/$a/02.m4a" 30 "Paper Kites" "Lumen feat. Mira" "$a" 2 "album_artist=Lumen" "date=2018-06-01" "genre=Ambient"
     a="Long Weekend"
-    cover "$m/Okra Ensemble/$a/cover.jpg" 0x2a9d8f 0xe9c46a
+    cover "$m/Okra Ensemble/$a/cover.jpg" long-weekend
     for d in 1 2; do for n in 1 2; do
         song "$m/Okra Ensemble/$a/$d-0$n.m4a" 30 "Side $d, Part $n" "Okra Ensemble" "$a" $n "disc=$d/2" \
             "album_artist=Okra Ensemble" "date=2015-09" "genre=Jazz" "publisher=Blue Okra"
     done; done
     a="Harbour Sessions"
-    cover "$m/Compilations/$a/cover.jpg" 0x6d597a 0xb56576
+    cover "$m/Compilations/$a/cover.jpg" harbour-sessions
     n=0; for who in Lumen "Okra Ensemble" Mira; do n=$((n + 1))
         song "$m/Compilations/$a/0$n.m4a" 30 "Harbour $n" "$who" "$a" $n "compilation=1" "date=2020-11-20" "genre=Various"
     done
     a="Glass Rooms"
-    cover "$dir/glass.png" 0xa8dadc 0x457b9d
+    sips -Z 600 "$art/glass-rooms.png" --out "$dir/glass.png" > /dev/null
     for n in 1 2; do
         ffmpeg -v error -f lavfi -i "sine=frequency=$((500 + n * 50)):sample_rate=96000" -i "$dir/glass.png" -t 20 \
             -map 0 -map 1 -c:a flac -sample_fmt s32 -bits_per_raw_sample 24 -c:v png -disposition:v attached_pic \
@@ -95,8 +113,9 @@ if [ ! -f "$media/Music/.v2" ]; then
             -metadata track=$n -metadata date=2024-02-09 -metadata genre=Electronic -metadata label="Prism Audio" \
             -y "$m/Mira/$a/0$n.flac"
     done
-    touch "$m/.v2"
+    touch "$m/.v3"
 fi
+
 unlock "$cache/media.lock"
 
 mkdir -p "$dir/data"
@@ -108,6 +127,7 @@ cat > "$dir/dimsum.json" <<EOF
   "libraries": [
     { "name": "Movies", "path": "$media/Movies" },
     { "name": "Shows", "path": "$media/Shows" },
+    { "name": "Family", "path": "$media/Family" },
     { "name": "Music", "path": "$media/Music" }
   ]
 }

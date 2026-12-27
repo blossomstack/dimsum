@@ -601,12 +601,19 @@ async fn audio(access: Access, State(app): Shared, Path(id): Path<i64>, req: Req
     serve(dest, req).await
 }
 
-async fn image(access: Access, State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
+#[derive(Deserialize)]
+struct ImageIn {
+    /// `still`: a frame from the video even when a poster sits beside it (episode rows).
+    kind: Option<String>,
+}
+
+async fn image(access: Access, State(app): Shared, Path(id): Path<i64>, Query(q): Query<ImageIn>, req: Request) -> Result<Response> {
     let it = load(&app, &access, id)?;
-    let path = match art::local(&it) {
+    let still = q.kind.as_deref() == Some("still") && it.info.video.is_some();
+    let path = match art::local(&it).filter(|_| !still) {
         Some(p) => p,
         None => {
-            let dest = cache_dir(&app, "images")?.join(format!("{id}-{}.jpg", it.mtime));
+            let dest = cache_dir(&app, "images")?.join(format!("{id}-{}-v2.jpg", it.mtime));
             art::extract(&app.config.ffmpeg.ffmpeg, &it, &dest).await.map_err(|_| not_found("image"))?;
             dest
         }

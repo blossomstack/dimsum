@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// One box across every library: films, episodes, shows, artists, albums and songs.
+/// One box across every library. Results come back as the same shelves as everywhere else:
+/// shows and films as frames, albums as covers, artists as portraits, songs as rows.
 struct SearchView: View {
     @Environment(AppModel.self) private var model
     @State private var query = ""
@@ -9,45 +10,65 @@ struct SearchView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if !shows.isEmpty {
-                    Section("Shows") {
-                        ForEach(shows, id: \.self) { show in
-                            NavigationLink(value: show) { Label(show.name, systemImage: "tv") }
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.shelfGap * 0.8) {
+                    if !shows.isEmpty {
+                        Shelf(title: "Shows") {
+                            ForEach(shows) { EntryCard(entry: .show($0)) }
                         }
                     }
-                }
-                section("Films", results.filter { $0.kind == "movie" })
-                section("Episodes", results.filter { $0.kind == "episode" })
-                if !artists.isEmpty {
-                    Section("Artists") {
-                        ForEach(artists) { a in NavigationLink(value: a) { Label(a.name, systemImage: "music.mic") } }
+                    let films = results.filter { $0.isVideo && $0.kind != "episode" }
+                    if !films.isEmpty {
+                        Shelf(title: "Movies") { ForEach(films) { EntryCard(entry: .film($0)) } }
                     }
-                }
-                if !albums.isEmpty {
-                    Section("Albums") {
-                        ForEach(albums) { a in
-                            NavigationLink(value: a) { Label("\(a.title) · \(a.artist)", systemImage: "square.stack") }
+                    let episodes = results.filter { $0.kind == "episode" }
+                    if !episodes.isEmpty {
+                        Shelf(title: "Episodes") {
+                            ForEach(episodes) { ep in
+                                NavigationLink(value: ep) {
+                                    LandscapeCard(url: model.still(ep), eyebrow: [ep.show, ep.episodeCode].compactMap { $0 }.joined(separator: " · "),
+                                                  title: ep.title, subtitle: ep.timeText, progress: ep.progress, watched: ep.watched)
+                                }
+                                .lockupButton()
+                            }
                         }
                     }
-                }
-                let songs = results.filter { $0.kind == "track" }
-                if !songs.isEmpty {
-                    Section("Songs") {
-                        ForEach(songs) { song in
-                            Button { play(song) } label: { row(song, symbol: "music.note") }
-                                .buttonStyle(.plain)
-                                .trackActions(song, swipe: true)
+                    if !artists.isEmpty {
+                        Shelf(title: "Artists") {
+                            ForEach(artists) { a in
+                                NavigationLink(value: a) { CircleCard(url: model.image(a.albums[0].cover), title: a.name) }
+                                    .lockupButton()
+                            }
                         }
                     }
+                    if !albums.isEmpty {
+                        Shelf(title: "Albums") { ForEach(albums) { AlbumCard(album: $0).frame(width: DS.square) } }
+                    }
+                    let songs = results.filter { $0.kind == "track" }
+                    if !songs.isEmpty {
+                        VStack(alignment: .leading, spacing: DS.headerGap) {
+                            SectionHeader(title: "Songs")
+                            ForEach(songs) { song in
+                                Button { play(song) } label: { songRow(song) }
+                                    .buttonStyle(RowButtonStyle())
+                            }
+                        }
+                        .pageMargins()
+                        .tvFocusSection()
+                    }
                 }
+                .padding(.vertical, DS.headerGap)
             }
             .overlay {
                 if searching && results.isEmpty { ProgressView() }
-                else if query.isEmpty { ContentUnavailableView("Search your library", systemImage: "magnifyingglass") }
-                else if !searching && results.isEmpty && artists.isEmpty && albums.isEmpty { ContentUnavailableView.search(text: query) }
+                else if query.isEmpty {
+                    EmptyState(title: "Search your library", message: "Films, shows, episodes, artists, albums and songs.", symbol: "magnifyingglass")
+                } else if !searching && results.isEmpty && artists.isEmpty && albums.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                }
             }
-            .navigationTitle("Search")
+            .canvas()
+            .pageTitle("Search")
             .searchable(text: $query, prompt: "Films, shows, music")
             .autocorrectionDisabled()
             .task(id: query) { await search() }
@@ -56,34 +77,32 @@ struct SearchView: View {
         }
     }
 
-    @ViewBuilder private func section(_ title: String, _ items: [Item]) -> some View {
-        if !items.isEmpty {
-            Section(title) {
-                ForEach(items) { item in
-                    NavigationLink(value: item) { row(item, symbol: "film") }
-                }
+    private func songRow(_ song: Item) -> some View {
+        HStack(spacing: 16) {
+            ArtView(url: model.cover(song), aspect: 1, title: song.album ?? song.title, symbol: "music.note").frame(width: songArt)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title).lineLimit(1)
+                Text([song.artist, song.album].compactMap { $0 }.joined(separator: " · ")).font(DS.Font.cardSubtitle).opacity(0.6).lineLimit(1)
             }
+            Spacer()
+            Text(song.durationText).opacity(0.5).monospacedDigit()
         }
     }
 
-    private func row(_ item: Item, symbol: String) -> some View {
-        HStack(spacing: 12) {
-            Artwork(url: model.image(item), aspect: item.isVideo ? 16 / 9 : 1, symbol: symbol)
-                .frame(width: item.isVideo ? 80 : 44)
-            VStack(alignment: .leading) {
-                Text(item.title).lineLimit(1)
-                if let c = item.context, !c.isEmpty { Text(c).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-            }
-        }
-    }
+    #if os(tvOS)
+    private let songArt: CGFloat = 64
+    #else
+    private let songArt: CGFloat = 40
+    #endif
 
-    private var shows: [ShowRef] {
+    /// Shows whose name matches, as whole shows rather than their episodes.
+    private var shows: [Show] {
         var seen = Set<ShowRef>()
         return results.compactMap { item in
-            guard item.kind == "episode", let show = item.show,
-                  show.localizedCaseInsensitiveContains(query) else { return nil }
+            guard item.kind == "episode", let show = item.show, show.localizedCaseInsensitiveContains(query) else { return nil }
             let ref = ShowRef(library: item.library, name: show)
-            return seen.insert(ref).inserted ? ref : nil
+            guard seen.insert(ref).inserted else { return nil }
+            return model.videos?.show(ref) ?? Show(ref: ref, episodes: results.filter { $0.show == show && $0.library == item.library })
         }
     }
 
@@ -115,5 +134,6 @@ struct SearchView: View {
         guard !Task.isCancelled else { return }
         if let found = try? await api.search(q), !Task.isCancelled { results = found }
         await model.loadMusic()
+        if model.videos == nil { await model.loadVideos() }
     }
 }

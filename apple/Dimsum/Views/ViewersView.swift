@@ -71,25 +71,37 @@ struct ViewerPickerView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 28) {
-                    Text("Who's watching?").font(.largeTitle.bold()).padding(.top, 40)
+                VStack(spacing: Self.spacing) {
+                    Image("Logo").resizable().scaledToFit().frame(width: Self.logo).clipShape(.rect(cornerRadius: Self.logo * 0.22))
+                        .accessibilityHidden(true)
+                    Text("Who's watching?").font(DS.Font.display).foregroundStyle(.white)
                     if let viewers {
                         LazyVGrid(columns: columns(for: viewers.count), spacing: Self.spacing) {
                             ForEach(viewers) { v in
                                 Button { pick(v) } label: { ViewerBadge(viewer: v, size: Self.badge) }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(ProfileButtonStyle())
                             }
                         }
                         .padding(.horizontal)
+                        .tvFocusSection()
                     } else {
                         ProgressView()
                     }
                     if let error { Text(error).foregroundStyle(.red).multilineTextAlignment(.center) }
+                    Button { model.server = nil } label: { Label("Change Server", systemImage: "server.rack") }
+                        .dsButton(.secondary)
+                        .padding(.top, Self.spacing / 2)
                 }
                 .padding()
+                .padding(.top, Self.spacing)
+                .frame(maxWidth: .infinity)
             }
-            .toolbar {
-                Button("Change Server") { model.server = nil }
+            .background {
+                ZStack {
+                    DS.Color.canvas
+                    RadialGradient(colors: [DS.Color.accent.opacity(0.22), .clear], center: .top, startRadius: 0, endRadius: 900)
+                }
+                .ignoresSafeArea()
             }
             .task { await load() }
             .refreshable { await load() }
@@ -103,8 +115,9 @@ struct ViewerPickerView: View {
     }
 
     #if os(tvOS)
-    private static let badge: CGFloat = 180
+    private static let badge: CGFloat = 220
     private static let spacing: CGFloat = 60
+    private static let logo: CGFloat = 96
 
     /// One centered row across the TV, up to six viewers a row.
     private func columns(for count: Int) -> [GridItem] {
@@ -113,6 +126,7 @@ struct ViewerPickerView: View {
     #else
     private static let badge: CGFloat = 96
     private static let spacing: CGFloat = 24
+    private static let logo: CGFloat = 56
 
     private func columns(for count: Int) -> [GridItem] {
         [GridItem(.adaptive(minimum: 120), spacing: Self.spacing)]
@@ -135,6 +149,32 @@ struct ViewerPickerView: View {
     }
 }
 
+/// A viewer's circle: lifts with a white ring when focused, the name brightening under it.
+struct ProfileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Face(configuration: configuration)
+    }
+
+    private struct Face: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isFocused) private var focused
+
+        var body: some View {
+            configuration.label
+                .scaleEffect(focused ? 1.12 : (configuration.isPressed ? 0.95 : 1))
+                .shadow(color: .black.opacity(focused ? 0.5 : 0), radius: 24, y: 14)
+                .opacity(focused || !isTV ? 1 : 0.75)
+                .animation(DS.Motion.focus, value: focused)
+        }
+    }
+}
+
+#if os(tvOS)
+private let isTV = true
+#else
+private let isTV = false
+#endif
+
 struct ViewerBadge: View {
     let viewer: Viewer
     var size: CGFloat = 96
@@ -142,12 +182,16 @@ struct ViewerBadge: View {
     var named = true
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: size > 120 ? 20 : 8) {
             Text(String(viewer.name.prefix(1)).uppercased())
                 .font(.system(size: size * 0.42, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
-                .background(Self.color(for: viewer.name).gradient, in: Circle())
+                .background(
+                    LinearGradient(colors: [Self.color(for: viewer.name), Self.color(for: viewer.name).opacity(0.55)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1))
                 .overlay(alignment: .bottomTrailing) {
                     if viewer.locked {
                         Image(systemName: viewer.owner ? "key.fill" : "lock.fill")
@@ -156,8 +200,8 @@ struct ViewerBadge: View {
                     }
                 }
             if named {
-                Text(viewer.name).font(.headline).lineLimit(1)
-                if viewer.owner { Text("Owner").font(.caption).foregroundStyle(.secondary) }
+                Text(viewer.name).font(DS.Font.cardTitle).foregroundStyle(.white).lineLimit(1)
+                if viewer.owner { Text("Owner").font(DS.Font.cardSubtitle).foregroundStyle(DS.Color.secondary) }
             }
         }
     }
