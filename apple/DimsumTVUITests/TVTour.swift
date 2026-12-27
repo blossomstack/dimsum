@@ -225,9 +225,13 @@ final class TVTour: XCTestCase {
         type("123456", into: app.secureTextFields["Owner code"], "owner code")
         select(app.buttons["Sign In"], "Sign In")
 
-        let card = button(containing: "Paper Boats")
-        XCTAssertTrue(card.waitForExistence(timeout: 15), "home")
+        // Down from the tab bar lands on the hero's Resume.
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
+        remote.press(.down)
+        XCTAssertTrue(focusReturns(to: app.buttons["Resume"]), "Resume has the default focus")
         shot("s1-home")
+        // The Movies shelf opens a film's page; Up Next cards play.
+        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats' AND label CONTAINS '2021'")).firstMatch
         select(card, "Paper Boats")
         let play = app.buttons.matching(NSPredicate(format: "label == 'Play' OR label == 'Resume'")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10), "detail page")

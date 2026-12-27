@@ -22,9 +22,11 @@ final class Smoke: XCTestCase {
 
     func testSmoke() {
         app.signInAsOwner()
-        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats'")).firstMatch
-        XCTAssertTrue(card.waitForExistence(timeout: 15), "home")
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
         shot("s1-home")
+        // The Movies shelf opens a film's page; Up Next cards play.
+        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Paper Boats' AND label CONTAINS '2021'")).firstMatch
+        for _ in 0..<6 where !card.isHittable { app.swipeUp() }
         card.tap()
         let subtitles = app.buttons["Subtitles"].firstMatch
         XCTAssertTrue(subtitles.waitForExistence(timeout: 10), "detail page")

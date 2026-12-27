@@ -4,6 +4,8 @@ import SwiftUI
 /// large type where a logo would go, a line of facts, and the actions.
 /// With no logos and no synopses, type and the frame itself carry the page.
 struct HeroHeader<Actions: View>: View {
+    /// Home's hero: taller, with a bigger title.
+    var prominent = false
     let backdrop: URL
     var blurred = false
     var eyebrow: String? = nil
@@ -17,7 +19,7 @@ struct HeroHeader<Actions: View>: View {
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             Backdrop(url: backdrop, title: title, blurred: blurred)
-                .frame(height: height)
+                .frame(height: prominent ? DS.homeHeroHeight : height)
                 .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: spacing) {
@@ -27,7 +29,7 @@ struct HeroHeader<Actions: View>: View {
                         .foregroundStyle(DS.Color.accent)
                 }
                 Text(title)
-                    .font(DS.Font.display)
+                    .font(prominent ? DS.Font.heroDisplay : DS.Font.display)
                     .foregroundStyle(.white)
                     .lineLimit(2)
                     .minimumScaleFactor(0.7)

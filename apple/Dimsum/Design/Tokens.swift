@@ -18,6 +18,8 @@ enum DS {
     static let circle: CGFloat = 217      // 7 columns
     static let radius: CGFloat = 12
     static let heroHeight: CGFloat = 860
+    /// Home fills the screen, with the first shelf's title peeking in.
+    static let homeHeroHeight: CGFloat = 1000
     static let detailTop: CGFloat = 300
     #else
     static let margin: CGFloat = 20
@@ -31,6 +33,7 @@ enum DS {
     static let circle: CGFloat = 110
     static let radius: CGFloat = 10
     static let heroHeight: CGFloat = 520
+    static let homeHeroHeight: CGFloat = 560
     static let detailTop: CGFloat = 0
     #endif
 
@@ -50,6 +53,12 @@ enum DS {
     enum Font {
         /// Title treatment on heroes and detail pages, where a logo would go.
         static let display = SwiftUI.Font.system(.largeTitle, design: .default, weight: .bold)
+        /// Home's hero title, a size up from `display` (scales with it).
+        #if os(tvOS)
+        static let heroDisplay = SwiftUI.Font.custom("SF Pro Display", size: 104, relativeTo: .largeTitle).weight(.heavy)
+        #else
+        static let heroDisplay = SwiftUI.Font.system(.largeTitle, design: .default, weight: .heavy)
+        #endif
         static let pageTitle = SwiftUI.Font.system(.title, weight: .bold)
         static let shelfTitle = SwiftUI.Font.system(.title3, weight: .semibold)
         static let cardTitle = SwiftUI.Font.system(.callout, weight: .medium)
@@ -84,6 +93,24 @@ extension View {
     /// A row of pills or buttons that the remote reaches from anywhere below it.
     func wideFocusRow() -> some View {
         frame(maxWidth: .infinity, alignment: .leading).tvFocusSection()
+    }
+
+    /// The scope a hero's default focus applies in (tvOS).
+    @ViewBuilder func tvFocusScope(_ ns: Namespace.ID) -> some View {
+        #if os(tvOS)
+        focusScope(ns)
+        #else
+        self
+        #endif
+    }
+
+    /// Marks a hero's main button as the scope's default focus (tvOS).
+    @ViewBuilder func heroDefaultFocus(in ns: Namespace.ID) -> some View {
+        #if os(tvOS)
+        prefersDefaultFocus(true, in: ns)
+        #else
+        self
+        #endif
     }
 
     /// The page canvas, always dark: frames and covers carry the color.
