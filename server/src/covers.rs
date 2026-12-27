@@ -12,10 +12,12 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -27,6 +29,7 @@ const DEFAULT_MB_BASE: &str = "https://musicbrainz.org";
 const DEFAULT_CAA_BASE: &str = "https://coverartarchive.org";
 const DEFAULT_MISS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const DEFAULT_JOB_INTERVAL: Duration = Duration::from_secs(1);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const IMAGE_EXTS: &[&str] = &["jpg", "png", "webp"];
@@ -81,6 +84,7 @@ impl Covers {
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_TIMEOUT)
             .build()?;
         Ok(Self {
@@ -308,54 +312,97 @@ impl Covers {
     }
 
     async fn fetch_itunes(&self, query: &AlbumQuery<'_>) -> Result<Option<(Vec<u8>, &'static str)>> {
-        let term = match query.artist.filter(|a| !is_various_artists(a)) {
-            Some(artist) => format!("{artist} {}", query.album),
-            None => query.album.to_string(),
-        };
+        let artist = query.artist.filter(|a| !is_various_artists(a));
+        let variants = album_search_variants(query.album);
+        let countries = itunes_countries(query);
         let url = format!("{}/search", self.itunes_base.trim_end_matches('/'));
-        let resp = self
-            .client
-            .get(&url)
-            .query(&[("entity", "album"), ("limit", "5"), ("term", term.as_str())])
-            .send()
-            .await?
-            .error_for_status()?;
-        let body: ItunesResponse = resp.json().await?;
 
-        let mut scored: Vec<(f32, String)> = body
-            .results
-            .into_iter()
-            .filter_map(|r| {
-                let art_url = r.artwork_url_100?;
-                let cand = Candidate {
-                    artist: r.artist_name.as_deref().unwrap_or(""),
-                    album: r.collection_name.as_deref().unwrap_or(""),
-                    year: parse_year(r.release_date.as_deref()),
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut any_ok = false;
+
+        for (ci, country) in countries.iter().enumerate() {
+            // Try all variants on the primary storefront; on a fallback storefront
+            // only try the primary cleaned title to keep latency bounded.
+            let variant_slice = if ci == 0 { variants.as_slice() } else { &variants[..1] };
+            for album_term in variant_slice {
+                let term = match artist {
+                    Some(a) => format!("{a} {album_term}"),
+                    None => album_term.clone(),
                 };
-                let score = score_match(query, &cand)?;
-                Some((score, upgrade_itunes_artwork(&art_url)))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut params: Vec<(&str, &str)> = vec![
+                    ("entity", "album"),
+                    ("limit", "10"),
+                    ("term", term.as_str()),
+                ];
+                if let Some(c) = country {
+                    params.push(("country", c));
+                }
+                let resp = match self.client.get(&url).query(&params).send().await {
+                    Ok(r) => match r.error_for_status() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(e.into());
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        last_err = Some(e.into());
+                        continue;
+                    }
+                };
+                let body: ItunesResponse = match resp.json().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last_err = Some(e.into());
+                        continue;
+                    }
+                };
+                any_ok = true;
 
-        for (_, art_url) in scored.into_iter().take(2) {
-            if let Ok(Some(img)) = self.download_image(&art_url).await {
-                return Ok(Some(img));
+                let mut scored: Vec<(f32, String)> = body
+                    .results
+                    .into_iter()
+                    .filter_map(|r| {
+                        let art_url = r.artwork_url_100?;
+                        let cand = Candidate {
+                            artist: r.artist_name.as_deref().unwrap_or(""),
+                            album: r.collection_name.as_deref().unwrap_or(""),
+                            year: parse_year(r.release_date.as_deref()),
+                        };
+                        let score = score_match(query, &cand)?;
+                        Some((score, upgrade_itunes_artwork(&art_url)))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+                for (_, art_url) in scored.into_iter().take(2) {
+                    if let Ok(Some(img)) = self.download_image(&art_url).await {
+                        return Ok(Some(img));
+                    }
+                }
             }
         }
-        Ok(None)
+
+        if any_ok {
+            Ok(None)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(None)
+        }
     }
 
     async fn fetch_musicbrainz(&self, query: &AlbumQuery<'_>) -> Result<Option<(Vec<u8>, &'static str)>> {
         self.wait_mb_rate_limit().await;
 
+        let cleaned_album = clean_album_title(query.album);
         let lucene = match query.artist.filter(|a| !is_various_artists(a)) {
             Some(artist) => format!(
                 "releasegroup:\"{}\" AND artist:\"{}\"",
-                escape_lucene(query.album),
+                escape_lucene(&cleaned_album),
                 escape_lucene(artist)
             ),
-            None => format!("releasegroup:\"{}\"", escape_lucene(query.album)),
+            None => format!("releasegroup:\"{}\"", escape_lucene(&cleaned_album)),
         };
         let url = format!("{}/ws/2/release-group/", self.mb_base.trim_end_matches('/'));
         let resp = self
@@ -389,7 +436,7 @@ impl Covers {
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        for (_, mbid) in scored.into_iter().take(3) {
+        for (_, mbid) in scored.into_iter().take(2) {
             let art_url = format!("{}/release-group/{mbid}/front-500", self.caa_base.trim_end_matches('/'));
             match self.download_image(&art_url).await {
                 Ok(Some(img)) => return Ok(Some(img)),
@@ -493,10 +540,11 @@ pub struct Candidate<'a> {
 pub fn score_match(query: &AlbumQuery<'_>, cand: &Candidate<'_>) -> Option<f32> {
     let album_sim = text_similarity(query.album, cand.album);
     let various = query.artist.is_none_or(is_various_artists);
+    let q_artist = query.artist.unwrap_or("");
     let artist_sim = if various {
         1.0
     } else {
-        text_similarity(query.artist.unwrap_or(""), cand.artist)
+        text_similarity(q_artist, cand.artist)
     };
 
     let year_diff = match (query.year, cand.year) {
@@ -517,8 +565,16 @@ pub fn score_match(query: &AlbumQuery<'_>, cand: &Candidate<'_>) -> Option<f32> 
         && has_cjk(cand.album)
         && artist_sim >= 0.55
         && matches!(year_diff, Some(0 | 1));
+    // CJK artists are often returned in Romanized/English form (e.g. "孙燕姿" vs
+    // "Stefanie Sun" / "Yanzi Sun") or Traditional Chinese with low char overlap
+    // (e.g. "张学友" vs "張學友"). Accept high-confidence album + year matches.
+    let cjk_artist_alias_ok = !various
+        && (has_cjk(q_artist) || has_cjk(cand.artist))
+        && matches!(year_diff, Some(0 | 1))
+        && (album_sim >= 0.80
+            || (has_cjk(query.album) && has_cjk(cand.album) && album_sim >= 0.30));
 
-    if !standard_ok && !cjk_year_ok {
+    if !standard_ok && !cjk_year_ok && !cjk_artist_alias_ok {
         return None;
     }
 
@@ -534,10 +590,17 @@ fn text_similarity(a: &str, b: &str) -> f32 {
     if na == nb {
         return 1.0;
     }
-    if na.contains(&nb) || nb.contains(&na) {
-        let ca = na.chars().count() as f32;
-        let cb = nb.chars().count() as f32;
-        return 0.75 + 0.2 * (ca.min(cb) / ca.max(cb));
+    if let Some(sim) = containment_sim(&na, &nb) {
+        return sim;
+    }
+    // Try stripping a leading English article ("the ") so e.g. "The Stefanie"
+    // matches "孫燕姿Stefanie同名專輯".
+    let sa = strip_leading_the(&na);
+    let sb = strip_leading_the(&nb);
+    if (sa != na || sb != nb)
+        && let Some(sim) = containment_sim(sa, sb)
+    {
+        return sim;
     }
 
     let word_sim = dice_words(&na, &nb);
@@ -548,12 +611,123 @@ fn text_similarity(a: &str, b: &str) -> f32 {
     }
 }
 
+fn containment_sim(a: &str, b: &str) -> Option<f32> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    if a == b {
+        return Some(1.0);
+    }
+    if a.contains(b) || b.contains(a) {
+        let ca = a.chars().count() as f32;
+        let cb = b.chars().count() as f32;
+        return Some(0.75 + 0.2 * (ca.min(cb) / ca.max(cb)));
+    }
+    None
+}
+
+fn strip_leading_the(s: &str) -> &str {
+    s.strip_prefix("the ").filter(|rest| rest.chars().count() >= 3).unwrap_or(s)
+}
+
+/// Clean an album title for search and matching by stripping bracketed
+/// editions (`(...)`, `[...]`, `（...）`, `【...】`) and trailing disc/CD
+/// markers (`_CD1`, `CD 2`, `Disc 1`, `Disk 2`, etc.).
+pub fn clean_album_title(s: &str) -> String {
+    let no_brackets = strip_brackets(s);
+    let base = if no_brackets.trim().is_empty() { s } else { &no_brackets };
+    let no_disc = strip_disc_suffix(base);
+    let cleaned = no_disc.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '–' | '—' | ':'));
+    if cleaned.is_empty() {
+        s.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn strip_disc_suffix(s: &str) -> &str {
+    static RE_SEP: OnceLock<Regex> = OnceLock::new();
+    static RE_NON_ASCII: OnceLock<Regex> = OnceLock::new();
+    let re_sep = RE_SEP.get_or_init(|| {
+        Regex::new(r"(?i)(?:[\s_\-\.]+)(?:cd|disc|disk)[\s_\-\.]*\d+\s*$").expect("valid regex")
+    });
+    let re_non_ascii = RE_NON_ASCII.get_or_init(|| {
+        Regex::new(r"(?i)([^\x00-\x7F])(?:cd|disc|disk)[\s_\-\.]*\d+\s*$").expect("valid regex")
+    });
+    let trimmed = s.trim_end();
+    if let Some(m) = re_sep.find(trimmed)
+        && !trimmed[..m.start()].trim().is_empty()
+    {
+        return &trimmed[..m.start()];
+    }
+    if let Some(caps) = re_non_ascii.captures(trimmed)
+        && let Some(keep) = caps.get(1)
+        && !trimmed[..keep.end()].trim().is_empty()
+    {
+        return &trimmed[..keep.end()];
+    }
+    trimmed
+}
+
+/// Build ordered album search terms: primary cleaned title first, plus at most
+/// one simplified fallback for bilingual titles (Latin + CJK) or leading "The ".
+fn album_search_variants(album: &str) -> Vec<String> {
+    let cleaned = clean_album_title(album);
+    let mut variants = vec![cleaned.clone()];
+
+    // Bilingual title (e.g. "My story,your song经典全纪录"): iTunes often indexes
+    // only the English portion or uses Traditional Chinese for the CJK portion.
+    if has_cjk(&cleaned) && cleaned.chars().any(|c| c.is_ascii_alphabetic()) {
+        let latin: String = cleaned
+            .chars()
+            .map(|c| if c.is_ascii() { c } else { ' ' })
+            .collect();
+        let latin = latin.split_whitespace().collect::<Vec<_>>().join(" ");
+        let latin = latin.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
+        if latin.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 4
+            && !variants.iter().any(|v| v.eq_ignore_ascii_case(&latin))
+        {
+            variants.push(latin);
+            return variants;
+        }
+    }
+
+    // Leading "The " (e.g. "The Stefanie" -> "Stefanie" for "孫燕姿Stefanie同名專輯").
+    if let Some(rest) = cleaned
+        .strip_prefix("The ")
+        .or_else(|| cleaned.strip_prefix("the "))
+        .or_else(|| cleaned.strip_prefix("THE "))
+        .map(str::trim)
+        .filter(|r| r.chars().count() >= 3)
+        && !variants.iter().any(|v| v.eq_ignore_ascii_case(rest))
+    {
+        variants.push(rest.to_string());
+    }
+
+    variants
+}
+
+fn itunes_countries(query: &AlbumQuery<'_>) -> &'static [Option<&'static str>] {
+    let kana = has_kana(query.album) || query.artist.is_some_and(has_kana);
+    let hangul = has_hangul(query.album) || query.artist.is_some_and(has_hangul);
+    let cjk = has_cjk(query.album) || query.artist.is_some_and(has_cjk);
+
+    if kana {
+        &[Some("JP"), None]
+    } else if hangul {
+        &[Some("KR"), None]
+    } else if cjk {
+        &[Some("TW"), None]
+    } else {
+        &[None]
+    }
+}
+
 fn normalize(s: &str) -> String {
-    let stripped = strip_brackets(s);
-    let base = if stripped.trim().is_empty() { s } else { &stripped };
-    let mut out = String::with_capacity(base.len());
+    let cleaned = clean_album_title(s);
+    let mut out = String::with_capacity(cleaned.len());
     let mut prev_space = true;
-    for ch in base.chars().flat_map(char::to_lowercase) {
+    for ch in cleaned.chars().flat_map(char::to_lowercase) {
         if ch.is_alphanumeric() {
             out.push(ch);
             prev_space = false;
@@ -598,6 +772,14 @@ fn dice_chars(a: &str, b: &str) -> f32 {
     }
     let common = ca.intersection(&cb).count() as f32;
     (2.0 * common) / (ca.len() + cb.len()) as f32
+}
+
+fn has_kana(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF))
+}
+
+fn has_hangul(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0xAC00..=0xD7AF))
 }
 
 fn has_cjk(s: &str) -> bool {
@@ -1035,6 +1217,188 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(75),
             "worker should pace lookups by job_interval"
+        );
+    }
+
+    #[test]
+    fn cleans_disc_suffixes_and_brackets() {
+        assert_eq!(clean_album_title("The moment_CD1"), "The moment");
+        assert_eq!(clean_album_title("The moment_CD2"), "The moment");
+        assert_eq!(clean_album_title("The moment CD 1"), "The moment");
+        assert_eq!(clean_album_title("The moment - Disc 2"), "The moment");
+        assert_eq!(clean_album_title("The moment_Disk_01"), "The moment");
+        assert_eq!(
+            clean_album_title("My story,your song经典全纪录（心懂事）"),
+            "My story,your song经典全纪录"
+        );
+        assert_eq!(
+            clean_album_title("My story,your song经典全纪录（2010香港特别版）_CD1"),
+            "My story,your song经典全纪录"
+        );
+        assert_eq!(
+            clean_album_title("My story,your song经典全纪录（2010香港特别版）CD2"),
+            "My story,your song经典全纪录"
+        );
+        assert_eq!(clean_album_title("逆光【预购版】"), "逆光");
+        assert_eq!(clean_album_title("Random Access Memories (Deluxe) [Disc 1]"), "Random Access Memories");
+        // Edge cases must not empty the title or corrupt normal words.
+        assert_eq!(clean_album_title("CD1"), "CD1");
+        assert_eq!(clean_album_title("Discotheque"), "Discotheque");
+        assert_eq!(clean_album_title("(Deluxe)"), "(Deluxe)");
+    }
+
+    #[test]
+    fn builds_search_variants_for_bilingual_and_leading_the() {
+        assert_eq!(
+            album_search_variants("My story,your song经典全纪录（心懂事）"),
+            vec!["My story,your song经典全纪录", "My story,your song"]
+        );
+        assert_eq!(album_search_variants("The Stefanie"), vec!["The Stefanie", "Stefanie"]);
+        assert_eq!(album_search_variants("The moment_CD1"), vec!["The moment", "moment"]);
+        assert_eq!(album_search_variants("逆光"), vec!["逆光"]);
+    }
+
+    #[test]
+    fn scoring_handles_cjk_editions_multidisc_and_artist_aliases() {
+        // Real-world Stefanie Sun (孙燕姿) cases
+        let cases = [
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "逆光", year: Some(2007) },
+                Candidate { artist: "孫燕姿", album: "逆光", year: Some(2007) },
+            ),
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "The Stefanie", year: Some(2004) },
+                Candidate { artist: "孫燕姿", album: "孫燕姿Stefanie同名專輯", year: Some(2004) },
+            ),
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "The moment_CD1", year: Some(2003) },
+                Candidate { artist: "孫燕姿", album: "The Moment", year: Some(2003) },
+            ),
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "Start 自选集", year: Some(2002) },
+                Candidate { artist: "孫燕姿", album: "自選集", year: Some(2002) },
+            ),
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "是时候", year: Some(2010) },
+                Candidate { artist: "孫燕姿", album: "是時候", year: Some(2011) },
+            ),
+            // US store English/Romanized artist name
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "是时候", year: Some(2010) },
+                Candidate { artist: "Yanzi Sun", album: "是時候", year: Some(2011) },
+            ),
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "The moment_CD2", year: Some(2003) },
+                Candidate { artist: "Stefanie Sun", album: "The Moment", year: Some(2003) },
+            ),
+            // Bilingual edition + multi-disc
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "My story,your song经典全纪录（心懂事）", year: Some(2006) },
+                Candidate { artist: "孫燕姿", album: "My Story (2006 新歌+精選)", year: Some(2006) },
+            ),
+            (
+                AlbumQuery { artist: Some("孙燕姿"), album: "My story,your song经典全纪录（2010香港特别版）_CD3", year: Some(2010) },
+                Candidate { artist: "孫燕姿", album: "My Story (2006 新歌+精選)", year: Some(2006) },
+            ),
+            // Low-overlap Simplified vs Traditional artist name
+            (
+                AlbumQuery { artist: Some("张学友"), album: "吻别", year: Some(1993) },
+                Candidate { artist: "張學友", album: "吻別", year: Some(1993) },
+            ),
+        ];
+        for (q, c) in cases {
+            assert!(
+                score_match(&q, &c).is_some(),
+                "expected match for query={q:?} cand={c:?}"
+            );
+        }
+
+        // Cross-script artist must NOT match unrelated album or mismatched year.
+        assert!(
+            score_match(
+                &AlbumQuery { artist: Some("孙燕姿"), album: "逆光", year: Some(2007) },
+                &Candidate { artist: "Yanzi Sun", album: "克卜勒", year: Some(2014) },
+            )
+            .is_none()
+        );
+        assert!(
+            score_match(
+                &AlbumQuery { artist: Some("孙燕姿"), album: "逆光", year: Some(2007) },
+                &Candidate { artist: "Other Artist", album: "Unrelated", year: Some(2007) },
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn itunes_uses_tw_storefront_and_fallback_variant_for_cjk() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        type QueryLog = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+        let dir = tempfile::tempdir().unwrap();
+        let seen_queries: QueryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen_queries.clone();
+        let base_holder: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+        let base_for_route = base_holder.clone();
+
+        let mock = Router::new()
+            .route(
+                "/search",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen = seen_clone.clone();
+                    let base = base_for_route.clone();
+                    async move {
+                        let country = params.get("country").cloned();
+                        let term = params.get("term").cloned().unwrap_or_default();
+                        seen.lock().unwrap().push((country.clone(), term.clone()));
+                        let b = base.get().unwrap();
+                        if country.as_deref() == Some("TW") && term == "孙燕姿 My story,your song" {
+                            axum::Json(json!({
+                                "results": [{
+                                    "artistName": "孫燕姿",
+                                    "collectionName": "My Story (2006 新歌+精選)",
+                                    "artworkUrl100": format!("{b}/img/100x100bb.jpg"),
+                                    "releaseDate": "2006-09-22T07:00:00Z"
+                                }]
+                            }))
+                        } else {
+                            axum::Json(json!({ "results": [] }))
+                        }
+                    }
+                }),
+            )
+            .route("/img/600x600bb.jpg", get(|| async { FAKE_JPEG }));
+
+        let base = spawn_mock(mock).await;
+        base_holder.set(base.clone()).unwrap();
+
+        let covers = Covers::with_options(
+            dir.path().join("albums"),
+            base.clone(),
+            base.clone(),
+            base,
+            Duration::from_secs(3600),
+            Duration::ZERO,
+        )
+        .unwrap();
+
+        let it = track(
+            Some("孙燕姿"),
+            Some("My story,your song经典全纪录（2010香港特别版）_CD1"),
+            Some(2010),
+        );
+        assert!(covers.enqueue(&it));
+        assert_eq!(covers.drain_once().await, 1);
+        assert!(covers.cached(&it).is_some(), "should match via TW storefront + Latin fallback");
+
+        let log = seen_queries.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                (Some("TW".into()), "孙燕姿 My story,your song经典全纪录".into()),
+                (Some("TW".into()), "孙燕姿 My story,your song".into()),
+            ]
         );
     }
 }
