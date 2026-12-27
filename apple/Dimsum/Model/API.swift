@@ -80,6 +80,7 @@ struct Quality: Decodable, Hashable {
 
 /// An album as the server groups it: on album artist and title.
 struct AlbumInfo: Decodable {
+    let library: String?
     let album: String
     let albumArtist: String?
     /// The item whose picture is the cover.
@@ -92,7 +93,7 @@ struct AlbumInfo: Decodable {
     let trackIds: [Int]
 
     enum CodingKeys: String, CodingKey {
-        case album, albumArtist = "album_artist", cover, year, releaseDate = "release_date", genre, label, quality,
+        case library, album, albumArtist = "album_artist", cover, year, releaseDate = "release_date", genre, label, quality,
              trackIds = "track_ids"
     }
 }
@@ -285,6 +286,18 @@ struct API {
     /// Albums in the folders this viewer sees, put together by the server.
     func albums() async throws -> [AlbumInfo] {
         try await get("/api/albums")
+    }
+
+    func favorites() async throws -> FavoritesList {
+        try await get("/api/favorites")
+    }
+
+    func setFavorite(_ favorite: Favorite, _ on: Bool) async throws {
+        var request = URLRequest(url: url("/api/favorites"))
+        request.httpMethod = on ? "PUT" : "DELETE"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(favorite)
+        _ = try await send(request)
     }
 
     @discardableResult

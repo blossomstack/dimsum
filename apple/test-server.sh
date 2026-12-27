@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs a server for the UI tests: generated media, owner "Owner" with code 123456,
-# Paper Boats part-watched and Night Garden's first episode watched.
+# Paper Boats part-watched, Night Garden's first episode watched and no favorites.
 # Usage: apple/test-server.sh [dir] [port]  (defaults: /tmp/dimsum-test 18096). Needs ffmpeg and cargo.
 set -eu
 dir=${1:-/tmp/dimsum-test}
@@ -111,6 +111,15 @@ post PUT "/api/items/$(id Movies 'Paper Boats')/progress" '{"position": 60}' > /
 post PUT "/api/items/$(id Shows Roots)/progress" '{"watched": false}' > /dev/null
 sleep 1  # the latest episode touched decides what Continue Watching offers next
 post PUT "/api/items/$(id Shows Seeds)/progress" '{"watched": true}' > /dev/null
+# No favorites: the tours add their own and expect them to be the only ones.
+post GET /api/favorites | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+for it in d["movies"] + d["episodes"] + d["tracks"]: print(json.dumps({"type": "item", "id": it["id"]}))
+for s in d["shows"]: print(json.dumps({"type": "show", "library": s["library"], "name": s["name"]}))
+for a in d["albums"]: print(json.dumps({"type": "album", "library": a["library"], "album_artist": a["album_artist"], "album": a["album"]}))
+for a in d["artists"]: print(json.dumps({"type": "artist", "name": a["name"]}))
+' | while read -r fav; do post DELETE /api/favorites "$fav" > /dev/null; done
 
 echo "Test server at $base (owner code 123456). Ctrl-C stops it."
 wait $server

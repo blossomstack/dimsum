@@ -10,6 +10,7 @@ final class AppModel {
         didSet {
             UserDefaults.standard.set(server?.absoluteString, forKey: Self.serverKey)
             music = nil
+            favorites.reset()
             token = server.flatMap(Keychain.token(for:))
             viewer = nil
         }
@@ -36,6 +37,7 @@ final class AppModel {
         token = s.token
         viewer = s.viewer
         music = nil
+        favorites.reset()
         libraries = []
         audio.stop()
     }
@@ -53,6 +55,7 @@ final class AppModel {
         token = nil
         viewer = nil
         music = nil
+        favorites.reset()
         audio.stop()
     }
 
@@ -72,6 +75,15 @@ final class AppModel {
     }
 
     let audio = AudioPlayer()
+    let favorites = Favorites()
+
+    @MainActor func toggleFavorite(_ f: Favorite, item: Item? = nil, cover: Int? = nil) {
+        favorites.toggle(f, api: api, item: item, cover: cover)
+    }
+
+    @MainActor func loadFavorites() async {
+        if let api, token != nil { await favorites.load(api: api) }
+    }
     var libraries: [Library] = []
 
     /// Bumped when playback progress may have changed, so lists reload.
@@ -126,6 +138,9 @@ struct Album: Hashable, Identifiable {
     let tracks: [Item]
     /// The item whose picture is the cover.
     var cover: Int
+    /// The folder it's in and its album-artist tag as the server has them, to name it as a favorite.
+    var library: String?
+    var albumArtist: String?
     var year: Int?
     var releaseDate: String?
     var genre: String?
@@ -161,7 +176,7 @@ struct MusicCatalog {
             let tracks = a.trackIds.compactMap { byID[$0] }.sorted(by: byDiscAndTrack)
             guard !tracks.isEmpty else { return nil }
             return Album(title: a.album, artist: a.albumArtist ?? tracks[0].artist ?? "Unknown Artist", tracks: tracks,
-                         cover: a.cover, year: a.year, releaseDate: a.releaseDate, genre: a.genre, label: a.label,
+                         cover: a.cover, library: a.library, albumArtist: a.albumArtist, year: a.year, releaseDate: a.releaseDate, genre: a.genre, label: a.label,
                          quality: a.quality)
         })
     }
@@ -175,7 +190,8 @@ struct MusicCatalog {
             let sorted = group.sorted(by: byDiscAndTrack)
             let first = sorted[0]
             return Album(title: first.album ?? "", artist: first.albumArtist ?? first.artist ?? "Unknown Artist",
-                         tracks: sorted, cover: first.id, year: first.year, releaseDate: first.releaseDate,
+                         tracks: sorted, cover: first.id, library: first.library, albumArtist: first.albumArtist,
+                         year: first.year, releaseDate: first.releaseDate,
                          genre: first.genre, label: first.label, quality: first.quality)
         })
     }

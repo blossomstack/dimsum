@@ -87,6 +87,7 @@ struct RootView: View {
             let found = try await api.libraries()
             model.libraries = found
             libraries = found
+            await model.loadFavorites()
         }
         catch let failure as API.Failure where failure.code == 401 {
             // The sign-in expired; the picker takes over once the token is dropped.
