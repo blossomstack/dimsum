@@ -182,6 +182,7 @@ final class TVTour: XCTestCase {
         // tvOS search has its keyboard on the page, below the tab bar.
         XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 10), "search field")
         remote.press(.down)
+        sleep(1)
         app.typeText("night")
         XCTAssertTrue(app.staticTexts["Shows"].waitForExistence(timeout: 10), "search results")
         shot("19-search")
