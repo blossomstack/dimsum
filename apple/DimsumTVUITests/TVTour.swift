@@ -344,6 +344,60 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(play.waitForExistence(timeout: 10), "back on detail page")
     }
 
+    /// Verifies multi-row album scrolling in Music and Artist views on tvOS (#Dimsum/31).
+    func testMusicScroll() {
+        app.launchArguments = ["-server", "", "-subtitleLanguage", ""]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
+        type(server, into: app.textFields.firstMatch, "address field")
+        select(app.buttons["Connect"], "Connect")
+
+        let picker = app.staticTexts["Who's watching?"]
+        let tabs = navBar
+        for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
+        if !picker.exists {
+            select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
+            select(app.buttons["Switch Viewer"], "Switch Viewer")
+        }
+        XCTAssertTrue(picker.waitForExistence(timeout: 10), "viewer picker")
+        select(button(containing: "Owner"), "Owner")
+        type("123456", into: app.secureTextFields["Owner code"], "owner code")
+        select(app.buttons["Sign In"], "Sign In")
+
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
+        select(tabs.buttons["Music"], "Music tab")
+        XCTAssertTrue(button(containing: "Quiet Hours").waitForExistence(timeout: 10), "Music albums loaded")
+
+        // Step down from the top nav bar -> Artists -> Albums row 1 -> row 2 -> row 3 -> row 4.
+        let lastAlbum = button(containing: "Vesper 14")
+        for _ in 0..<8 where !(lastAlbum.exists && hasFocus(lastAlbum)) {
+            remote.press(.down)
+            sleep(1)
+            if lastAlbum.exists && hasFocus(lastAlbum) { break }
+        }
+        shot("m1-music-bottom")
+        if !lastAlbum.exists || !hasFocus(lastAlbum) {
+            focus(lastAlbum, "Vesper 14 (row 4 in MusicView)")
+        }
+        XCTAssertTrue(hasFocus(lastAlbum), "can scroll and focus last album row in MusicView")
+
+        // Scroll back up to Artists using Up presses and verify multi-row scrolling in ArtistView too.
+        let vesper = button(containing: "Vesper, 14 albums")
+        select(vesper, "Vesper artist")
+        XCTAssertTrue(button(containing: "Vesper 01").waitForExistence(timeout: 10), "Vesper artist page")
+        let artistLast = button(containing: "Vesper 14")
+        for _ in 0..<6 where !(artistLast.exists && hasFocus(artistLast)) {
+            remote.press(.down)
+            sleep(1)
+            if artistLast.exists && hasFocus(artistLast) { break }
+        }
+        shot("m2-artist-bottom")
+        if !artistLast.exists || !hasFocus(artistLast) {
+            focus(artistLast, "Vesper 14 (row 3 in ArtistView)")
+        }
+        XCTAssertTrue(hasFocus(artistLast), "can scroll and focus last album row in ArtistView")
+    }
+
     /// Sets up a new server. Runs only with DIMSUM_FRESH_SERVER, a server that has no owner yet.
     func testOwnerSetup() throws {
         guard let fresh = ProcessInfo.processInfo.environment["DIMSUM_FRESH_SERVER"] else {
@@ -418,7 +472,7 @@ final class TVTour: XCTestCase {
     private func select(_ element: XCUIElement, _ what: String) {
         // Menu takes focus up to the pinned nav bar from anywhere on a tab's root page.
         if element.exists, element.elementType == .button, navBar.exists,
-           element.frame.maxY < 140, !hasFocus(element) {
+           element.frame.minY >= 0, element.frame.maxY < 140, !hasFocus(element) {
             for _ in 0..<3 where !navBar.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch.exists {
                 remote.press(.menu)
                 sleep(1)

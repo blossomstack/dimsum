@@ -286,26 +286,59 @@ struct Shelf<Content: View>: View {
 }
 
 /// A grid on the HIG's fixed columns on tvOS; adaptive on iPhone.
-struct CardGrid<Content: View>: View {
+/// On tvOS, renders explicit rows with `.tvFocusSection()` instead of `LazyVGrid`, because
+/// `LazyVGrid` inside a `ScrollView` evicts off-screen rows from UIFocusSystem (breaking Up/Down
+/// scrolling) and drops focus when moving down into a shorter final row.
+struct CardGrid<Item: Identifiable, Content: View>: View {
+    let items: [Item]
     let width: CGFloat
-    @ViewBuilder var content: Content
+    @ViewBuilder var content: (Item) -> Content
 
     var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: rowSpacing) { content }
-            .pageMargins()
-            .padding(.top, DS.headerGap)
+        #if os(tvOS)
+        let rows = chunked(items, size: tvColumnCount)
+        VStack(alignment: .leading, spacing: rowSpacing) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .top, spacing: DS.gutter) {
+                    ForEach(row) { item in
+                        content(item)
+                            .frame(width: width, alignment: .topLeading)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .tvFocusSection()
+            }
+        }
+        .pageMargins()
+        .padding(.top, DS.headerGap)
+        #else
+        LazyVGrid(columns: iosColumns, alignment: .leading, spacing: rowSpacing) {
+            ForEach(items) { item in
+                content(item)
+            }
+        }
+        .pageMargins()
+        .padding(.top, DS.headerGap)
+        #endif
     }
 
-    private var columns: [GridItem] {
-        #if os(tvOS)
-        let count = Int((1760 + DS.gutter) / (width + DS.gutter))
-        return Array(repeating: GridItem(.fixed(width), spacing: DS.gutter, alignment: .top), count: max(count, 1))
-        #else
+    #if os(tvOS)
+    private var tvColumnCount: Int {
+        max(Int((1760 + DS.gutter) / (width + DS.gutter)), 1)
+    }
+
+    private func chunked(_ list: [Item], size: Int) -> [[Item]] {
+        stride(from: 0, to: list.count, by: size).map {
+            Array(list[$0..<min($0 + size, list.count)])
+        }
+    }
+    #else
+    private var iosColumns: [GridItem] {
         // Two frames or three covers across a phone.
         let count = width >= DS.landscape ? 2 : 3
         return Array(repeating: GridItem(.flexible(), spacing: DS.gutter, alignment: .top), count: count)
-        #endif
     }
+    #endif
 
     private var rowSpacing: CGFloat {
         #if os(tvOS)

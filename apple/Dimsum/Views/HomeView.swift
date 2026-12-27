@@ -102,7 +102,9 @@ struct HomeView: View {
             .videoDestinations()
             .modifier(VideoLauncher(request: $playing))
             .task(id: model.progressVersion) { await load() }
+            #if !os(tvOS)
             .refreshable { await load() }
+            #endif
         }
     }
 
@@ -341,14 +343,14 @@ struct BrowseView: View {
                         }
                         if filter != .movies && !videos.shows.isEmpty {
                             SectionHeader(title: "Shows", subtitle: count(videos.shows.count, "show")).pageMargins()
-                            CardGrid(width: DS.landscape) {
-                                ForEach(videos.shows) { EntryCard(entry: .show($0), width: gridWidth) }
+                            CardGrid(items: videos.shows, width: DS.landscape) { show in
+                                EntryCard(entry: .show(show), width: gridWidth)
                             }
                         }
                         if filter != .shows && !videos.films.isEmpty {
                             SectionHeader(title: "Movies", subtitle: count(videos.films.count, "video")).pageMargins()
-                            CardGrid(width: DS.landscape) {
-                                ForEach(videos.films) { EntryCard(entry: .film($0), width: gridWidth) }
+                            CardGrid(items: videos.films, width: DS.landscape) { film in
+                                EntryCard(entry: .film(film), width: gridWidth)
                             }
                         }
                         if model.hasMoreVideos {
@@ -376,7 +378,9 @@ struct BrowseView: View {
             .pageTitle("Movies & Shows")
             .videoDestinations()
             .task(id: model.progressVersion) { await model.loadVideos() }
+            #if !os(tvOS)
             .refreshable { await model.loadVideos() }
+            #endif
         }
     }
 
