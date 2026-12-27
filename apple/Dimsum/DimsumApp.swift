@@ -35,14 +35,31 @@ struct RootView: View {
             } else if let libraries {
                 tabs(libraries)
             } else if let error {
-                VStack(spacing: 20) {
-                    Text(error).multilineTextAlignment(.center)
-                    Button("Try again") { Task { await load() } }
-                    Button("Change server") { model.server = nil }
+                VStack(spacing: 24) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 44, weight: .semibold))
+                        .foregroundStyle(DS.Color.secondary)
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .font(DS.Font.meta)
+                        .foregroundStyle(DS.Color.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 520)
+                    HStack(spacing: 16) {
+                        Button("Try again") { Task { await load() } }
+                            .dsButton(.primary)
+                        Button("Change server") { model.server = nil }
+                            .dsButton(.secondary)
+                    }
                 }
-                .padding()
+                .padding(DS.margin)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onboardingBackdrop()
             } else {
                 ProgressView()
+                    .tint(DS.Color.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .canvas()
             }
         }
         .task(id: Session(server: model.server, token: model.token)) { await load() }
@@ -118,8 +135,8 @@ struct ProfileView: View {
                         .padding(.top, DS.headerGap * 2)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        group("Library") {
-                            if model.viewer?.owner == true {
+                        if model.viewer?.owner == true {
+                            group("Library") {
                                 NavigationLink { ManageViewersView() } label: { item("Viewers", "person.2", chevron: true) }
                                     .buttonStyle(RowButtonStyle())
                                 Button {
@@ -134,9 +151,14 @@ struct ProfileView: View {
                         group("Server") {
                             HStack {
                                 item("Address", "server.rack")
-                                Text(model.server?.absoluteString ?? "").foregroundStyle(DS.Color.secondary)
+                                Text(model.server?.absoluteString ?? "")
+                                    .font(DS.Font.cardSubtitle)
+                                    .foregroundStyle(DS.Color.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
                             .padding(.horizontal, rowInset)
+                            .padding(.vertical, rowInset * 0.55)
                             Button(role: .destructive) {
                                 model.audio.stop()
                                 model.server = nil
@@ -168,6 +190,10 @@ struct ProfileView: View {
         VStack(alignment: .leading, spacing: 4) { rows() }
             .padding(.vertical, 6)
             .background(DS.Color.raised, in: RoundedRectangle(cornerRadius: DS.radius + 4, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: DS.radius + 4, style: .continuous)
+                    .strokeBorder(DS.Color.hairline, lineWidth: 1)
+            )
             .tvFocusSection()
     }
 
