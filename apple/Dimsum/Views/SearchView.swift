@@ -49,8 +49,10 @@ struct SearchView: View {
                         VStack(alignment: .leading, spacing: DS.headerGap) {
                             SectionHeader(title: "Songs")
                             ForEach(songs) { song in
+                                let current = model.audio.current?.id == song.id
                                 Button { play(song) } label: { songRow(song) }
                                     .buttonStyle(RowButtonStyle())
+                                    .accessibilityValue(current ? (model.audio.isPlaying ? "Playing" : "Paused") : "")
                                     .trackActions(song, swipe: true)
                             }
                         }
@@ -69,6 +71,7 @@ struct SearchView: View {
                 }
             }
             .canvas()
+            .miniPlayerClearance()
             .pageTitle("Search")
             .searchable(text: $query, prompt: "Films, shows, music")
             .autocorrectionDisabled()
@@ -79,13 +82,26 @@ struct SearchView: View {
     }
 
     private func songRow(_ song: Item) -> some View {
-        HStack(spacing: 16) {
-            ArtView(url: model.cover(song), aspect: 1, title: song.album ?? song.title, symbol: "music.note").frame(width: songArt)
+        let current = model.audio.current?.id == song.id
+        return HStack(spacing: 16) {
+            ArtView(url: model.cover(song), aspect: 1, title: song.album ?? song.title, symbol: "music.note")
+                .frame(width: songArt)
+                .overlay {
+                    if current {
+                        Color.black.opacity(0.55)
+                            .clipShape(RoundedRectangle(cornerRadius: DS.radius, style: .continuous))
+                        TrackPlayingIndicator(isPlaying: model.audio.isPlaying)
+                    }
+                }
             VStack(alignment: .leading, spacing: 2) {
-                Text(song.title).lineLimit(1)
+                Text(song.title)
+                    .fontWeight(current ? .bold : .regular)
+                    .foregroundStyle(current ? AnyShapeStyle(DS.Color.accent) : AnyShapeStyle(.primary))
+                    .lineLimit(1)
                 Text([song.artist, song.album].compactMap { $0 }.joined(separator: " · ")).font(DS.Font.cardSubtitle).opacity(0.6).lineLimit(1)
             }
             Spacer()
+            FavoriteMark(favorite: song.favorite)
             Text(song.durationText).opacity(0.5).monospacedDigit()
         }
     }
@@ -119,7 +135,9 @@ struct SearchView: View {
 
     private func play(_ song: Item) {
         guard let api = model.api else { return }
-        if let album = model.music?.album(of: song), let i = album.tracks.firstIndex(of: song) {
+        if model.audio.current?.id == song.id {
+            model.audio.toggle()
+        } else if let album = model.music?.album(of: song), let i = album.tracks.firstIndex(of: song) {
             model.audio.play(album.tracks, from: i, api: api)
         } else {
             model.audio.play([song], from: 0, api: api)

@@ -84,7 +84,16 @@ extension View {
     /// tvOS product pages are full screen, like Apple TV's: no tab bar over the backdrop.
     @ViewBuilder func hidesTabBarOnTV() -> some View {
         #if os(tvOS)
-        toolbar(.hidden, for: .tabBar)
+        modifier(HidesTVNavBar())
+        #else
+        self
+        #endif
+    }
+
+    /// Reserves space at the bottom of iOS scroll views when the floating mini-player is visible.
+    @ViewBuilder func miniPlayerClearance() -> some View {
+        #if os(iOS)
+        modifier(MiniPlayerClearance())
         #else
         self
         #endif
@@ -132,3 +141,23 @@ extension View {
         #endif
     }
 }
+
+#if os(tvOS)
+private struct HidesTVNavBar: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { model.tvNavHiddenCount += 1 }
+            .onDisappear { model.tvNavHiddenCount = max(0, model.tvNavHiddenCount - 1) }
+    }
+}
+#else
+private struct MiniPlayerClearance: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        content.safeAreaPadding(.bottom, model.audio.current != nil ? 76 : 0)
+    }
+}
+#endif

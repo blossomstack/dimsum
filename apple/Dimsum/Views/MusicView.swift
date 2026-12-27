@@ -6,8 +6,10 @@ import SwiftUI
 /// Music: what's playing, artists as a row of portraits, then every album as a grid of covers.
 struct MusicView: View {
     @Environment(AppModel.self) private var model
+    @State private var visits = 0
 
     var body: some View {
+        let _ = visits
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.shelfGap * 0.8) {
@@ -41,8 +43,10 @@ struct MusicView: View {
                 .padding(.vertical, DS.headerGap)
             }
             .canvas()
+            .miniPlayerClearance()
             .pageTitle("Music")
             .musicDestinations()
+            .onAppear { visits += 1 }
             .task { await model.loadMusic() }
             .refreshable {
                 await model.loadMusic(force: true)
@@ -68,10 +72,12 @@ struct MusicView: View {
                     .lockupButton()
                 }
                 ForEach(Array(songs.enumerated()), id: \.element.id) { i, song in
+                    let current = model.audio.current?.id == song.id
                     Button {
-                        if let api = model.api { model.audio.play(songs, from: i, api: api) }
+                        if let api = model.api { model.audio.playOrToggle(songs, from: i, api: api) }
                     } label: {
-                        SquareCard(url: model.cover(song), title: song.title, subtitle: song.artist)
+                        SquareCard(url: model.cover(song), title: song.title, subtitle: song.artist,
+                                   playing: current ? model.audio.isPlaying : nil)
                     }
                     .lockupButton()
                     .trackActions(song)
@@ -178,6 +184,11 @@ struct ArtistView: View {
                         HStack(spacing: DS.gutter / 2) {
                             PlayShuffleButtons(tracks: artist.tracks).frame(maxWidth: buttonsWidth)
                             FavoriteButton(favorite: artist.favorite).dsButton(.icon)
+                            #if os(tvOS)
+                            if model.audio.current != nil {
+                                TVNowPlayingButton()
+                            }
+                            #endif
                         }
                     }
                 }
@@ -187,6 +198,8 @@ struct ArtistView: View {
             }
             .padding(.vertical, DS.headerGap)
         }
+        .miniPlayerClearance()
+        .hidesTabBarOnTV()
         .background { AlbumBackdrop(url: model.image(artist.albums[0].cover), title: artist.name) }
         #if os(iOS)
         .navigationTitle(artist.name)
@@ -231,32 +244,43 @@ struct AlbumView: View {
 
     var body: some View {
         // Not a List: a row holding the artist link would take focus as one cell on TV, hiding Play.
-        ScrollView {
-            #if os(tvOS)
-            HStack(alignment: .top, spacing: 80) {
-                VStack(alignment: .leading, spacing: 18) {
-                    cover.frame(width: 560)
-                    titleBlock
-                    HStack(spacing: DS.gutter / 2) {
-                        PlayShuffleButtons(tracks: album.tracks)
-                        FavoriteButton(favorite: album.favorite).dsButton(.icon)
-                    }
-                    .padding(.top, 8)
+        #if os(tvOS)
+        HStack(alignment: .top, spacing: 80) {
+            VStack(alignment: .leading, spacing: 18) {
+                cover.frame(width: 460)
+                titleBlock
+                HStack(spacing: DS.gutter / 2) {
+                    PlayShuffleButtons(tracks: album.tracks)
+                    FavoriteButton(favorite: album.favorite).dsButton(.icon)
                 }
-                .frame(width: 560)
-                .tvFocusSection()
+                .padding(.top, 8)
+                if model.audio.current != nil {
+                    TVNowPlayingButton()
+                        .padding(.top, 4)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(width: 560, alignment: .leading)
+            .padding(.top, 40)
+            .tvFocusSection()
+            ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     tracks
                     VStack(alignment: .leading, spacing: 4) { details }
                         .font(DS.Font.cardSubtitle).foregroundStyle(DS.Color.tertiary)
                         .padding(.top, 30).padding(.leading, 24)
                 }
-                .tvFocusSection()
+                .padding(.vertical, 40)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .pageMargins()
-            .padding(.vertical, 40)
-            #else
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .tvFocusSection()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .pageMargins()
+        .hidesTabBarOnTV()
+        .background { AlbumBackdrop(url: model.image(album.cover), title: album.title) }
+        #else
+        ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 VStack(spacing: 10) {
                     cover.frame(maxWidth: 260).padding(.bottom, 6)
@@ -275,10 +299,9 @@ struct AlbumView: View {
                     .padding(.top, 20)
             }
             .padding()
-            #endif
         }
+        .miniPlayerClearance()
         .background { AlbumBackdrop(url: model.image(album.cover), title: album.title) }
-        #if os(iOS)
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -317,20 +340,22 @@ struct AlbumView: View {
     }
 
     private func row(_ track: Item) -> some View {
-        let playing = model.audio.current?.id == track.id
+        let current = model.audio.current?.id == track.id
         let i = album.tracks.firstIndex(of: track) ?? 0
         return Button {
-            if let api = model.api { model.audio.play(album.tracks, from: i, api: api) }
+            if let api = model.api { model.audio.playOrToggle(album.tracks, from: i, api: api) }
         } label: {
             HStack(spacing: 16) {
                 Group {
-                    if playing { Image(systemName: "speaker.wave.2.fill").foregroundStyle(DS.Color.accent) }
+                    if current { TrackPlayingIndicator(isPlaying: model.audio.isPlaying) }
                     else { Text(track.track.map(String.init) ?? "").opacity(0.5) }
                 }
                 .frame(width: trackNumberWidth, alignment: .trailing)
                 .monospacedDigit()
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title).fontWeight(playing ? .bold : .regular)
+                    Text(track.title)
+                        .fontWeight(current ? .bold : .regular)
+                        .foregroundStyle(current ? AnyShapeStyle(DS.Color.accent) : AnyShapeStyle(.primary))
                     if let artist = track.artist, artist != album.artist {
                         Text(artist).font(DS.Font.cardSubtitle).opacity(0.6)
                     }
@@ -348,6 +373,7 @@ struct AlbumView: View {
             #endif
         }
         .buttonStyle(RowButtonStyle())
+        .accessibilityValue(current ? (model.audio.isPlaying ? "Playing" : "Paused") : "")
         .trackActions(track)
     }
 
@@ -432,6 +458,26 @@ struct NowPlayingCard: View {
 }
 
 #if os(tvOS)
+/// Compact quick-access button on Album/Artist pages to jump straight to Now Playing.
+struct TVNowPlayingButton: View {
+    @Environment(AppModel.self) private var model
+    @State private var expanded = false
+
+    var body: some View {
+        if let track = model.audio.current {
+            Button { expanded = true } label: {
+                HStack(spacing: 14) {
+                    TrackPlayingIndicator(isPlaying: model.audio.isPlaying)
+                    Text(track.title).lineLimit(1)
+                }
+            }
+            .dsButton(.secondary)
+            .accessibilityLabel("Now Playing: \(track.title)")
+            .fullScreenCover(isPresented: $expanded) { TVNowPlayingView() }
+        }
+    }
+}
+
 /// Atop Music on TV: the current track over its blurred cover. Opens Now Playing full screen.
 struct NowPlayingBanner: View {
     @Environment(AppModel.self) private var model
@@ -523,6 +569,12 @@ struct TVNowPlayingView: View {
                             }
                             .dsButton(.icon)
                             .accessibilityLabel("Shuffle")
+                            Button { audio.cycleRepeatMode() } label: {
+                                Image(systemName: audio.repeatMode.symbol)
+                                    .foregroundStyle(audio.repeatMode != .off ? AnyShapeStyle(DS.Color.accent) : AnyShapeStyle(.primary))
+                            }
+                            .dsButton(.icon)
+                            .accessibilityLabel(audio.repeatMode.label)
                             FavoriteButton(favorite: track.favorite, item: track).dsButton(.icon)
                         }
                         .font(.title2)
@@ -583,23 +635,37 @@ struct NowPlayingView: View {
                                 }
                                 .font(.caption.monospacedDigit()).foregroundStyle(DS.Color.secondary)
                             }
-                            HStack(spacing: 44) {
+                            HStack(spacing: 32) {
                                 Button { audio.toggleShuffle() } label: {
                                     Image(systemName: "shuffle").foregroundStyle(audio.shuffled ? AnyShapeStyle(DS.Color.accent) : AnyShapeStyle(DS.Color.secondary))
                                 }
+                                .accessibilityLabel("Shuffle")
                                 Button { audio.previous() } label: { Image(systemName: "backward.fill") }
+                                    .accessibilityLabel("Previous")
                                 Button { audio.toggle() } label: { Image(systemName: audio.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 64)) }
                                     .accessibilityLabel(audio.isPlaying ? "Pause" : "Play")
                                 Button { audio.next() } label: { Image(systemName: "forward.fill") }
-                                FavoriteButton(favorite: track.favorite, item: track)
+                                    .accessibilityLabel("Next")
+                                Button { audio.cycleRepeatMode() } label: {
+                                    Image(systemName: audio.repeatMode.symbol)
+                                        .foregroundStyle(audio.repeatMode != .off ? AnyShapeStyle(DS.Color.accent) : AnyShapeStyle(DS.Color.secondary))
+                                }
+                                .accessibilityLabel(audio.repeatMode.label)
                             }
                             .font(.title2)
                             .foregroundStyle(.white)
                             .buttonStyle(.plain)
-                            AirPlayButton()
-                                .frame(width: 44, height: 44)
-                                .background(Circle().fill(Color.white.opacity(0.16)))
-                                .padding(.top, 2)
+                            HStack(spacing: 24) {
+                                FavoriteButton(favorite: track.favorite, item: track)
+                                    .font(.title3)
+                                    .frame(width: 44, height: 44)
+                                    .background(Circle().fill(Color.white.opacity(0.16)))
+                                    .buttonStyle(.plain)
+                                AirPlayButton()
+                                    .frame(width: 44, height: 44)
+                                    .background(Circle().fill(Color.white.opacity(0.16)))
+                            }
+                            .padding(.top, 2)
                         }
                         .frame(maxWidth: .infinity)
                         .listRowBackground(Color.clear)

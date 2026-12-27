@@ -379,6 +379,7 @@ struct ManageViewersView: View {
             }
         }
         .navigationTitle("Viewers")
+        .hidesTabBarOnTV()
         #if !os(tvOS)
         .toolbar {
             Button { adding = true } label: { Label("Add Viewer", systemImage: "plus") }

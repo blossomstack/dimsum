@@ -23,6 +23,10 @@ final class AppModel {
     var viewer: Viewer?
     /// A video is on screen; its player handles the remote's Play/Pause.
     var watching = false
+    /// Number of pushed tvOS product pages currently hiding the pinned top nav bar.
+    var tvNavHiddenCount = 0
+    /// Bumped when focus moves down from the pinned tvOS nav bar onto Home.
+    var homeFocusTrigger = 0
 
     var api: API? {
         server.map { base in
@@ -41,6 +45,7 @@ final class AppModel {
         favorites.reset()
         resetVideos()
         libraries = []
+        tvNavHiddenCount = 0
         audio.stop()
     }
 
@@ -59,6 +64,7 @@ final class AppModel {
         music = nil
         favorites.reset()
         resetVideos()
+        tvNavHiddenCount = 0
         audio.stop()
     }
 

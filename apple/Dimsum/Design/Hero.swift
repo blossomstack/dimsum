@@ -14,6 +14,7 @@ struct HeroHeader<Actions: View>: View {
     var badges: [String] = []
     var progress: (value: Double, label: String)? = nil
     var height: CGFloat = DS.heroHeight
+    var focusScope: Namespace.ID? = nil
     @ViewBuilder var actions: Actions
 
     var body: some View {
@@ -44,6 +45,7 @@ struct HeroHeader<Actions: View>: View {
                 HStack(spacing: buttonSpacing) { actions }
                     .padding(.top, spacing)
                     .tvFocusSection()
+                    .modifier(OptionalFocusScope(ns: focusScope))
             }
             .frame(maxWidth: textWidth, alignment: .leading)
             .pageMargins()
@@ -64,4 +66,16 @@ struct HeroHeader<Actions: View>: View {
     private let progressWidth: CGFloat = 120
     private let bottomPadding: CGFloat = 16
     #endif
+}
+
+private struct OptionalFocusScope: ViewModifier {
+    let ns: Namespace.ID?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(tvOS)
+        if let ns { content.focusScope(ns) } else { content }
+        #else
+        content
+        #endif
+    }
 }
