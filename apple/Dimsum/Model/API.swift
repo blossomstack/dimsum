@@ -17,8 +17,16 @@ struct Item: Decodable, Identifiable, Hashable {
     let show: String?
     let season: Int?
     let episode: Int?
+    /// The track's own artist, features included.
     let artist: String?
     let album: String?
+    /// Who the album is by; "Various Artists" for compilations.
+    let albumArtist: String?
+    /// YYYY, YYYY-MM or YYYY-MM-DD.
+    let releaseDate: String?
+    let genre: String?
+    let label: String?
+    let quality: Quality?
     let disc: Int?
     let track: Int?
     let duration: Double
@@ -28,6 +36,7 @@ struct Item: Decodable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, library, kind, title, year, show, season, episode, artist, album, disc, track, duration, position, watched
+        case albumArtist = "album_artist", releaseDate = "release_date", genre, label, quality
     }
 
     init(from decoder: Decoder) throws {
@@ -42,11 +51,49 @@ struct Item: Decodable, Identifiable, Hashable {
         episode = try c.decodeIfPresent(Int.self, forKey: .episode)
         artist = try c.decodeIfPresent(String.self, forKey: .artist)
         album = try c.decodeIfPresent(String.self, forKey: .album)
+        albumArtist = try c.decodeIfPresent(String.self, forKey: .albumArtist)
+        releaseDate = try c.decodeIfPresent(String.self, forKey: .releaseDate)
+        genre = try c.decodeIfPresent(String.self, forKey: .genre)
+        label = try c.decodeIfPresent(String.self, forKey: .label)
+        quality = try? c.decodeIfPresent(Quality.self, forKey: .quality)
         disc = try c.decodeIfPresent(Int.self, forKey: .disc)
         track = try c.decodeIfPresent(Int.self, forKey: .track)
         duration = try c.decode(Double.self, forKey: .duration)
         position = try c.decodeIfPresent(Double.self, forKey: .position) ?? 0
         watched = try c.decodeIfPresent(Bool.self, forKey: .watched) ?? false
+    }
+}
+
+/// How a track or album is encoded.
+struct Quality: Decodable, Hashable {
+    let codec: String
+    let lossless: Bool
+    let sampleRate: Int?
+    let bitDepth: Int?
+    /// Bits per second.
+    let bitrate: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case codec, lossless, sampleRate = "sample_rate", bitDepth = "bit_depth", bitrate
+    }
+}
+
+/// An album as the server groups it: on album artist and title.
+struct AlbumInfo: Decodable {
+    let album: String
+    let albumArtist: String?
+    /// The item whose picture is the cover.
+    let cover: Int
+    let year: Int?
+    let releaseDate: String?
+    let genre: String?
+    let label: String?
+    let quality: Quality?
+    let trackIds: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case album, albumArtist = "album_artist", cover, year, releaseDate = "release_date", genre, label, quality,
+             trackIds = "track_ids"
     }
 }
 
@@ -228,7 +275,16 @@ struct API {
     }
 
     func image(_ item: Item) -> URL {
-        signed("/api/items/\(item.id)/image")
+        image(item.id)
+    }
+
+    func image(_ id: Int) -> URL {
+        signed("/api/items/\(id)/image")
+    }
+
+    /// Albums in the folders this viewer sees, put together by the server.
+    func albums() async throws -> [AlbumInfo] {
+        try await get("/api/albums")
     }
 
     @discardableResult
@@ -292,7 +348,7 @@ extension Item {
     var context: String? {
         switch kind {
         case "episode": [show, subtitle].compactMap { $0 }.joined(separator: " · ")
-        case "track": [artist, album].compactMap { $0 }.joined(separator: " · ")
+        case "track": [artist, album, year.map(String.init)].compactMap { $0 }.joined(separator: " · ")
         default: year.map(String.init)
         }
     }
@@ -304,10 +360,53 @@ extension Item {
         position > 0 && duration > 0 ? min(position / duration, 1) : nil
     }
 
+    /// A release date as the tags give it: YYYY, YYYY-MM or YYYY-MM-DD.
+    static func date(_ text: String) -> Date? {
+        let parts = text.split(separator: "-").compactMap { Int($0) }
+        guard let year = parts.first else { return nil }
+        let c = DateComponents(year: year, month: parts.count > 1 ? parts[1] : 1, day: parts.count > 2 ? parts[2] : 1)
+        return Calendar(identifier: .gregorian).date(from: c)
+    }
+
+    /// "12 March 2021", "September 2015" or "2018": only as precise as the tags.
+    static func releaseText(_ text: String) -> String {
+        guard let date = date(text) else { return text }
+        let style: Date.FormatStyle = switch text.split(separator: "-").count {
+        case 1: .dateTime.year()
+        case 2: .dateTime.year().month(.wide)
+        default: .dateTime.year().month(.wide).day()
+        }
+        return date.formatted(style)
+    }
+
+    /// "1 hr 5 min" or "48 min", for album lengths.
+    static func length(_ seconds: Double) -> String {
+        let minutes = max(Int((seconds / 60).rounded()), 1)
+        return minutes >= 60 ? "\(minutes / 60) hr \(minutes % 60) min" : "\(minutes) min"
+    }
+
     static func clock(_ seconds: Double) -> String {
         let total = Int(seconds.rounded())
         let (h, m, s) = (total / 3600, total / 60 % 60, total % 60)
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+}
+
+extension Quality {
+    /// "Hi-Res" past CD quality, "Lossless" at it, nil for lossy codecs.
+    var tier: String? {
+        guard lossless else { return nil }
+        return (bitDepth ?? 16) > 16 || (sampleRate ?? 44100) > 48000 ? "Hi-Res" : "Lossless"
+    }
+
+    /// "24-bit/96 kHz" for lossless, "AAC 256 kbps" for lossy.
+    var detail: String {
+        let khz = sampleRate.map { ($0 % 1000 == 0 ? String($0 / 1000) : String(format: "%.1f", Double($0) / 1000)) + " kHz" }
+        if lossless {
+            return [bitDepth.map { "\($0)-bit" }, khz].compactMap { $0 }.joined(separator: "/")
+        }
+        let name = codec == "mixed" ? "Mixed" : codec.uppercased()
+        return [name, bitrate.map { "\($0 / 1000) kbps" }].compactMap { $0 }.joined(separator: " ")
     }
 }
 
