@@ -17,7 +17,7 @@ use crate::albums;
 use crate::art;
 use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
-use crate::db::{Db, Item};
+use crate::db::{Db, Favorite, Item};
 use crate::hls::{self, Hls};
 use crate::playback::{self, Plan, VideoMode};
 use crate::probe;
@@ -57,6 +57,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/items/{id}/subtitles/{sub}", get(subtitle))
         .route("/api/continue", get(continue_watching))
         .route("/api/search", get(search))
+        .route("/api/favorites", get(favorites).put(add_favorite).delete(remove_favorite))
         .route("/api/hls/{session}/{file}", get(hls_file))
         .with_state(app)
 }
@@ -306,10 +307,16 @@ async fn libraries(access: Access, State(app): Shared) -> Result<Json<Vec<Librar
     Ok(Json(out))
 }
 
-async fn library_items(access: Access, State(app): Shared, Path(name): Path<String>) -> Result<Json<Vec<Item>>> {
-    if !access.sees_library(&name) {
+/// A registered folder this viewer sees; otherwise it doesn't exist for them.
+fn seen_library(access: &Access, name: &str) -> Result<()> {
+    if !access.sees_library(name) {
         return Err(not_found("library"));
     }
+    Ok(())
+}
+
+async fn library_items(access: Access, State(app): Shared, Path(name): Path<String>) -> Result<Json<Vec<Item>>> {
+    seen_library(&access, &name)?;
     Ok(Json(app.db.items(access.viewer, &name)?))
 }
 
@@ -321,16 +328,138 @@ struct AlbumsIn {
 
 /// Albums in the folders this viewer sees.
 async fn albums(access: Access, State(app): Shared, Query(q): Query<AlbumsIn>) -> Result<Json<Vec<albums::Album>>> {
-    if let Some(name) = &q.library
-        && (!app.config.libraries.iter().any(|l| &l.name == name) || !access.sees_library(name))
-    {
-        return Err(not_found("library"));
+    if let Some(name) = &q.library {
+        seen_library(&access, name)?;
     }
     let mut tracks = Vec::new();
     for lib in app.config.libraries.iter().filter(|l| access.sees_library(&l.name) && q.library.as_ref().is_none_or(|n| n == &l.name)) {
         tracks.extend(app.db.items(access.viewer, &lib.name)?.into_iter().filter(|it| it.kind == "track" && access.sees(it)));
     }
-    Ok(Json(albums::group(tracks)))
+    let favs = app.db.favorites(access.viewer)?;
+    let mut out = albums::group(tracks);
+    for a in &mut out {
+        a.favorite = favs.iter().any(|f| album_matches(f, a));
+    }
+    Ok(Json(out))
+}
+
+fn album_matches(fav: &Favorite, a: &albums::Album) -> bool {
+    matches!(fav, Favorite::Album { library, album_artist, album } if a.is(library.as_deref(), album_artist.as_deref(), album))
+}
+
+#[derive(Serialize, Default)]
+struct FavoritesOut {
+    movies: Vec<Item>,
+    episodes: Vec<Item>,
+    tracks: Vec<Item>,
+    shows: Vec<ShowOut>,
+    albums: Vec<albums::Album>,
+    artists: Vec<ArtistOut>,
+}
+
+#[derive(Serialize)]
+struct ShowOut {
+    library: String,
+    name: String,
+    episodes: usize,
+    /// The first episode, for `/image`.
+    cover: i64,
+}
+
+#[derive(Serialize)]
+struct ArtistOut {
+    name: String,
+    /// Albums by them (as album artist).
+    albums: usize,
+    /// Tracks by them, featured or as album artist.
+    tracks: usize,
+    /// An item id for `/image`.
+    cover: i64,
+}
+
+/// The viewer's favorites, newest first in each group. Only what's in the
+/// folders they see shows; the rest is kept for when a folder comes back.
+async fn favorites(access: Access, State(app): Shared) -> Result<Json<FavoritesOut>> {
+    let mut items = Vec::new();
+    for lib in app.config.libraries.iter().filter(|l| access.sees_library(&l.name)) {
+        items.extend(app.db.items(access.viewer, &lib.name)?);
+    }
+    let all_albums = albums::group(items.iter().filter(|it| it.kind == "track").cloned());
+    let mut out = FavoritesOut::default();
+    for fav in app.db.favorites(access.viewer)? {
+        match &fav {
+            Favorite::Item { id } => {
+                let Some(it) = items.iter().find(|it| it.id == *id) else { continue };
+                match it.kind.as_str() {
+                    "movie" => out.movies.push(it.clone()),
+                    "episode" => out.episodes.push(it.clone()),
+                    _ => out.tracks.push(it.clone()),
+                }
+            }
+            Favorite::Show { library, name } => {
+                let eps: Vec<&Item> = items
+                    .iter()
+                    .filter(|it| it.kind == "episode" && &it.library == library && it.show.as_deref().is_some_and(|s| albums::same(s, name)))
+                    .collect();
+                if let Some(first) = eps.first() {
+                    let name = first.show.clone().unwrap_or_default();
+                    out.shows.push(ShowOut { library: library.clone(), name, episodes: eps.len(), cover: first.id });
+                }
+            }
+            Favorite::Album { .. } => {
+                for a in all_albums.iter().filter(|a| album_matches(&fav, a)) {
+                    if !out.albums.iter().any(|o| o.library == a.library && album_matches(&fav, o)) {
+                        out.albums.push(albums::Album { favorite: true, ..a.clone() });
+                    }
+                }
+            }
+            Favorite::Artist { name } => {
+                let by = |o: &Option<String>| o.as_deref().is_some_and(|a| albums::same(a, name));
+                let theirs: Vec<&albums::Album> = all_albums.iter().filter(|a| by(&a.album_artist)).collect();
+                let tracks: Vec<&Item> = items.iter().filter(|it| it.kind == "track" && (by(&it.album_artist) || by(&it.artist))).collect();
+                if let Some(first) = tracks.first() {
+                    let cover = theirs.first().map_or(first.id, |a| a.cover);
+                    out.artists.push(ArtistOut { name: name.clone(), albums: theirs.len(), tracks: tracks.len(), cover });
+                }
+            }
+        }
+    }
+    Ok(Json(out))
+}
+
+fn named(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(bad_request("a favorite needs a name"));
+    }
+    Ok(())
+}
+
+/// `{type: item, id}`, `{type: show, library, name}`, `{type: album, library?, album_artist?, album}`
+/// or `{type: artist, name}`.
+async fn add_favorite(access: Access, State(app): Shared, Json(fav): Json<Favorite>) -> Result<StatusCode> {
+    match &fav {
+        Favorite::Item { id } => {
+            load(&app, &access, *id)?;
+        }
+        Favorite::Show { library, name } => {
+            seen_library(&access, library)?;
+            named(name)?;
+        }
+        Favorite::Album { library, album, .. } => {
+            if let Some(l) = library {
+                seen_library(&access, l)?;
+            }
+            named(album)?;
+        }
+        Favorite::Artist { name } => named(name)?,
+    }
+    app.db.add_favorite(access.viewer, &fav)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_favorite(access: Access, State(app): Shared, Json(fav): Json<Favorite>) -> Result<StatusCode> {
+    app.db.remove_favorite(access.viewer, &fav)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The item, if this viewer may see it; otherwise it doesn't exist for them.
@@ -749,6 +878,9 @@ mod tests {
         let ghost = s.app.db.items(0, "Old").unwrap()[0].id;
         let old_id = s.app.db.create_viewer("Old", None, false, &["Old".into(), "Kids".into()]).unwrap();
         s.app.db.set_progress(old_id, ghost, 300.0, 1000.0).unwrap();
+        s.app.db.add_favorite(old_id, &Favorite::Item { id: ghost }).unwrap();
+        s.app.db.add_favorite(old_id, &Favorite::Show { library: "Old".into(), name: "Ghosts".into() }).unwrap();
+        s.app.db.add_favorite(old_id, &Favorite::Artist { name: "Band".into() }).unwrap();
         let (_, signed) = s.call("POST", "/api/login", None, json!({"viewer": old_id})).await;
         let old_token = signed["token"].as_str().unwrap().to_string();
 
@@ -759,6 +891,9 @@ mod tests {
             }
             assert!(titles(&s.call("GET", "/api/search?q=ghost", t, null.clone()).await.1).is_empty());
             assert!(!titles(&s.call("GET", "/api/continue", t, null.clone()).await.1).contains(&"Ghost"));
+            assert!(titles(&s.call("GET", "/api/favorites", t, null.clone()).await.1["movies"]).is_empty());
+            assert_eq!(s.call("PUT", "/api/favorites", t, json!({"type": "item", "id": ghost})).await.0, StatusCode::NOT_FOUND);
+            assert_eq!(s.call("PUT", "/api/favorites", t, json!({"type": "show", "library": "Old", "name": "Ghosts"})).await.0, StatusCode::NOT_FOUND);
             let (_, libs) = s.call("GET", "/api/libraries", t, null.clone()).await;
             assert!(libs.as_array().unwrap().iter().all(|l| l["name"] != "Old"), "{libs}");
         }
@@ -767,6 +902,7 @@ mod tests {
         s.app.db.forget_unregistered(&["Kids".into(), "Adults".into()]).unwrap();
         assert!(s.app.db.item(old_id, ghost).unwrap().is_none());
         assert_eq!(s.app.db.viewer(old_id).unwrap().unwrap().libraries, ["Kids"]);
+        assert_eq!(s.app.db.favorites(old_id).unwrap(), [Favorite::Artist { name: "Band".into() }], "names not tied to a folder stay");
         assert_eq!(titles(&json!(s.app.db.items(0, "Kids").unwrap())), ["Cartoon", "Song"], "registered folders are kept");
     }
 
@@ -826,7 +962,7 @@ mod tests {
         assert_eq!(albums, json!([{
             "library": "Kids", "album": "Sleepy", "album_artist": "Band", "cover": s.id("Hush"), "year": 2020,
             "release_date": "2020-02-29", "genre": "Folk", "label": "Indie", "tracks": 2, "duration": 400.0,
-            "quality": null, "track_ids": [s.id("Hush"), lullaby],
+            "quality": null, "track_ids": [s.id("Hush"), lullaby], "favorite": false,
         }]));
         assert_eq!(s.call("GET", "/api/albums?library=Adults", k, null.clone()).await.0, StatusCode::NOT_FOUND);
         assert_eq!(s.call("GET", "/api/albums?library=Kids", k, null.clone()).await.1, albums);
@@ -841,6 +977,100 @@ mod tests {
     fn m4a_is_served_as_audio_mp4() {
         assert_eq!(content_type(std::path::Path::new("/m/Song.M4A")), Some("audio/mp4"));
         assert_eq!(content_type(std::path::Path::new("/m/Song.flac")), None);
+    }
+
+    #[tokio::test]
+    async fn favorites_are_per_viewer_and_scoped_to_their_folders() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        for (lib, file, title, kind, show, album) in [
+            ("Kids", "Bluey.S01E01.mkv", "Magic Xylophone", "episode", Some("Bluey"), None),
+            ("Kids", "Bluey.S01E02.mkv", "Hospital", "episode", Some("Bluey"), None),
+            ("Kids", "Lullaby.flac", "Lullaby", "track", None, Some("Sleepy")),
+            ("Adults", "Blues.flac", "Blues", "track", None, Some("Late")),
+        ] {
+            let path = s._dir.path().join(lib).join(file).to_string_lossy().into_owned();
+            s.app.db.upsert(&Item {
+                library: lib.into(), kind: kind.into(), path, title: title.into(), duration: 100.0, show: show.map(Into::into),
+                season: show.map(|_| 1), episode: show.map(|_| if title == "Hospital" { 2 } else { 1 }),
+                album: album.map(Into::into), album_artist: album.map(|_| "Band".into()), artist: album.map(|_| "Band".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let (_, owner) = s.call("POST", "/api/setup", None, json!({"name": "Mum", "password": "123456"})).await;
+        let owner_token = owner["token"].as_str().unwrap().to_string();
+        let o = Some(owner_token.as_str());
+        let (_, kid) = s.call("POST", "/api/viewers", o, json!({"name": "Kid", "libraries": ["Kids", "Adults"]})).await;
+        let kid_id = kid["id"].as_i64().unwrap();
+        let (_, signed) = s.call("POST", "/api/login", None, json!({"viewer": kid_id})).await;
+        let kid_token = signed["token"].as_str().unwrap().to_string();
+        let k = Some(kid_token.as_str());
+
+        let (cartoon, song, blues) = (s.id("Cartoon"), s.id("Song"), s.id("Blues"));
+        for body in [
+            json!({"type": "item", "id": cartoon}),
+            json!({"type": "item", "id": song}),
+            json!({"type": "item", "id": blues}),
+            json!({"type": "show", "library": "Kids", "name": "Bluey"}),
+            json!({"type": "album", "album_artist": "Band", "album": "Late"}),
+            json!({"type": "album", "library": "Kids", "album_artist": "band", "album": "sleepy"}),
+            json!({"type": "artist", "name": "Band"}),
+        ] {
+            assert_eq!(s.call("PUT", "/api/favorites", k, body.clone()).await.0, StatusCode::NO_CONTENT, "{body}");
+        }
+        assert_eq!(s.call("PUT", "/api/favorites", k, json!({"type": "item", "id": song})).await.0, StatusCode::NO_CONTENT, "again is fine");
+        assert_eq!(s.call("PUT", "/api/favorites", k, json!({"type": "item", "id": 9999})).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call("PUT", "/api/favorites", k, json!({"type": "show", "library": "Nope", "name": "X"})).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call("PUT", "/api/favorites", k, json!({"type": "artist", "name": " "})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(s.call("PUT", "/api/favorites", k, json!({"type": "planet", "name": "Mars"})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(s.call("GET", "/api/favorites", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+
+        let (status, favs) = s.call("GET", "/api/favorites", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{favs}");
+        assert_eq!(titles(&favs["movies"]), ["Cartoon"]);
+        assert_eq!(titles(&favs["tracks"]), ["Blues", "Song"], "newest first");
+        assert_eq!(favs["tracks"][0]["favorite"], true);
+        assert_eq!(favs["shows"], json!([{"library": "Kids", "name": "Bluey", "episodes": 2, "cover": s.id("Magic Xylophone")}]));
+        let albums: Vec<_> = favs["albums"].as_array().unwrap().iter().map(|a| (a["album"].as_str().unwrap(), a["favorite"].as_bool().unwrap())).collect();
+        assert_eq!(albums, [("Sleepy", true), ("Late", true)]);
+        assert_eq!(favs["artists"], json!([{"name": "Band", "albums": 2, "tracks": 2, "cover": s.id("Blues")}]));
+
+        // The flag shows on items and albums, for this viewer only.
+        assert_eq!(s.call("GET", &format!("/api/items/{song}"), k, null.clone()).await.1["favorite"], true);
+        assert_eq!(s.call("GET", &format!("/api/items/{song}"), o, null.clone()).await.1["favorite"], false);
+        let (_, kid_albums) = s.call("GET", "/api/albums", k, null.clone()).await;
+        assert!(kid_albums.as_array().unwrap().iter().all(|a| a["favorite"] == true));
+        let (_, owner_albums) = s.call("GET", "/api/albums", o, null.clone()).await;
+        assert!(owner_albums.as_array().unwrap().iter().all(|a| a["favorite"] == false));
+        let (_, owner_favs) = s.call("GET", "/api/favorites", o, null.clone()).await;
+        assert_eq!(owner_favs, json!({"movies": [], "episodes": [], "tracks": [], "shows": [], "albums": [], "artists": []}));
+
+        // Unticking a folder hides its favorites; ticking it again brings them back.
+        s.call("PUT", &format!("/api/viewers/{kid_id}"), o, json!({"name": "Kid", "libraries": ["Kids"]})).await;
+        let (_, favs) = s.call("GET", "/api/favorites", k, null.clone()).await;
+        assert_eq!(titles(&favs["tracks"]), ["Song"]);
+        assert_eq!(favs["albums"].as_array().unwrap().len(), 1);
+        assert_eq!(favs["artists"][0]["tracks"], 1);
+        s.call("PUT", &format!("/api/viewers/{kid_id}"), o, json!({"name": "Kid", "libraries": ["Adults"]})).await;
+        let (_, favs) = s.call("GET", "/api/favorites", k, null.clone()).await;
+        assert_eq!((titles(&favs["movies"]), titles(&favs["tracks"])), (vec![], vec!["Blues"]));
+        assert_eq!(favs["shows"], json!([]));
+        s.call("PUT", &format!("/api/viewers/{kid_id}"), o, json!({"name": "Kid", "libraries": ["Kids", "Adults"]})).await;
+        assert_eq!(titles(&s.call("GET", "/api/favorites", k, null.clone()).await.1["tracks"]), ["Blues", "Song"]);
+
+        // Removing takes the same body.
+        for body in [json!({"type": "item", "id": blues}), json!({"type": "album", "album_artist": "BAND", "album": "late"}), json!({"type": "show", "library": "Kids", "name": "Bluey"})] {
+            assert_eq!(s.call("DELETE", "/api/favorites", k, body).await.0, StatusCode::NO_CONTENT);
+        }
+        let (_, favs) = s.call("GET", "/api/favorites", k, null.clone()).await;
+        assert_eq!(titles(&favs["tracks"]), ["Song"]);
+        assert_eq!(favs["albums"].as_array().unwrap().iter().map(|a| a["album"].as_str().unwrap()).collect::<Vec<_>>(), ["Sleepy"]);
+        assert_eq!(favs["shows"], json!([]));
+
+        // Removing the viewer removes their favorites.
+        s.call("DELETE", &format!("/api/viewers/{kid_id}"), o, null.clone()).await;
+        assert!(s.app.db.favorites(kid_id).unwrap().is_empty());
     }
 
     #[tokio::test]

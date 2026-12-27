@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::probe::MediaInfo;
 
@@ -54,6 +54,16 @@ CREATE TABLE IF NOT EXISTS watch (
     watched INTEGER NOT NULL,
     updated INTEGER NOT NULL,    -- unix seconds
     PRIMARY KEY (viewer_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS favorites (
+    viewer_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,                            -- item | show | album | artist
+    item_id INTEGER NOT NULL DEFAULT 0,            -- an item's id; it stays across rescans of the same path
+    library TEXT NOT NULL DEFAULT '',              -- a show's or album's folder; '' for an album in any folder
+    artist TEXT NOT NULL DEFAULT '' COLLATE NOCASE, -- an album's album artist
+    name TEXT NOT NULL DEFAULT '' COLLATE NOCASE,  -- the show, album or artist
+    added INTEGER NOT NULL,                        -- unix seconds
+    PRIMARY KEY (viewer_id, kind, item_id, library, artist, name)
 );
 ";
 
@@ -117,12 +127,50 @@ pub struct Item {
     /// Where playback stopped, in seconds.
     pub position: f64,
     pub watched: bool,
+    /// The viewer marked it a favorite.
+    pub favorite: bool,
 }
 
-const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0), album_artist, release_date, genre, label, composer";
-/// Items with one viewer's progress; ids are integers, so formatting them in is safe.
+/// Something a viewer marks as a favorite. Shows, albums and artists aren't
+/// rows in the catalog, so they're kept by name and survive any rescan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Favorite {
+    /// A film, episode or track.
+    Item { id: i64 },
+    Show { library: String, name: String },
+    /// Without a library, the album in any folder.
+    Album {
+        #[serde(default)]
+        library: Option<String>,
+        #[serde(default)]
+        album_artist: Option<String>,
+        album: String,
+    },
+    Artist { name: String },
+}
+
+impl Favorite {
+    /// (kind, item_id, library, artist, name) as stored.
+    fn key(&self) -> (&str, i64, &str, &str, &str) {
+        match self {
+            Favorite::Item { id } => ("item", *id, "", "", ""),
+            Favorite::Show { library, name } => ("show", 0, library, "", name),
+            Favorite::Album { library, album_artist, album } => {
+                ("album", 0, library.as_deref().unwrap_or(""), album_artist.as_deref().unwrap_or(""), album)
+            }
+            Favorite::Artist { name } => ("artist", 0, "", "", name),
+        }
+    }
+}
+
+const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0), album_artist, release_date, genre, label, composer, f.item_id IS NOT NULL";
+/// Items with one viewer's progress and favorites; ids are integers, so formatting them in is safe.
 fn from(viewer: i64) -> String {
-    format!("items LEFT JOIN watch p ON p.item_id = items.id AND p.viewer_id = {viewer}")
+    format!(
+        "items LEFT JOIN watch p ON p.item_id = items.id AND p.viewer_id = {viewer}
+         LEFT JOIN (SELECT item_id FROM favorites WHERE viewer_id = {viewer} AND kind = 'item') f ON f.item_id = items.id"
+    )
 }
 
 fn row(r: &Row) -> rusqlite::Result<Item> {
@@ -154,6 +202,7 @@ fn row(r: &Row) -> rusqlite::Result<Item> {
         genre: r.get(21)?,
         label: r.get(22)?,
         composer: r.get(23)?,
+        favorite: r.get(24)?,
     })
 }
 
@@ -218,11 +267,12 @@ impl Db {
             st.execute([p])?;
         }
         conn.execute("DELETE FROM watch WHERE item_id NOT IN (SELECT id FROM items)", [])?;
+        conn.execute("DELETE FROM favorites WHERE kind = 'item' AND item_id NOT IN (SELECT id FROM items)", [])?;
         Ok(())
     }
 
-    /// Forgets folders no longer in the config: their items (and progress on
-    /// them), and viewers' grants, so a folder added later under an old name
+    /// Forgets folders no longer in the config: their items (and progress and
+    /// favorites on them), and viewers' grants, so a folder added later under an old name
     /// isn't shown to viewers who were given the old one.
     pub fn forget_unregistered(&self, registered: &[String]) -> Result<()> {
         let mut conn = self.conn();
@@ -234,6 +284,8 @@ impl Db {
         tx.execute_batch(
             "DELETE FROM items WHERE library NOT IN (SELECT name FROM temp.registered);
              DELETE FROM watch WHERE item_id NOT IN (SELECT id FROM items);
+             DELETE FROM favorites WHERE kind = 'item' AND item_id NOT IN (SELECT id FROM items);
+             DELETE FROM favorites WHERE library != '' AND library NOT IN (SELECT name FROM temp.registered);
              DELETE FROM viewer_libraries WHERE library NOT IN (SELECT name FROM temp.registered);
              DROP TABLE temp.registered;",
         )?;
@@ -300,7 +352,7 @@ impl Db {
             from(viewer)
         ))?;
         let recent: Vec<(Item, i64)> = st
-            .query_map([], |r| Ok((row(r)?, r.get(24)?)))?
+            .query_map([], |r| Ok((row(r)?, r.get(25)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let recent = recent.into_iter().filter(|(it, _)| sees(it));
         let mut out = Vec::new();
@@ -415,11 +467,52 @@ impl Db {
     pub fn delete_viewer(&self, id: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for table in ["viewers WHERE id", "viewer_libraries WHERE viewer_id", "sessions WHERE viewer_id", "watch WHERE viewer_id"] {
+        for table in ["viewers WHERE id", "viewer_libraries WHERE viewer_id", "sessions WHERE viewer_id", "watch WHERE viewer_id", "favorites WHERE viewer_id"] {
             tx.execute(&format!("DELETE FROM {table} = ?1"), [id])?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Marks a favorite; marking it again keeps when it was first added.
+    pub fn add_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()> {
+        let (kind, item, library, artist, name) = fav.key();
+        self.conn().execute(
+            "INSERT OR IGNORE INTO favorites (viewer_id, kind, item_id, library, artist, name, added)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
+            params![viewer, kind, item, library, artist, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()> {
+        let (kind, item, library, artist, name) = fav.key();
+        self.conn().execute(
+            "DELETE FROM favorites WHERE viewer_id = ?1 AND kind = ?2 AND item_id = ?3 AND library = ?4 AND artist = ?5 AND name = ?6",
+            params![viewer, kind, item, library, artist, name],
+        )?;
+        Ok(())
+    }
+
+    /// A viewer's favorites, newest first.
+    pub fn favorites(&self, viewer: i64) -> Result<Vec<Favorite>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT kind, item_id, library, artist, name FROM favorites WHERE viewer_id = ?1 ORDER BY added DESC, rowid DESC",
+        )?;
+        let rows = st.query_map([viewer], |r| {
+            let (kind, id, library, artist, name): (String, i64, String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let some = |s: String| Some(s).filter(|s| !s.is_empty());
+            Ok(match kind.as_str() {
+                "item" => Some(Favorite::Item { id }),
+                "show" => Some(Favorite::Show { library, name }),
+                "album" => Some(Favorite::Album { library: some(library), album_artist: some(artist), album: name }),
+                "artist" => Some(Favorite::Artist { name }),
+                _ => None,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.transpose()).collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()> {
@@ -573,6 +666,45 @@ mod tests {
         db.remove_paths(&["/s1e2.mkv".into()]).unwrap();
         let left: i64 = db.conn().query_row("SELECT count(*) FROM watch", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 3, "progress of removed items goes too");
+    }
+
+    #[test]
+    fn favorites_survive_a_rescan_and_go_with_the_file_or_viewer() {
+        let db = Db::memory();
+        let e1 = episode(&db, 1, 1);
+        let e2 = episode(&db, 1, 2);
+        db.add_favorite(1, &Favorite::Item { id: e1 }).unwrap();
+        db.add_favorite(1, &Favorite::Item { id: e2 }).unwrap();
+        db.add_favorite(1, &Favorite::Show { library: "TV".into(), name: "Show".into() }).unwrap();
+        db.add_favorite(1, &Favorite::Album { library: None, album_artist: Some("Band".into()), album: "LP".into() }).unwrap();
+        db.add_favorite(1, &Favorite::Album { library: None, album_artist: Some("band".into()), album: "lp".into() }).unwrap();
+        db.add_favorite(2, &Favorite::Artist { name: "Band".into() }).unwrap();
+        assert!(db.item(1, e1).unwrap().unwrap().favorite);
+        assert!(!db.item(2, e1).unwrap().unwrap().favorite, "per viewer");
+        assert_eq!(db.favorites(1).unwrap(), [
+            Favorite::Album { library: None, album_artist: Some("Band".into()), album: "LP".into() },
+            Favorite::Show { library: "TV".into(), name: "Show".into() },
+            Favorite::Item { id: e2 },
+            Favorite::Item { id: e1 },
+        ], "newest first; names ignore case");
+
+        // A rescan that finds the file changed keeps its id, and so the favorite.
+        episode(&db, 1, 1);
+        assert_eq!(episode(&db, 1, 1), e1);
+        assert!(db.item(1, e1).unwrap().unwrap().favorite);
+
+        // A file that's gone takes its favorite along; names stay.
+        db.remove_paths(&["/s1e2.mkv".into()]).unwrap();
+        assert_eq!(db.favorites(1).unwrap().len(), 3);
+        db.remove_favorite(1, &Favorite::Album { library: None, album_artist: Some("BAND".into()), album: "Lp".into() }).unwrap();
+        assert_eq!(db.favorites(1).unwrap().len(), 2);
+
+        db.create_viewer("A", None, false, &[]).unwrap();
+        let a = db.viewers().unwrap()[0].id;
+        db.add_favorite(a, &Favorite::Item { id: e1 }).unwrap();
+        db.delete_viewer(a).unwrap();
+        assert!(db.favorites(a).unwrap().is_empty());
+        assert_eq!(db.favorites(2).unwrap().len(), 1, "others keep theirs");
     }
 
     #[test]

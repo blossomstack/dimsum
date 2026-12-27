@@ -25,6 +25,8 @@ pub struct Album {
     pub quality: Option<Quality>,
     /// In disc and track order.
     pub track_ids: Vec<i64>,
+    /// The viewer marked it a favorite.
+    pub favorite: bool,
 }
 
 /// Albums of the given tracks (other items are ignored), sorted by artist, year, title.
@@ -73,6 +75,21 @@ fn summarize(tracks: Vec<Item>) -> Album {
         duration: tracks.iter().map(|t| t.duration).sum(),
         quality,
         track_ids: tracks.iter().map(|t| t.id).collect(),
+        favorite: false,
+    }
+}
+
+/// Names compare as albums group: ignoring case.
+pub fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+impl Album {
+    /// Whether an album favorite (library, album artist, album) names this album.
+    pub fn is(&self, library: Option<&str>, album_artist: Option<&str>, album: &str) -> bool {
+        library.is_none_or(|l| l == self.library)
+            && same(album_artist.unwrap_or(""), self.album_artist.as_deref().unwrap_or(""))
+            && same(album, &self.album)
     }
 }
 
