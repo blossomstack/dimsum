@@ -18,8 +18,9 @@ use crate::art;
 use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
 use crate::covers::Covers;
-use crate::db::{Db, Favorite, Item, Recent, Sort};
+use crate::db::{Db, Favorite, IptvGroup, IptvNext, IptvNow, IptvSource, Item, Recent, Sort};
 use crate::hls::{self, Hls};
+use crate::iptv::{self, Iptv};
 use crate::playback::{self, Plan, VideoMode};
 use crate::probe;
 use crate::subs;
@@ -29,6 +30,7 @@ pub struct App {
     pub db: Db,
     pub hls: Hls,
     pub covers: Covers,
+    pub iptv: Arc<Iptv>,
     pub thumbs: art::Thumbs,
     pub scanning: tokio::sync::Mutex<()>,
     pub throttle: Throttle,
@@ -63,6 +65,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/recent", get(recent))
         .route("/api/search", get(search))
         .route("/api/favorites", get(favorites).put(add_favorite).delete(remove_favorite))
+        .route("/api/iptv/sources", get(iptv_sources).post(create_iptv_source))
+        .route("/api/iptv/sources/{id}", put(update_iptv_source).delete(delete_iptv_source))
+        .route("/api/iptv/sources/{id}/refresh", post(refresh_iptv_source))
+        .route("/api/iptv/groups", get(iptv_groups))
+        .route("/api/iptv/channels", get(iptv_channels))
+        .route("/api/iptv/channels/{id}/favorite", put(add_iptv_favorite).delete(remove_iptv_favorite))
+        .route("/api/iptv/channels/{id}/play", get(iptv_play))
         .route("/api/hls/{session}/{file}", get(hls_file))
         .with_state(app)
 }
@@ -732,6 +741,26 @@ fn cache_dir(app: &App, name: &str) -> Result<PathBuf> {
 }
 
 async fn hls_file(access: Access, State(app): Shared, Path((session, name)): Path<(String, String)>, req: Request) -> Result<Response> {
+    if session.starts_with("live-") {
+        let s = app.hls.get_live(&session).ok_or_else(|| not_found("session"))?;
+        let q = access.query();
+        if name == "index.m3u8" {
+            let body = app.hls.live_playlist(&s, &q).await?;
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                body,
+            )
+                .into_response());
+        }
+        let seg = app.hls.live_segment(&s, &name).ok_or_else(|| not_found("segment"))?;
+        let mut res = ServeFile::new(seg).oneshot(req).await?.map(Body::new);
+        res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("video/mp2t"));
+        return Ok(res);
+    }
+
     // Session ids start with the item id; sessions are shared, so check this viewer's access.
     let item_id: i64 = session.split('-').next().and_then(|n| n.parse().ok()).ok_or_else(|| not_found("session"))?;
     load(&app, &access, item_id)?;
@@ -750,6 +779,219 @@ async fn hls_file(access: Access, State(app): Shared, Path((session, name)): Pat
             serve(app.hls.file(&s, Some(n)).await?, req).await
         }
     }
+}
+
+// ---- IPTV ----
+
+fn valid_iptv_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(bad_request("a source name needs 1 to 80 characters"));
+    }
+    Ok(name.to_string())
+}
+
+fn valid_iptv_url(url: &str) -> Result<String> {
+    iptv::validate_http_url(url).map_err(|e| bad_request(&e.to_string()))
+}
+
+fn valid_iptv_refresh(secs: i64) -> Result<i64> {
+    if secs < iptv::MIN_REFRESH_SECS {
+        return Err(bad_request("refresh_secs must be at least 60"));
+    }
+    Ok(secs)
+}
+
+#[derive(Deserialize)]
+struct IptvSourceCreateIn {
+    name: String,
+    url: String,
+    epg_url: Option<String>,
+    refresh_secs: Option<i64>,
+}
+
+/// Deserialize a tri-state JSON field: absent -> `None`, `null` -> `Some(None)`, value -> `Some(Some(v))`.
+fn deserialize_opt_opt<'de, D>(deserializer: D) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct IptvSourceUpdateIn {
+    name: Option<String>,
+    url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt")]
+    epg_url: Option<Option<String>>,
+    enabled: Option<bool>,
+    refresh_secs: Option<i64>,
+}
+
+async fn iptv_sources(_: Owner, State(app): Shared) -> Result<Json<Vec<IptvSource>>> {
+    Ok(Json(app.db.iptv_sources()?))
+}
+
+async fn create_iptv_source(
+    _: Owner,
+    State(app): Shared,
+    Json(body): Json<IptvSourceCreateIn>,
+) -> Result<(StatusCode, Json<IptvSource>)> {
+    let name = valid_iptv_name(&body.name)?;
+    let url = valid_iptv_url(&body.url)?;
+    let epg_url = match body.epg_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => Some(valid_iptv_url(u)?),
+        None => None,
+    };
+    let refresh_secs = valid_iptv_refresh(body.refresh_secs.unwrap_or(iptv::DEFAULT_REFRESH_SECS))?;
+    let source = app.db.create_iptv_source(&name, &url, epg_url.as_deref(), refresh_secs)?;
+    app.iptv.trigger_refresh(source.id);
+    Ok((StatusCode::CREATED, Json(source)))
+}
+
+async fn update_iptv_source(
+    _: Owner,
+    State(app): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<IptvSourceUpdateIn>,
+) -> Result<Json<IptvSource>> {
+    let existing = app.db.iptv_source(id)?.ok_or_else(|| not_found("iptv source"))?;
+    let name = match body.name {
+        Some(n) => valid_iptv_name(&n)?,
+        None => existing.name.clone(),
+    };
+    let url = match body.url {
+        Some(u) => valid_iptv_url(&u)?,
+        None => existing.url.clone(),
+    };
+    let epg_url = match body.epg_url {
+        None => existing.epg_url.clone(),
+        Some(None) => None,
+        Some(Some(u)) => {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(valid_iptv_url(trimmed)?)
+            }
+        }
+    };
+    let enabled = body.enabled.unwrap_or(existing.enabled);
+    let refresh_secs = match body.refresh_secs {
+        Some(s) => valid_iptv_refresh(s)?,
+        None => existing.refresh_secs,
+    };
+    let should_refresh = enabled && (url != existing.url || epg_url != existing.epg_url || !existing.enabled);
+    let updated = app
+        .db
+        .update_iptv_source(id, &name, &url, epg_url.as_deref(), enabled, refresh_secs)?
+        .ok_or_else(|| not_found("iptv source"))?;
+    if should_refresh {
+        app.iptv.trigger_refresh(id);
+    }
+    Ok(Json(updated))
+}
+
+async fn delete_iptv_source(_: Owner, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
+    if !app.db.delete_iptv_source(id)? {
+        return Err(not_found("iptv source"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn refresh_iptv_source(_: Owner, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
+    let _ = app.db.iptv_source(id)?.ok_or_else(|| not_found("iptv source"))?;
+    app.iptv.trigger_refresh(id);
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn iptv_groups(_: Access, State(app): Shared) -> Result<Json<Vec<IptvGroup>>> {
+    Ok(Json(app.db.iptv_groups()?))
+}
+
+#[derive(Deserialize)]
+struct IptvChannelsQuery {
+    group: Option<String>,
+    q: Option<String>,
+    source_id: Option<i64>,
+    #[serde(default)]
+    favorites_only: bool,
+}
+
+#[derive(Serialize)]
+struct IptvChannelOut {
+    id: i64,
+    source_id: i64,
+    name: String,
+    group: String,
+    logo: String,
+    tvg_id: String,
+    favorite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    now: Option<IptvNow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<IptvNext>,
+}
+
+async fn iptv_channels(
+    access: Access,
+    State(app): Shared,
+    Query(query): Query<IptvChannelsQuery>,
+) -> Result<Json<Vec<IptvChannelOut>>> {
+    let channels = app.db.iptv_channels(
+        access.viewer,
+        query.group.as_deref(),
+        query.q.as_deref(),
+        query.source_id,
+        query.favorites_only,
+    )?;
+    let epg = app.db.iptv_epg_now_next(iptv::now_unix())?;
+    let out = channels
+        .into_iter()
+        .map(|ch| {
+            let (now, next) = if ch.tvg_id.is_empty() {
+                (None, None)
+            } else {
+                epg.get(&(ch.source_id, ch.tvg_id.clone())).cloned().unwrap_or((None, None))
+            };
+            IptvChannelOut {
+                id: ch.id,
+                source_id: ch.source_id,
+                name: ch.name,
+                group: ch.group_name,
+                logo: ch.logo,
+                tvg_id: ch.tvg_id,
+                favorite: ch.favorite,
+                now,
+                next,
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn add_iptv_favorite(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
+    let _ = app.db.iptv_channel(access.viewer, id)?.ok_or_else(|| not_found("iptv channel"))?;
+    app.db.add_iptv_favorite(access.viewer, id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_iptv_favorite(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
+    app.db.remove_iptv_favorite(access.viewer, id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn iptv_play(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<Json<serde_json::Value>> {
+    let ch = app.db.iptv_channel(access.viewer, id)?.ok_or_else(|| not_found("iptv channel"))?;
+    if iptv::is_direct_hls(&ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref()) {
+        return Ok(Json(json!({ "mode": "direct", "url": ch.url })));
+    }
+    let session = app.hls.live_session(ch.id, &ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref())?;
+    let q = access.query();
+    Ok(Json(json!({
+        "mode": "hls",
+        "url": format!("/api/hls/{}/index.m3u8{q}", session.id),
+    })))
 }
 
 #[cfg(test)]
@@ -779,7 +1021,8 @@ mod tests {
             }
             let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), crate::encoder::Encoder::Software).unwrap();
             let covers = Covers::new(config.data_dir.join("cache").join("albums")).unwrap();
-            let app = Arc::new(App { config, db, hls, covers, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
+            let iptv = Arc::new(Iptv::new(db.clone()).unwrap());
+            let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
             Server { app, _dir: dir }
         }
 
@@ -1402,7 +1645,8 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        let app = Arc::new(App { config, db, hls, covers, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
+        let iptv = Arc::new(Iptv::new(db.clone()).unwrap());
+        let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
         let s = Server { app, _dir: dir };
 
         let (owner_token, _, kid_token) = owner_and_viewer(&s, &["Music"]).await;
@@ -1493,5 +1737,193 @@ mod tests {
         enqueue_missing_covers(&s.app);
         // Only "Homework" is queued (Discovery is already cached and has a local-art track).
         assert_eq!(s.app.covers.drain_once().await, 1);
+    }
+
+    #[tokio::test]
+    async fn iptv_source_crud_owner_auth_filtering_favorites_and_play_modes() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (owner_token, _kid_id, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let o = Some(owner_token.as_str());
+        let k = Some(kid_token.as_str());
+
+        // Owner-only enforcement on source management.
+        for (method, uri, body) in [
+            ("GET", "/api/iptv/sources", null.clone()),
+            ("POST", "/api/iptv/sources", json!({"name": "Bad", "url": "https://example.com/a.m3u"})),
+            ("PUT", "/api/iptv/sources/1", json!({"name": "Bad"})),
+            ("DELETE", "/api/iptv/sources/1", null.clone()),
+            ("POST", "/api/iptv/sources/1/refresh", null.clone()),
+        ] {
+            assert_eq!(s.call(method, uri, k, body.clone()).await.0, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(s.call(method, uri, None, body).await.0, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        // Validation errors.
+        assert_eq!(
+            s.call("POST", "/api/iptv/sources", o, json!({"name": "Bad", "url": "ftp://example.com/a.m3u"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            s.call("POST", "/api/iptv/sources", o, json!({"name": "Bad", "url": "https://example.com/a.m3u", "refresh_secs": 10})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Create source -> 201 Created.
+        let (status, created) = s
+            .call(
+                "POST",
+                "/api/iptv/sources",
+                o,
+                json!({"name": "Home TV", "url": "https://example.com/tv.m3u", "epg_url": "https://example.com/epg.xml"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let sid = created["id"].as_i64().unwrap();
+        assert_eq!(created["name"], "Home TV");
+        assert_eq!(created["refresh_secs"], 21_600);
+        assert_eq!(created["enabled"], true);
+        assert_eq!(created["channel_count"], 0);
+
+        // Refresh endpoint -> 202 Accepted (and 404 for unknown).
+        assert_eq!(s.call("POST", &format!("/api/iptv/sources/{sid}/refresh"), o, null.clone()).await.0, StatusCode::ACCEPTED);
+        assert_eq!(s.call("POST", "/api/iptv/sources/999/refresh", o, null.clone()).await.0, StatusCode::NOT_FOUND);
+
+        // Seed channels & EPG for this source directly so we test viewer APIs deterministically.
+        let now = crate::iptv::now_unix();
+        s.app
+            .db
+            .iptv_replace_channels(
+                sid,
+                &[
+                    crate::db::IptvChannelInput {
+                        tvg_id: "bbc1.uk".into(),
+                        name: "BBC One".into(),
+                        group_name: "UK".into(),
+                        logo: "https://img/bbc1.png".into(),
+                        url: "https://cdn.example.com/bbc1.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                    crate::db::IptvChannelInput {
+                        tvg_id: "sport1".into(),
+                        name: "Sport Raw TS".into(),
+                        group_name: "Sports".into(),
+                        logo: "".into(),
+                        url: "http://iptv.example.com/live/123.ts".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                    crate::db::IptvChannelInput {
+                        tvg_id: "ua.hls".into(),
+                        name: "Protected HLS".into(),
+                        group_name: "Sports".into(),
+                        logo: "".into(),
+                        url: "https://cdn.example.com/protected.m3u8".into(),
+                        user_agent: Some("CustomUA/1.0".into()),
+                        referrer: None,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+        s.app
+            .db
+            .iptv_replace_epg(
+                sid,
+                &[
+                    crate::db::IptvEpgProgram {
+                        channel_tvg_id: "bbc1.uk".into(),
+                        start: now - 300,
+                        stop: now + 300,
+                        title: "Six O'Clock News".into(),
+                        description: "Daily news".into(),
+                    },
+                    crate::db::IptvEpgProgram {
+                        channel_tvg_id: "bbc1.uk".into(),
+                        start: now + 300,
+                        stop: now + 900,
+                        title: "Weather".into(),
+                        description: "Forecast".into(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Owner sees updated channel_count in GET /api/iptv/sources.
+        let (status, sources) = s.call("GET", "/api/iptv/sources", o, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sources[0]["channel_count"], 3);
+
+        // Any signed-in viewer can list groups & channels.
+        assert_eq!(s.call("GET", "/api/iptv/groups", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+        let (status, groups) = s.call("GET", "/api/iptv/groups", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(groups, json!([{"name": "Sports", "count": 2}, {"name": "UK", "count": 1}]));
+
+        // Full channel list includes EPG now/next.
+        let (status, channels) = s.call("GET", "/api/iptv/channels", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(channels.as_array().unwrap().len(), 3);
+        let bbc = &channels[0];
+        let bbc_id = bbc["id"].as_i64().unwrap();
+        let raw_ts_id = channels[1]["id"].as_i64().unwrap();
+        let ua_hls_id = channels[2]["id"].as_i64().unwrap();
+        assert_eq!(bbc["group"], "UK");
+        assert_eq!(bbc["now"]["title"], "Six O'Clock News");
+        assert_eq!(bbc["now"]["description"], "Daily news");
+        assert_eq!(bbc["next"]["title"], "Weather");
+
+        // Group & search filtering.
+        let (_, sports) = s.call("GET", "/api/iptv/channels?group=Sports", k, null.clone()).await;
+        assert_eq!(sports.as_array().unwrap().len(), 2);
+        let (_, searched) = s.call("GET", "/api/iptv/channels?q=bbc", k, null.clone()).await;
+        assert_eq!(searched.as_array().unwrap().len(), 1);
+        assert_eq!(searched[0]["id"], bbc_id);
+
+        // Per-viewer favorites.
+        assert_eq!(s.call("PUT", &format!("/api/iptv/channels/{bbc_id}/favorite"), k, null.clone()).await.0, StatusCode::NO_CONTENT);
+        let (_, kid_favs) = s.call("GET", "/api/iptv/channels?favorites_only=true", k, null.clone()).await;
+        assert_eq!(kid_favs.as_array().unwrap().len(), 1);
+        assert_eq!(kid_favs[0]["id"], bbc_id);
+        assert_eq!(kid_favs[0]["favorite"], true);
+
+        // Owner doesn't see Kid's favorite.
+        let (_, owner_favs) = s.call("GET", "/api/iptv/channels?favorites_only=true", o, null.clone()).await;
+        assert!(owner_favs.as_array().unwrap().is_empty());
+
+        // Remove favorite.
+        assert_eq!(s.call("DELETE", &format!("/api/iptv/channels/{bbc_id}/favorite"), k, null.clone()).await.0, StatusCode::NO_CONTENT);
+        let (_, kid_favs_after) = s.call("GET", "/api/iptv/channels?favorites_only=true", k, null.clone()).await;
+        assert!(kid_favs_after.as_array().unwrap().is_empty());
+
+        // /play mode selection: direct HLS vs live ffmpeg repackage (raw TS & custom headers).
+        let (status, direct_play) = s.call("GET", &format!("/api/iptv/channels/{bbc_id}/play"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(direct_play["mode"], "direct");
+        assert_eq!(direct_play["url"], "https://cdn.example.com/bbc1.m3u8");
+
+        let (status, ts_play) = s.call("GET", &format!("/api/iptv/channels/{raw_ts_id}/play"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ts_play["mode"], "hls");
+        assert!(ts_play["url"].as_str().unwrap().starts_with(&format!("/api/hls/live-{raw_ts_id}-")));
+        assert!(ts_play["url"].as_str().unwrap().contains("/index.m3u8?t="));
+
+        let (status, ua_play) = s.call("GET", &format!("/api/iptv/channels/{ua_hls_id}/play"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ua_play["mode"], "hls", "custom user-agent forces server-side HLS repackage");
+
+        // Disabling a source hides its channels and groups from viewers.
+        let (status, updated) = s.call("PUT", &format!("/api/iptv/sources/{sid}"), o, json!({"enabled": false, "epg_url": null})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["enabled"], false);
+        assert!(updated["epg_url"].is_null());
+        assert!(s.call("GET", "/api/iptv/channels", k, null.clone()).await.1.as_array().unwrap().is_empty());
+        assert!(s.call("GET", "/api/iptv/groups", k, null.clone()).await.1.as_array().unwrap().is_empty());
+        assert_eq!(s.call("GET", &format!("/api/iptv/channels/{bbc_id}/play"), k, null.clone()).await.0, StatusCode::NOT_FOUND);
+
+        // Deleting a source returns 204 and cascades.
+        assert_eq!(s.call("DELETE", &format!("/api/iptv/sources/{sid}"), o, null.clone()).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(s.call("DELETE", &format!("/api/iptv/sources/{sid}"), o, null.clone()).await.0, StatusCode::NOT_FOUND);
     }
 }
