@@ -287,11 +287,18 @@ async fn delete_viewer(_: Owner, State(app): Shared, Path(id): Path<i64>) -> Res
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn rescan(app: &App) {
+pub async fn rescan(app: &App, log_unchanged: bool) {
     let _guard = app.scanning.lock().await;
     for lib in &app.config.libraries {
         match crate::scan::scan(&app.db, &app.config.ffmpeg.ffprobe, lib).await {
-            Ok(s) => tracing::info!(library = %lib.name, ?s, "scanned"),
+            Ok(s) => {
+                let changed = s.added_or_changed > 0 || s.removed > 0 || s.failed > 0;
+                if changed || log_unchanged {
+                    tracing::info!(library = %lib.name, ?s, "scanned");
+                } else {
+                    tracing::debug!(library = %lib.name, ?s, "scanned");
+                }
+            }
             Err(e) => tracing::error!(library = %lib.name, "scan failed: {e:#}"),
         }
     }
@@ -339,7 +346,7 @@ pub fn enqueue_missing_covers(app: &App) {
 }
 
 async fn scan(_: Owner, State(app): Shared) -> StatusCode {
-    tokio::spawn(async move { rescan(&app).await });
+    tokio::spawn(async move { rescan(&app, true).await });
     StatusCode::ACCEPTED
 }
 

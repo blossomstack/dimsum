@@ -19,6 +19,9 @@ pub struct Config {
     /// Fetch missing album covers online (iTunes Search, MusicBrainz / Cover Art Archive).
     #[serde(default)]
     pub fetch_covers: bool,
+    /// Seconds between background library rescans (`0` disables periodic rescans; startup and manual scans still run).
+    #[serde(default = "default_scan_interval_secs")]
+    pub scan_interval_secs: u64,
     #[serde(default)]
     pub ffmpeg: Ffmpeg,
     /// The registered folders. What's in them (films, episodes, music) is worked out per file.
@@ -69,6 +72,9 @@ fn default_true() -> bool {
 fn default_listen() -> String {
     "0.0.0.0:8096".into()
 }
+fn default_scan_interval_secs() -> u64 {
+    900
+}
 fn default_ffmpeg() -> String {
     "ffmpeg".into()
 }
@@ -107,5 +113,20 @@ mod tests {
         assert_eq!(c.libraries[1].name, "Music");
         assert_eq!(c.ffmpeg.hwaccel, "auto");
         assert!(!c.fetch_covers);
+        assert_eq!(c.scan_interval_secs, 900);
+    }
+
+    #[test]
+    fn scan_interval_secs_defaults_and_parses() {
+        let default_cfg: Config = serde_json::from_str(r#"{"data_dir": "/data"}"#).unwrap();
+        assert_eq!(default_cfg.scan_interval_secs, 900);
+
+        let custom_cfg: Config =
+            serde_json::from_str(r#"{"data_dir": "/data", "scan_interval_secs": 300}"#).unwrap();
+        assert_eq!(custom_cfg.scan_interval_secs, 300);
+
+        let disabled_cfg: Config =
+            serde_json::from_str(r#"{"data_dir": "/data", "scan_interval_secs": 0}"#).unwrap();
+        assert_eq!(disabled_cfg.scan_interval_secs, 0);
     }
 }
