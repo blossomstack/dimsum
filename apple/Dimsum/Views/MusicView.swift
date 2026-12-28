@@ -45,6 +45,7 @@ struct MusicView: View {
             .canvas()
             .miniPlayerClearance()
             .pageTitle("Music")
+            .profileToolbarButton()
             .musicDestinations()
             .onAppear { visits += 1 }
             .task { await model.loadMusic() }

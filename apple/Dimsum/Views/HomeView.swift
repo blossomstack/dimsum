@@ -98,6 +98,12 @@ struct HomeView: View {
             .onChange(of: model.homeFocusTrigger) { _, _ in playFocused = true }
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
+            .overlay(alignment: .topTrailing) {
+                ProfileAvatarButton(size: 34)
+                    .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
+                    .padding(.trailing, DS.margin)
+                    .padding(.top, 8)
+            }
             #endif
             .videoDestinations()
             .modifier(VideoLauncher(request: $playing))
@@ -376,6 +382,7 @@ struct BrowseView: View {
             .canvas()
             .miniPlayerClearance()
             .pageTitle("Movies & Shows")
+            .profileToolbarButton()
             .videoDestinations()
             .task(id: model.progressVersion) { await model.loadVideos() }
             #if !os(tvOS)

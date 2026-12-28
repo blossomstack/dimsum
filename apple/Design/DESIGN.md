@@ -14,9 +14,10 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 |---|---|
 | **Home** | Hero (what to watch now) · Up Next · Recently Added · Shows · Movies |
 | **Movies & Shows** | Filter pills (All / Shows / Movies) · Shows grid · Movies grid, A–Z, across all video folders |
+| **Live TV** | Favorites shelf · Group filter pills (All / Favorites / M3U groups) · 16:9 Live channel grid (hidden when no IPTV channels or enabled sources exist) |
 | **Music** | Now Playing banner (TV) · Artists shelf (circles) · Albums grid |
-| **Search** | Keyboard · results as shelves: Shows, Movies, Episodes, Artists, Albums, Songs |
-| **Profile** (*viewer's name*) | Avatar · Switch Viewer · Library (Viewers, Look for New Files) · Server (Address, Change server) |
+| **Search** | Keyboard · results as shelves: Shows, Movies, Episodes, Live TV, Artists, Albums, Songs |
+| **Profile** (*viewer's name*) | Avatar · Switch Viewer · Library (Viewers, Look for New Files) · Live TV (IPTV Sources, owner only) · Server (Address, Change server) |
 
 - Tabs are hidden when they would be empty. A viewer limited to Shows sees no Music.
 - Pushed pages: film or episode detail, show, album, artist. Now Playing is a full-screen cover.
@@ -85,6 +86,34 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 ### Profile
 - Large avatar, name, role, and Switch Viewer.
 - Grouped rows on a raised card (max width 1000), with focus as a white platter.
+- Owners see a `LIVE TV` section with **IPTV Sources** to manage playlists and EPG feeds.
+
+### Live TV & IPTV
+Live TV is designed to feel native to the Apple TV app and Channels DVR—quiet dark glass, generous channel logo framing, and glanceable live EPG—never a dense spreadsheet or list of URLs.
+
+- **Tab visibility:** **Live TV** auto-appears in `TVRootTabs` (tvOS) and `TabView` (iOS) whenever the server has IPTV channels or an enabled IPTV source, and is hidden otherwise so non-IPTV users see zero clutter.
+- **16:9 Live Channel Card (`ChannelCard`):**
+  - Subtle dark-glass gradient canvas (`#141722` → `#1C2030` with a faint radial top-right highlight and hairline inner border) so both white and dark transparent channel logos read cleanly without harsh boxes.
+  - Centered, generously padded channel logo (`scaledToFit`, never stretched or cropped). When a channel has no logo or it fails to load, falls back to a crisp typographic monogram (2–3 initials derived from the channel name) paired with a faint TV glyph over a deterministic muted gradient.
+  - Top-left: translucent dark pill with a 6 pt live red dot and tracked `"LIVE"` label.
+  - Top-right: subtle pink filled heart badge when favorited.
+  - Bottom edge of the 16:9 frame: slim `DS.Color.accent` `ProgressBar` showing live progress through the current EPG programme (`now`) when start/stop timestamps are present.
+  - Below the frame (`Caption`): channel name (`cardTitle`), current EPG programme title (`now.title`, `cardSubtitle`, primary-secondary contrast), and a quiet `Up next: <next.title>` hint (`tertiary`) when available.
+  - Uses `.lockupButton()` and `.lockupArt()` so only the 16:9 tile lifts and shines on tvOS focus while captions remain sharp. Long press (context menu) toggles Favorite or plays immediately.
+- **Live TV Guide (`LiveTVView`):**
+  - **Favorites shelf** at the top (`Shelf(title: "Favorites")`) when any channels are favorited, for 1-click couch zapping.
+  - **Group filter pills** (`All`, `Favorites`, plus M3U `group-title` categories) using `PillButtonStyle` inside a horizontal `ScrollView` with `.wideFocusRow()` / `.tvFocusSection()`.
+  - **Channel grid** using `CardGrid(width: DS.landscape)` (focus-sectioned 4-column rows on tvOS; 2-column flexible grid on iPhone) for smooth multi-row browsing.
+  - **Calm states:** inline syncing banner (`"Updating channels…"` with a subtle spinner) when a source was recently added and is still indexing; clean `EmptyState` with an owner shortcut to **Manage Sources** when no channels are loaded; clear `ErrorState` with retry on failure.
+- **IPTV Sources Management (`IPTVSourcesView`):**
+  - iPhone-first, polished on both iOS and tvOS, reached from Profile → `LIVE TV` → **IPTV Sources** (owner only).
+  - Each source sits in a `DS.Color.raised` hairline-bordered card showing the source name, a status dot (green = synced with channel count and relative `"Updated 5m ago"`, amber = syncing, red = error message), and clear actions for Refresh, Enable/Disable toggle, Edit, and Delete.
+  - **Add / Edit Source sheet:** dark `onboardingBackdrop()` + `DS.Color.raised` card form with Name, M3U/M3U8 URL (with a one-tap **Paste** button on iOS), collapsible/optional **EPG & Refresh** section (XMLTV EPG URL + refresh interval), and inline `OnboardingErrorBanner` validation errors.
+- **Live Playback (`VideoPlayerView`):**
+  - Opens directly into live playback via `/api/iptv/channels/{id}/play` with no resume seek, no progress persistence, and no Up Next proposal.
+  - tvOS swipe-down Info panel (`externalMetadata`) displays the channel name, group, current EPG show title, description, time window (`19:00 – 20:00`), and channel logo artwork.
+  - Transport bar menu on tvOS (and quick favorite button on iOS) lets viewers toggle Favorite without leaving the stream; iOS enables AirPlay (`allowsExternalPlayback = true`).
+- **Search integration (`SearchView`):** matching IPTV channels appear in a dedicated **Live TV** shelf alongside Shows, Movies, Episodes, Artists, Albums, and Songs.
 
 ## Design system
 
@@ -135,6 +164,7 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 | `Backdrop` | Art.swift | Full-bleed frame with left and bottom scrims. `blurred` for covers. |
 | `ImageCache` / `RemoteImage` | Art.swift | Shared decode cache. Remembers misses. |
 | `LandscapeCard` | Components.swift | 16:9, eyebrow, title, subtitle, progress, watched check. |
+| `ChannelCard` | LiveTVView.swift | 16:9 dark-glass live channel tile: padded logo or monogram, LIVE pill, favorite heart, EPG progress bar, now/next caption. |
 | `PosterCard` | Components.swift | 2:3, for real posters and future metadata. |
 | `SquareCard` / `CircleCard` | Components.swift | Albums and artists. |
 | `PosterInset` | Components.swift | A real poster beside a detail title, only when one exists. |
@@ -150,8 +180,8 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 - The art inside uses `.lockupArt()` (`hoverEffect(.highlight)`), so only the picture lifts and the caption stays readable.
 
 ### iPhone adaptations
-- Bottom tab bar with the same five tabs, and large titles on root pages.
-- The Home hero runs under the status bar (navigation bar hidden).
+- Bottom tab bar with up to five tabs (**Home**, **Movies & Shows**, **Live TV**, **Music**, **Search**), so iPhone never collapses tabs into a "More" list. **Profile** opens from the viewer's circular avatar button in the top-right corner of every root tab (matching the Apple TV app on iPhone).
+- Large titles on root pages; the Home hero runs under the status bar (navigation bar hidden).
 - Detail and show pages use a 520 or 420 pt hero with a transparent navigation bar.
 - The mini player floats above the tab bar (`NowPlayingCard`, thick material) and opens the Now Playing sheet over the blurred cover.
 

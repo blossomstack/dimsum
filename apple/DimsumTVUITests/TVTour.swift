@@ -398,6 +398,72 @@ final class TVTour: XCTestCase {
         XCTAssertTrue(hasFocus(artistLast), "can scroll and focus last album row in ArtistView")
     }
 
+    /// Walks Live TV guide, group filters, Favorites, live playback + Info panel, and IPTV Sources on tvOS.
+    func testLiveTV() {
+        app.launchArguments = ["-server", "", "-subtitleLanguage", ""]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
+        type(server, into: app.textFields.firstMatch, "address field")
+        select(app.buttons["Connect"], "Connect")
+
+        let picker = app.staticTexts["Who's watching?"]
+        let tabs = navBar
+        for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
+        if !picker.exists {
+            select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
+            select(app.buttons["Switch Viewer"], "Switch Viewer")
+        }
+        XCTAssertTrue(picker.waitForExistence(timeout: 10), "viewer picker")
+        select(button(containing: "Owner"), "Owner")
+        type("123456", into: app.secureTextFields["Owner code"], "owner code")
+        select(app.buttons["Sign In"], "Sign In")
+
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 15), "home")
+        select(tabs.buttons["Live TV"], "Live TV tab")
+        let worldNews = app.buttons.matching(identifier: "channel:World News 24").firstMatch
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 15), "Live TV channels loaded")
+        remote.press(.down)
+        sleep(1)
+        shot("tv-l1-live-tv")
+
+        select(app.buttons["live-filter:News"].firstMatch, "News group filter")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 5), "World News 24 in News group")
+        remote.press(.down)
+        sleep(1)
+        shot("tv-l2-live-tv-group")
+
+        select(app.buttons["live-filter:All"].firstMatch, "All filter")
+        focus(worldNews, "World News 24")
+        remote.press(.select, forDuration: 1.5)
+        let addFav = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Add to Favorites'")).firstMatch
+        XCTAssertTrue(addFav.waitForExistence(timeout: 5), "context menu Add to Favorites")
+        remote.press(.down)
+        sleep(1)
+        remote.press(.select)
+        XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Favorites shelf appears")
+        remote.press(.up)
+        remote.press(.up)
+        sleep(1)
+        shot("tv-l3-live-tv-favorites")
+
+        select(worldNews, "World News 24")
+        sleep(4)
+        remote.press(.down)
+        sleep(1)
+        shot("tv-l4-live-player")
+        remote.press(.menu)
+        sleep(1)
+        remote.press(.menu)
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 10), "back on Live TV")
+
+        select(tabs.buttons["Owner"], "profile tab")
+        XCTAssertTrue(app.buttons["IPTV Sources"].waitForExistence(timeout: 10), "IPTV Sources row")
+        select(app.buttons["IPTV Sources"], "IPTV Sources")
+        XCTAssertTrue(app.staticTexts["Home TV"].waitForExistence(timeout: 10), "Home TV source")
+        sleep(1)
+        shot("tv-l5-iptv-sources")
+    }
+
     /// Sets up a new server. Runs only with DIMSUM_FRESH_SERVER, a server that has no owner yet.
     func testOwnerSetup() throws {
         guard let fresh = ProcessInfo.processInfo.environment["DIMSUM_FRESH_SERVER"] else {

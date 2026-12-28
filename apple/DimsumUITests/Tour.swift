@@ -143,13 +143,71 @@ final class Tour: XCTestCase {
         tap(app.tabBars.buttons["Music"], "Music tab")
         tap(button(beginningWith: "Quiet Hours"), "album")
         tap(app.buttons["Play"].firstMatch, "Play album")
-        tap(app.tabBars.buttons["Owner"], "profile tab")
+        tap(app.tabBars.buttons["Home"], "Home tab")
+        tap(app.buttons["profile-button"].firstMatch, "profile button")
         XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10), "profile")
         shot("15-profile")
         tap(app.buttons["Change server"], "Change server")
         XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Dimsum'")).firstMatch.waitForExistence(timeout: 15), "found server")
         shot("16-change-server")
+    }
+
+    /// Walks Live TV guide, group filters, favorites, live playback, Search, and IPTV Sources on iPhone.
+    func testLiveTV() {
+        app.signInAsOwner()
+        XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 15))
+
+        tap(app.tabBars.buttons["Live TV"], "Live TV tab")
+        let worldNews = app.buttons.matching(identifier: "channel:World News 24").firstMatch
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 15), "Live TV channels loaded")
+        sleep(1)
+        shot("l1-live-tv")
+
+        tap(app.buttons["live-filter:News"].firstMatch, "News group filter")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 5), "World News 24 in News group")
+        sleep(1)
+        shot("l2-live-tv-group")
+
+        tap(app.buttons["live-filter:All"].firstMatch, "All filter")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 5))
+        worldNews.press(forDuration: 1.0)
+        tap(app.buttons["Add to Favorites"].firstMatch, "Add to Favorites")
+        XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Favorites shelf appears")
+        sleep(1)
+        shot("l3-live-tv-favorites")
+
+        worldNews.tap()
+        sleep(4)
+        shot("l4-live-player")
+        app.terminate()
+
+        // Search finds Live TV channels in their own shelf.
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 15))
+        tap(app.tabBars.buttons["Search"], "Search tab")
+        let field = app.searchFields.firstMatch
+        tap(field, "search field")
+        field.typeText("world")
+        XCTAssertTrue(app.staticTexts["Live TV"].waitForExistence(timeout: 10), "Live TV shelf in Search")
+        sleep(1)
+        shot("l5-live-search")
+
+        // Profile -> IPTV Sources -> Add Source sheet.
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 15))
+        tap(app.buttons["profile-button"].firstMatch, "profile button")
+        tap(app.buttons["IPTV Sources"].firstMatch, "IPTV Sources")
+        XCTAssertTrue(app.staticTexts["Home TV"].waitForExistence(timeout: 10), "Home TV source listed")
+        sleep(1)
+        shot("l6-iptv-sources")
+
+        tap(app.buttons["iptv-add-source"].firstMatch, "Add Source button")
+        XCTAssertTrue(app.staticTexts["Add IPTV Source"].waitForExistence(timeout: 10), "Add IPTV Source sheet")
+        sleep(1)
+        shot("l7-iptv-add-source")
+        tap(app.buttons["Cancel"].firstMatch, "Cancel Add Source")
     }
 
     /// Plays the last episode of season 1 through from Up Next; the first of season 2 should follow.
@@ -171,13 +229,13 @@ extension XCUIApplication {
         let tabs = tabBars.firstMatch
         for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
         if !picker.exists {
-            tabs.buttons.element(boundBy: tabs.buttons.count - 1).tap()
-            if tabs.buttons["Owner"].exists {
-                tabs.buttons.firstMatch.tap()
-                return
+            let profile = buttons["profile-button"].firstMatch
+            if profile.waitForExistence(timeout: 5) {
+                if profile.label == "Owner" { return }
+                profile.tap()
+                buttons["Switch Viewer"].tap()
+                XCTAssertTrue(picker.waitForExistence(timeout: 10))
             }
-            buttons["Switch Viewer"].tap()
-            XCTAssertTrue(picker.waitForExistence(timeout: 10))
         }
         buttons.matching(NSPredicate(format: "label CONTAINS 'Owner'")).firstMatch.tap()
         let field = secureTextFields["Owner code"]

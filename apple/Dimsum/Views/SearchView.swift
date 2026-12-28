@@ -6,6 +6,8 @@ struct SearchView: View {
     @Environment(AppModel.self) private var model
     @State private var query = ""
     @State private var results: [Item] = []
+    @State private var channels: [IptvChannel] = []
+    @State private var livePlaying: LivePlayRequest?
     @State private var searching = false
 
     var body: some View {
@@ -30,6 +32,28 @@ struct SearchView: View {
                                                   title: ep.title, subtitle: ep.timeText, progress: ep.progress, watched: ep.watched)
                                 }
                                 .lockupButton()
+                            }
+                        }
+                    }
+                    if !channels.isEmpty {
+                        Shelf(title: "Live TV") {
+                            ForEach(channels) { channel in
+                                Button { livePlaying = LivePlayRequest(channel: channel) } label: {
+                                    ChannelCard(channel: channel, width: DS.landscape)
+                                }
+                                .lockupButton()
+                                .accessibilityIdentifier("channel:\(channel.name)")
+                                .contextMenu {
+                                    Button { livePlaying = LivePlayRequest(channel: channel) } label: {
+                                        Label("Watch Live", systemImage: "play.fill")
+                                    }
+                                    Button { model.toggleIptvFavorite(channel) } label: {
+                                        Label(
+                                            channel.favorite ? "Remove from Favorites" : "Add to Favorites",
+                                            systemImage: channel.favorite ? "heart.slash" : "heart"
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -63,21 +87,29 @@ struct SearchView: View {
                 .padding(.vertical, DS.headerGap)
             }
             .overlay {
-                if searching && results.isEmpty { ProgressView() }
+                if searching && results.isEmpty && channels.isEmpty { ProgressView() }
                 else if query.isEmpty {
-                    EmptyState(title: "Search your library", message: "Films, shows, episodes, artists, albums and songs.", symbol: "magnifyingglass")
-                } else if !searching && results.isEmpty && artists.isEmpty && albums.isEmpty {
+                    EmptyState(
+                        title: "Search your library",
+                        message: model.hasLiveTV
+                            ? "Films, shows, live channels, episodes, artists, albums and songs."
+                            : "Films, shows, episodes, artists, albums and songs.",
+                        symbol: "magnifyingglass"
+                    )
+                } else if !searching && results.isEmpty && channels.isEmpty && artists.isEmpty && albums.isEmpty {
                     ContentUnavailableView.search(text: query)
                 }
             }
             .canvas()
             .miniPlayerClearance()
             .pageTitle("Search")
-            .searchable(text: $query, prompt: "Films, shows, music")
+            .profileToolbarButton()
+            .searchable(text: $query, prompt: model.hasLiveTV ? "Films, shows, live TV, music" : "Films, shows, music")
             .autocorrectionDisabled()
             .task(id: query) { await search() }
             .videoDestinations()
             .musicDestinations()
+            .modifier(LiveVideoLauncher(request: $livePlaying))
         }
     }
 
@@ -146,12 +178,18 @@ struct SearchView: View {
 
     private func search() async {
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty, let api = model.api else { results = []; return }
+        guard !q.isEmpty, let api = model.api else { results = []; channels = []; return }
         searching = true
         defer { searching = false }
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }
-        if let found = try? await api.search(q), !Task.isCancelled { results = found }
+        async let foundItems = try? api.search(q)
+        async let foundChannels: [IptvChannel] = model.hasLiveTV ? ((try? await api.iptvChannels(query: q)) ?? []) : []
+        let (items, live) = await (foundItems, foundChannels)
+        if !Task.isCancelled {
+            if let items { results = items }
+            channels = live
+        }
         await model.loadMusic()
         if model.videos == nil { await model.loadVideos() }
     }

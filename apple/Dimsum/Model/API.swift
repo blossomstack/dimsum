@@ -202,6 +202,131 @@ struct PlayInfo: Decodable {
     let url: String
 }
 
+// MARK: IPTV
+
+struct IptvSource: Decodable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let url: String
+    let epgUrl: String?
+    let refreshSecs: Int
+    let enabled: Bool
+    let lastRefreshed: Int?
+    let lastError: String?
+    let createdAt: Int
+    let channelCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, url, enabled
+        case epgUrl = "epg_url"
+        case refreshSecs = "refresh_secs"
+        case lastRefreshed = "last_refreshed"
+        case lastError = "last_error"
+        case createdAt = "created_at"
+        case channelCount = "channel_count"
+    }
+}
+
+struct IptvGroup: Decodable, Identifiable, Hashable {
+    let name: String
+    let count: Int
+    var id: String { name }
+}
+
+struct IptvNow: Decodable, Hashable {
+    let title: String
+    let description: String
+    let start: Int
+    let stop: Int
+
+    func progress(at date: Date = Date()) -> Double? {
+        let duration = Double(stop - start)
+        guard duration > 0 else { return nil }
+        let elapsed = date.timeIntervalSince1970 - Double(start)
+        return min(max(elapsed / duration, 0), 1)
+    }
+
+    var timeWindow: String {
+        let s = Date(timeIntervalSince1970: Double(start))
+        let e = Date(timeIntervalSince1970: Double(stop))
+        let fmt = Date.FormatStyle(date: .omitted, time: .shortened)
+        return "\(s.formatted(fmt)) – \(e.formatted(fmt))"
+    }
+}
+
+struct IptvNext: Decodable, Hashable {
+    let title: String
+    let start: Int
+    let stop: Int
+}
+
+struct IptvChannel: Decodable, Identifiable, Hashable {
+    let id: Int
+    let sourceId: Int
+    let name: String
+    let group: String
+    let logo: String
+    let tvgId: String
+    var favorite: Bool
+    let now: IptvNow?
+    let next: IptvNext?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, group, logo, favorite, now, next
+        case sourceId = "source_id"
+        case tvgId = "tvg_id"
+    }
+
+    var logoURL: URL? {
+        let trimmed = logo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return URL(string: trimmed)
+    }
+}
+
+struct IptvSourceCreate: Encodable {
+    let name: String
+    let url: String
+    let epgUrl: String?
+    let refreshSecs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case name, url
+        case epgUrl = "epg_url"
+        case refreshSecs = "refresh_secs"
+    }
+}
+
+struct IptvSourceUpdate: Encodable {
+    var name: String? = nil
+    var url: String? = nil
+    /// `.none` omits the field; `.some(nil)` clears it (`null`); `.some(url)` sets it.
+    var epgUrl: String?? = nil
+    var enabled: Bool? = nil
+    var refreshSecs: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case name, url, enabled
+        case epgUrl = "epg_url"
+        case refreshSecs = "refresh_secs"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(url, forKey: .url)
+        if let epgUrl {
+            if let value = epgUrl {
+                try c.encode(value, forKey: .epgUrl)
+            } else {
+                try c.encodeNil(forKey: .epgUrl)
+            }
+        }
+        try c.encodeIfPresent(enabled, forKey: .enabled)
+        try c.encodeIfPresent(refreshSecs, forKey: .refreshSecs)
+    }
+}
+
 /// Talks to one Dimsum server as one signed-in viewer (or nobody yet).
 struct API {
     let base: URL
@@ -409,6 +534,60 @@ struct API {
     func subtitleText(_ item: Item, _ sub: Subtitle) async throws -> String {
         let data = try await send(URLRequest(url: url("/api/items/\(item.id)/subtitles/\(sub.id).vtt")))
         return String(decoding: data, as: UTF8.self)
+    }
+
+    // MARK: IPTV endpoints
+
+    func iptvSources() async throws -> [IptvSource] {
+        try await get("/api/iptv/sources")
+    }
+
+    func createIptvSource(_ body: IptvSourceCreate) async throws -> IptvSource {
+        try await send("POST", "/api/iptv/sources", body)
+    }
+
+    func updateIptvSource(_ id: Int, _ body: IptvSourceUpdate) async throws -> IptvSource {
+        try await send("PUT", "/api/iptv/sources/\(id)", body)
+    }
+
+    func deleteIptvSource(_ id: Int) async throws {
+        var request = URLRequest(url: url("/api/iptv/sources/\(id)"))
+        request.httpMethod = "DELETE"
+        _ = try await send(request)
+    }
+
+    func refreshIptvSource(_ id: Int) async throws {
+        var request = URLRequest(url: url("/api/iptv/sources/\(id)/refresh"))
+        request.httpMethod = "POST"
+        _ = try await send(request)
+    }
+
+    func iptvGroups() async throws -> [IptvGroup] {
+        try await get("/api/iptv/groups")
+    }
+
+    func iptvChannels(group: String? = nil, query: String? = nil, sourceId: Int? = nil, favoritesOnly: Bool = false) async throws -> [IptvChannel] {
+        var items: [URLQueryItem] = []
+        if let group, !group.isEmpty { items.append(URLQueryItem(name: "group", value: group)) }
+        if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if let sourceId { items.append(URLQueryItem(name: "source_id", value: String(sourceId))) }
+        if favoritesOnly { items.append(URLQueryItem(name: "favorites_only", value: "true")) }
+        if items.isEmpty { return try await get("/api/iptv/channels") }
+        var parts = URLComponents()
+        parts.queryItems = items
+        let q = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
+        return try await get("/api/iptv/channels?\(q)")
+    }
+
+    func setIptvFavorite(_ channelId: Int, _ on: Bool) async throws {
+        var request = URLRequest(url: url("/api/iptv/channels/\(channelId)/favorite"))
+        request.httpMethod = on ? "PUT" : "DELETE"
+        _ = try await send(request)
+    }
+
+    func playIptvChannel(_ channelId: Int) async throws -> URL {
+        let info: PlayInfo = try await get("/api/iptv/channels/\(channelId)/play")
+        return url(info.url)
     }
 
     private func escape(_ s: String) -> String {

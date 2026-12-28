@@ -33,7 +33,7 @@ final class Viewers: XCTestCase {
         app.launch()
         app.signInAsOwner()
 
-        tap(app.tabBars.buttons["Owner"], "profile tab")
+        tap(app.buttons["profile-button"].firstMatch, "profile button")
         tap(app.buttons["Viewers"], "Viewers")
         tap(app.buttons["Add Viewer"], "Add Viewer")
         let name = app.textFields["Name"]

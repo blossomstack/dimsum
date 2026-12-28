@@ -12,6 +12,7 @@ final class AppModel {
             music = nil
             favorites.reset()
             resetVideos()
+            resetIPTV()
             token = server.flatMap(Keychain.token(for:))
             viewer = nil
         }
@@ -27,6 +28,8 @@ final class AppModel {
     var tvNavHiddenCount = 0
     /// Bumped when focus moves down from the pinned tvOS nav bar onto Home.
     var homeFocusTrigger = 0
+    /// Presents ProfileView as a sheet on iOS (keeps bottom TabView at ≤ 5 tabs).
+    var showProfile = false
 
     var api: API? {
         server.map { base in
@@ -44,8 +47,10 @@ final class AppModel {
         music = nil
         favorites.reset()
         resetVideos()
+        resetIPTV()
         libraries = []
         tvNavHiddenCount = 0
+        showProfile = false
         audio.stop()
     }
 
@@ -64,7 +69,9 @@ final class AppModel {
         music = nil
         favorites.reset()
         resetVideos()
+        resetIPTV()
         tvNavHiddenCount = 0
+        showProfile = false
         audio.stop()
     }
 
@@ -114,6 +121,91 @@ final class AppModel {
 
     /// Every track in the music libraries, loaded once.
     private(set) var music: MusicCatalog?
+
+    /// Live TV / IPTV state.
+    private(set) var iptvSources: [IptvSource] = []
+    private(set) var iptvGroups: [IptvGroup] = []
+    private(set) var iptvChannels: [IptvChannel] = []
+    private(set) var iptvSupported = true
+    private(set) var iptvLoaded = false
+    private(set) var iptvError: String?
+
+    var hasLiveTV: Bool {
+        iptvSupported && (!iptvChannels.isEmpty || iptvSources.contains(where: \.enabled))
+    }
+
+    var hasSyncingIptvSource: Bool {
+        iptvSources.contains { $0.enabled && $0.lastRefreshed == nil && $0.lastError == nil }
+    }
+
+    private func resetIPTV() {
+        iptvSources = []
+        iptvGroups = []
+        iptvChannels = []
+        iptvSupported = true
+        iptvLoaded = false
+        iptvError = nil
+    }
+
+    @MainActor
+    func loadIPTV(includeSources: Bool = false) async {
+        guard let api, token != nil else { return }
+        iptvError = nil
+        do {
+            async let groupsTask = api.iptvGroups()
+            async let channelsTask = api.iptvChannels()
+            let (groups, channels) = try await (groupsTask, channelsTask)
+            iptvSupported = true
+            iptvGroups = groups
+            iptvChannels = channels
+            iptvLoaded = true
+        } catch let failure as API.Failure where failure.code == 404 {
+            iptvSupported = false
+            iptvGroups = []
+            iptvChannels = []
+            iptvSources = []
+            iptvLoaded = true
+            return
+        } catch {
+            iptvError = error.localizedDescription
+            iptvLoaded = true
+        }
+        if includeSources || viewer?.owner == true {
+            await loadIPTVSources()
+        }
+    }
+
+    @MainActor
+    func loadIPTVSources() async {
+        guard let api, token != nil, viewer?.owner == true else { return }
+        do {
+            iptvSources = try await api.iptvSources()
+            iptvSupported = true
+        } catch let failure as API.Failure where failure.code == 404 {
+            iptvSupported = false
+            iptvSources = []
+        } catch {
+            // Keep existing sources on transient error.
+        }
+    }
+
+    @MainActor
+    func toggleIptvFavorite(_ channel: IptvChannel) {
+        guard let api else { return }
+        let target = !channel.favorite
+        if let idx = iptvChannels.firstIndex(where: { $0.id == channel.id }) {
+            iptvChannels[idx].favorite = target
+        }
+        Task {
+            do {
+                try await api.setIptvFavorite(channel.id, target)
+            } catch {
+                if let idx = iptvChannels.firstIndex(where: { $0.id == channel.id }) {
+                    iptvChannels[idx].favorite = !target
+                }
+            }
+        }
+    }
 
     /// Every film and episode loaded so far from the video libraries; reloaded when progress changes.
     private(set) var videos: VideoCatalog?
