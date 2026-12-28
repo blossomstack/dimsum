@@ -66,6 +66,7 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 | `announce` | `true` | Advertise via Bonjour (`_dimsum._tcp`) |
 | `data_dir` | *(required)* | Directory for `dimsum.db`, transcodes, and caches |
 | `fetch_covers` | `false` | Look up missing album covers in the background (≤1 req/s; local and embedded art always win; audio files are never modified) |
+| `scan_interval_secs` | `900` | Seconds between background library rescans (`0` disables periodic rescans; startup and manual scans still run) |
 | `ffmpeg` | `{}` | Paths (`ffmpeg`, `ffprobe`) and hardware encoding (`hwaccel`, `vaapi_device`) |
 | `libraries` | `[]` | List of `{name, path}` media folders |
 

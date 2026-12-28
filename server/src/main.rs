@@ -67,7 +67,18 @@ async fn main() -> Result<()> {
     let iptv_worker = app.iptv.clone();
     tokio::spawn(async move { iptv_worker.run_worker().await });
     let scanner = app.clone();
-    tokio::spawn(async move { api::rescan(&scanner).await });
+    tokio::spawn(async move {
+        api::rescan(&scanner, true).await;
+        let interval = scanner.config.scan_interval_secs;
+        if interval == 0 {
+            return;
+        }
+        tracing::info!(interval_secs = interval, "periodic library rescan enabled");
+        loop {
+            tokio::time::sleep(Duration::from_secs(interval)).await;
+            api::rescan(&scanner, false).await;
+        }
+    });
     let reaper = app.clone();
     tokio::spawn(async move {
         loop {
