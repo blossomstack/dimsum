@@ -123,6 +123,17 @@ if [ ! -f "$media/Music/.v4" ]; then
     touch "$m/.v4"
 fi
 
+# IPTV test fixture: reusable HLS stream + crisp transparent channel logos.
+iptv_logos=$cache/iptv-logos-v1
+[ -f "$iptv_logos/world-news.png" ] || swift "$root/apple/Design/test-iptv-logos.swift" "$iptv_logos" > /dev/null
+if [ ! -f "$media/iptv-hls/stream.m3u8" ]; then
+    mkdir -p "$media/iptv-hls"
+    ffmpeg -v error -i "$media/Movies/Paper Boats (2021).mp4" -t 20 \
+        -c copy -f hls -hls_time 4 -hls_list_size 0 \
+        -hls_segment_filename "$media/iptv-hls/seg%03d.ts" \
+        "$media/iptv-hls/stream.m3u8"
+fi
+
 unlock "$cache/media.lock"
 
 mkdir -p "$dir/data"
@@ -150,8 +161,70 @@ cp "$CARGO_TARGET_DIR/release/dimsum" "$dir/dimsum"
 unlock "$cache/build.lock"
 "$dir/dimsum" --config "$dir/dimsum.json" &
 server=$!
-trap 'kill $server' INT TERM EXIT
+iptv_server=
+trap 'kill $server 2>/dev/null || true; [ -n "$iptv_server" ] && kill $iptv_server 2>/dev/null || true' INT TERM EXIT
 until curl -sf "$base/api/server" > /dev/null; do sleep 0.5; done
+
+# Serve a local IPTV fixture (M3U8 playlist, live XMLTV EPG, logos, and playable HLS).
+iptv_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+mkdir -p "$dir/iptv"
+ln -sf "$iptv_logos" "$dir/iptv/logos"
+ln -sf "$media/iptv-hls" "$dir/iptv/hls"
+python3 - "$dir/iptv" "$iptv_port" <<'PY'
+import sys, os
+from datetime import datetime, timezone, timedelta
+
+out_dir, port = sys.argv[1], sys.argv[2]
+base = f"http://127.0.0.1:{port}"
+stream = f"{base}/hls/stream.m3u8"
+
+channels = [
+    ("world-news", "World News 24", "News", f"{base}/logos/world-news.png",
+     "Global Desk Live", "Live breaking headlines, markets, and international reporting from bureaus worldwide.", -22, 38, "Evening Briefing"),
+    ("metro-news", "Metro News", "News", f"{base}/logos/metro-news.png",
+     "City Tonight", "Local weather, transit updates, and civic stories across the metro area.", -10, 50, "Late Weather"),
+    ("cinema-one", "Cinema One", "Movies", f"{base}/logos/cinema-one.png",
+     "Paper Boats", "A quiet summer on the coast unfolds through hand-folded paper boats drifting out to sea.", -40, 25, "The Long Tide"),
+    ("classic-film", "Classic Film", "Movies", "",
+     "Midnight Harbour", "Restored 1962 noir classic filmed on location in monochrome.", -15, 45, "Cinema Archive"),
+    ("sports-arena", "Sports Arena", "Sports", f"{base}/logos/sports-arena.png",
+     "Championship Live", "Second half coverage from the stadium with live pitchside commentary.", -35, 25, "Post-Match Analysis"),
+    ("alpine-outdoor", "Alpine Outdoor", "Sports", f"{base}/logos/alpine-outdoor.png",
+     "Ridgeline Descent", "Backcountry skiing and mountaineering across the Dolomites.", -12, 48, "Summit Stories"),
+]
+
+m3u = ["#EXTM3U"]
+for tvg_id, name, group, logo, *_ in channels:
+    logo_attr = f' tvg-logo="{logo}"' if logo else ""
+    m3u.append(f'#EXTINF:-1 tvg-id="{tvg_id}"{logo_attr} group-title="{group}",{name}')
+    m3u.append(stream)
+with open(os.path.join(out_dir, "playlist.m3u8"), "w") as f:
+    f.write("\n".join(m3u) + "\n")
+
+now = datetime.now(timezone.utc)
+def fmt(dt): return dt.strftime("%Y%m%d%H%M%S +0000")
+
+xml = ['<?xml version="1.0" encoding="UTF-8"?>', "<tv>"]
+for tvg_id, name, *_ in channels:
+    xml.append(f'  <channel id="{tvg_id}"><display-name>{name}</display-name></channel>')
+for tvg_id, _name, _group, _logo, now_title, now_desc, s_min, e_min, next_title in channels:
+    t0 = now + timedelta(minutes=s_min)
+    t1 = now + timedelta(minutes=e_min)
+    t2 = t1 + timedelta(minutes=60)
+    xml.append(f'  <programme start="{fmt(t0)}" stop="{fmt(t1)}" channel="{tvg_id}">')
+    xml.append(f'    <title>{now_title}</title>')
+    xml.append(f'    <desc>{now_desc}</desc>')
+    xml.append('  </programme>')
+    xml.append(f'  <programme start="{fmt(t1)}" stop="{fmt(t2)}" channel="{tvg_id}">')
+    xml.append(f'    <title>{next_title}</title>')
+    xml.append('  </programme>')
+xml.append("</tv>")
+with open(os.path.join(out_dir, "epg.xml"), "w") as f:
+    f.write("\n".join(xml) + "\n")
+PY
+python3 -m http.server "$iptv_port" --bind 127.0.0.1 --directory "$dir/iptv" > /dev/null 2>&1 &
+iptv_server=$!
+until curl -sf "http://127.0.0.1:$iptv_port/playlist.m3u8" > /dev/null; do sleep 0.2; done
 
 json() { python3 -c "import sys, json; print(eval(sys.argv[1], {'d': json.load(sys.stdin)}))" "$1"; }
 post() { curl -sf -X "$1" "$base$2" -H 'content-type: application/json' ${token:+-H "Authorization: Bearer $token"} ${3:+-d "$3"}; }
@@ -176,6 +249,17 @@ for s in d["shows"]: print(json.dumps({"type": "show", "library": s["library"], 
 for a in d["albums"]: print(json.dumps({"type": "album", "library": a["library"], "album_artist": a["album_artist"], "album": a["album"]}))
 for a in d["artists"]: print(json.dumps({"type": "artist", "name": a["name"]}))
 ' | while read -r fav; do post DELETE /api/favorites "$fav" > /dev/null; done
+
+# Seed a realistic IPTV source if none exists yet, and clear any IPTV channel favorites.
+if [ "$(post GET /api/iptv/sources | json 'len(d)')" = 0 ]; then
+    post POST /api/iptv/sources "{\"name\": \"Home TV\", \"url\": \"http://127.0.0.1:$iptv_port/playlist.m3u8\", \"epg_url\": \"http://127.0.0.1:$iptv_port/epg.xml\"}" > /dev/null
+    until post GET /api/iptv/channels | grep -q "World News 24"; do sleep 0.5; done
+fi
+post GET /api/iptv/channels | python3 -c '
+import sys, json
+for ch in json.load(sys.stdin):
+    if ch.get("favorite"): print(ch["id"])
+' | while read -r cid; do post DELETE "/api/iptv/channels/$cid/favorite" > /dev/null; done
 
 echo "Test server at $base (owner code 123456). Ctrl-C stops it."
 wait $server

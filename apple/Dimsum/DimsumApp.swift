@@ -76,12 +76,17 @@ struct RootView: View {
                 HomeView().tabItem { Label("Home", systemImage: "house") }
                 BrowseView().tabItem { Label("Movies & Shows", systemImage: "film.stack") }
             }
+            if model.hasLiveTV {
+                LiveTVView().tabItem { Label("Live TV", systemImage: "tv") }
+            }
             if !music.isEmpty {
                 MusicView().tabItem { Label("Music", systemImage: "music.note") }
             }
             SearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }
-            // Settings live behind the profile, as in Apple's apps.
-            ProfileView().tabItem { Label(model.viewer?.name ?? "Profile", systemImage: "person.crop.circle") }
+        }
+        .sheet(isPresented: Binding(get: { model.showProfile }, set: { model.showProfile = $0 })) {
+            ProfileView()
+                .preferredColorScheme(.dark)
         }
         .safeAreaInset(edge: .bottom) {
             // Hidden while typing, when the tab bar it sits on is under the keyboard.
@@ -106,6 +111,7 @@ struct RootView: View {
             model.libraries = found
             libraries = found
             await model.loadFavorites()
+            await model.loadIPTV(includeSources: model.viewer?.owner == true)
         }
         catch let failure as API.Failure where failure.code == 401 {
             // The sign-in expired; the picker takes over once the token is dropped.
@@ -114,9 +120,12 @@ struct RootView: View {
     }
 }
 
-/// The profile tab: who is watching, switching viewer, and the settings.
+/// The profile tab (tvOS) or sheet (iOS): who is watching, switching viewer, and the settings.
 struct ProfileView: View {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.dismiss) private var dismiss
+    #endif
     @State private var scanned = false
 
     var body: some View {
@@ -146,6 +155,10 @@ struct ProfileView: View {
                                 } label: { item(scanned ? "Looking for new files…" : "Look for New Files", "arrow.clockwise") }
                                     .buttonStyle(RowButtonStyle())
                                     .disabled(scanned)
+                            }
+                            group("Live TV") {
+                                NavigationLink { IPTVSourcesView() } label: { item("IPTV Sources", "tv", chevron: true) }
+                                    .buttonStyle(RowButtonStyle())
                             }
                         }
                         group("Server") {
@@ -180,6 +193,12 @@ struct ProfileView: View {
             .pageTitle(model.viewer?.name ?? "Profile")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .foregroundStyle(DS.Color.primary)
+                }
+            }
             #endif
         }
     }
@@ -218,9 +237,49 @@ struct ProfileView: View {
     #endif
 }
 
+#if os(iOS)
+/// Compact circular viewer avatar button on iOS (Apple TV app style), opening ProfileView.
+struct ProfileAvatarButton: View {
+    @Environment(AppModel.self) private var model
+    var size: CGFloat = 30
+
+    var body: some View {
+        Button {
+            model.showProfile = true
+        } label: {
+            if let viewer = model.viewer {
+                ViewerBadge(viewer: viewer, size: size, named: false)
+            } else {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.system(size: size))
+                    .foregroundStyle(DS.Color.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.viewer?.name ?? "Profile")
+        .accessibilityIdentifier("profile-button")
+    }
+}
+
+extension View {
+    /// Adds the viewer's circular profile avatar to the top-right toolbar on iOS root tabs.
+    func profileToolbarButton() -> some View {
+        toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                ProfileAvatarButton(size: 30)
+            }
+        }
+    }
+}
+#else
+extension View {
+    func profileToolbarButton() -> some View { self }
+}
+#endif
+
 #if os(tvOS)
 private enum TVTab: Hashable {
-    case home, browse, music, search, profile
+    case home, browse, liveTV, music, search, profile
 }
 
 /// Pinned top navigation bar on tvOS: stays fixed while tab content scrolls below it.
@@ -238,6 +297,9 @@ private struct TVRootTabs: View {
         if hasVideo {
             result.append((.home, "Home"))
             result.append((.browse, "Movies & Shows"))
+        }
+        if model.hasLiveTV {
+            result.append((.liveTV, "Live TV"))
         }
         if hasMusic {
             result.append((.music, "Music"))
@@ -279,6 +341,7 @@ private struct TVRootTabs: View {
             switch active {
             case .home: HomeView()
             case .browse: BrowseView()
+            case .liveTV: LiveTVView()
             case .music: MusicView()
             case .search: SearchView()
             case .profile: ProfileView()

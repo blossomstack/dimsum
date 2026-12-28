@@ -52,10 +52,70 @@ struct ReadyVideo: Identifiable {
     var id: UUID { request.id }
 }
 
+/// A live IPTV channel to play immediately.
+struct LivePlayRequest: Identifiable {
+    let id = UUID()
+    let channel: IptvChannel
+}
+
+struct ReadyLiveChannel: Identifiable {
+    let id: UUID
+    let channel: IptvChannel
+    let url: URL
+}
+
+/// Asks the server for the live stream URL, then shows the full-screen player.
+struct LiveVideoLauncher: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Binding var request: LivePlayRequest?
+    @State private var ready: ReadyLiveChannel?
+    @State private var error: String?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: request?.id) { _, _ in
+                guard let request, let api = model.api else { return }
+                model.audio.pause()
+                let channel = request.channel
+                let reqID = request.id
+                Task {
+                    do {
+                        let url = try await api.playIptvChannel(channel.id)
+                        ready = ReadyLiveChannel(id: reqID, channel: channel, url: url)
+                        model.watching = true
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                    self.request = nil
+                }
+            }
+            .fullScreenCover(item: $ready, onDismiss: {
+                model.watching = false
+            }) { live in
+                VideoPlayerView(live: live).ignoresSafeArea()
+            }
+            .alert("Can't play this channel", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK") {}
+            } message: { Text(error ?? "") }
+    }
+}
+
 /// Apple's own player: HDR and Dolby Vision, Atmos, AirPlay and Picture in Picture.
 struct VideoPlayerView: UIViewControllerRepresentable {
     @Environment(AppModel.self) private var model
-    let video: ReadyVideo
+    private enum Media {
+        case vod(ReadyVideo)
+        case live(ReadyLiveChannel)
+    }
+    private let media: Media
+
+    init(video: ReadyVideo) {
+        self.media = .vod(video)
+    }
+
+    init(live: ReadyLiveChannel) {
+        self.media = .live(live)
+    }
 
     func makeCoordinator() -> PlaybackSession {
         PlaybackSession(model: model)
@@ -67,7 +127,12 @@ struct VideoPlayerView: UIViewControllerRepresentable {
         #if os(tvOS)
         vc.appliesPreferredDisplayCriteriaAutomatically = true
         #endif
-        context.coordinator.attach(to: vc, video: video)
+        switch media {
+        case .vod(let video):
+            context.coordinator.attach(to: vc, video: video)
+        case .live(let live):
+            context.coordinator.attachLive(to: vc, live: live)
+        }
         return vc
     }
 
@@ -87,6 +152,7 @@ final class PlaybackSession: NSObject {
     private let captions = Captions()
     private weak var controller: AVPlayerViewController?
     private var item: Item?
+    private var liveChannel: IptvChannel?
     private var following: [Item] = []
     private var audioTracks: [AudioTrack] = []
     private var subtitles: [Subtitle] = []
@@ -133,6 +199,42 @@ final class PlaybackSession: NSObject {
         }
         following = video.request.following
         start(video.request.item, url: video.url, at: video.request.start, audio: video.request.audio, subtitle: video.request.subtitle)
+    }
+
+    func attachLive(to vc: AVPlayerViewController, live: ReadyLiveChannel) {
+        controller = vc
+        #if os(iOS)
+        player.allowsExternalPlayback = true
+        #endif
+        vc.player = player
+        cancelTasks()
+        item = nil
+        liveChannel = live.channel
+        artworkData = nil
+        lastSaved = .infinity
+        isSeeking = false
+
+        let playerItem = AVPlayerItem(url: live.url)
+        playerItem.externalMetadata = buildLiveMetadata(for: live.channel, artwork: nil)
+        player.replaceCurrentItem(with: playerItem)
+        player.play()
+
+        #if os(tvOS)
+        updateLiveTransportBarMenus()
+        #endif
+
+        if let logoURL = live.channel.logoURL {
+            let channelID = live.channel.id
+            track(Task { [weak self] in
+                guard let data = await Self.fetchImageData(from: logoURL),
+                      let self, !Task.isCancelled, self.liveChannel?.id == channelID,
+                      self.player.currentItem === playerItem else { return }
+                self.artworkData = data
+                if let ch = self.liveChannel {
+                    playerItem.externalMetadata = self.buildLiveMetadata(for: ch, artwork: data)
+                }
+            })
+        }
     }
 
     private func start(_ item: Item, url: URL, at start: Double, audio: Int?, subtitle: Subtitle?) {
@@ -327,6 +429,49 @@ final class PlaybackSession: NSObject {
         return out
     }
 
+    private func buildLiveMetadata(for channel: IptvChannel, artwork: Data?) -> [AVMetadataItem] {
+        var out: [AVMetadataItem] = [
+            metadataItem(.commonIdentifierTitle, value: channel.name as NSString),
+        ]
+
+        var subParts: [String] = []
+        if !channel.group.isEmpty { subParts.append(channel.group) }
+        if let now = channel.now {
+            if !now.title.isEmpty { subParts.append(now.title) }
+            subParts.append(now.timeWindow)
+        }
+        if !subParts.isEmpty {
+            out.append(metadataItem(.iTunesMetadataTrackSubTitle, value: subParts.joined(separator: " · ") as NSString))
+        }
+
+        var descLines: [String] = []
+        if let now = channel.now {
+            if !now.description.isEmpty {
+                descLines.append(now.description)
+            } else if !now.title.isEmpty {
+                descLines.append("\(now.title) (\(now.timeWindow))")
+            }
+        }
+        if let next = channel.next, !next.title.isEmpty {
+            descLines.append("Up next: \(next.title)")
+        }
+        if !descLines.isEmpty {
+            out.append(metadataItem(.commonIdentifierDescription, value: descLines.joined(separator: "\n") as NSString))
+        }
+
+        if !channel.group.isEmpty {
+            out.append(metadataItem(.quickTimeMetadataGenre, value: channel.group as NSString))
+        }
+
+        if let artwork {
+            let isPNG = artwork.starts(with: [0x89, 0x50, 0x4E, 0x47])
+            let dataType = (isPNG ? kCMMetadataBaseDataType_PNG : kCMMetadataBaseDataType_JPEG) as String
+            out.append(metadataItem(.commonIdentifierArtwork, value: artwork as NSData, dataType: dataType))
+        }
+
+        return out
+    }
+
     private func metadataItem(_ identifier: AVMetadataIdentifier, value: NSCopying & NSObjectProtocol, dataType: String? = nil) -> AVMutableMetadataItem {
         let m = AVMutableMetadataItem()
         m.identifier = identifier
@@ -438,6 +583,22 @@ final class PlaybackSession: NSObject {
         }
 
         controller.transportBarCustomMenuItems = menus
+    }
+
+    private func updateLiveTransportBarMenus() {
+        guard let controller, let channel = liveChannel else { return }
+        let fav = channel.favorite
+        let action = UIAction(
+            title: fav ? "Remove from Favorites" : "Add to Favorites",
+            image: UIImage(systemName: fav ? "heart.fill" : "heart")
+        ) { [weak self] _ in
+            guard let self, var current = self.liveChannel else { return }
+            self.model.toggleIptvFavorite(current)
+            current.favorite.toggle()
+            self.liveChannel = current
+            self.updateLiveTransportBarMenus()
+        }
+        controller.transportBarCustomMenuItems = [action]
     }
 
     private func selectSubtitle(_ subtitle: Subtitle?) {
