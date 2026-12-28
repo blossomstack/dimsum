@@ -8,6 +8,7 @@ mod discover;
 mod db;
 mod encoder;
 mod hls;
+mod iptv;
 mod names;
 mod playback;
 mod probe;
@@ -46,7 +47,8 @@ async fn main() -> Result<()> {
     db.forget_unregistered(&config.libraries.iter().map(|l| l.name.clone()).collect::<Vec<_>>())?;
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
     let covers = covers::Covers::new(config.data_dir.join("cache").join("albums"))?;
-    let app = Arc::new(api::App { config, db, hls, covers, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
+    let iptv = Arc::new(iptv::Iptv::new(db.clone())?);
+    let app = Arc::new(api::App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.
     const CATALOG: i64 = 3;
@@ -62,6 +64,8 @@ async fn main() -> Result<()> {
         let fetcher = app.clone();
         tokio::spawn(async move { fetcher.covers.run_worker().await });
     }
+    let iptv_worker = app.iptv.clone();
+    tokio::spawn(async move { iptv_worker.run_worker().await });
     let scanner = app.clone();
     tokio::spawn(async move { api::rescan(&scanner).await });
     let reaper = app.clone();

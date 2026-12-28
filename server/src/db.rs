@@ -65,6 +65,46 @@ CREATE TABLE IF NOT EXISTS favorites (
     added INTEGER NOT NULL,                        -- unix seconds
     PRIMARY KEY (viewer_id, kind, item_id, library, artist, name)
 );
+CREATE TABLE IF NOT EXISTS iptv_sources (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    epg_url TEXT,
+    refresh_secs INTEGER NOT NULL DEFAULT 21600,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_refreshed INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS iptv_channels (
+    id INTEGER PRIMARY KEY,
+    source_id INTEGER NOT NULL REFERENCES iptv_sources(id) ON DELETE CASCADE,
+    tvg_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    group_name TEXT NOT NULL DEFAULT '',
+    logo TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    user_agent TEXT,
+    referrer TEXT,
+    position INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS iptv_channels_source ON iptv_channels(source_id, position);
+CREATE TABLE IF NOT EXISTS iptv_epg (
+    source_id INTEGER NOT NULL REFERENCES iptv_sources(id) ON DELETE CASCADE,
+    channel_tvg_id TEXT NOT NULL,
+    start INTEGER NOT NULL,
+    stop INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS iptv_epg_lookup ON iptv_epg(source_id, channel_tvg_id, start, stop);
+CREATE TABLE IF NOT EXISTS iptv_favorites (
+    viewer_id INTEGER NOT NULL REFERENCES viewers(id) ON DELETE CASCADE,
+    channel_id INTEGER NOT NULL REFERENCES iptv_channels(id) ON DELETE CASCADE,
+    added INTEGER NOT NULL,
+    PRIMARY KEY (viewer_id, channel_id)
+);
 ";
 
 /// Columns added after the first release, created on catalogs that predate them.
@@ -255,6 +295,7 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -262,6 +303,7 @@ impl Db {
     #[cfg(test)]
     pub fn memory() -> Self {
         let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         migrate(&conn).unwrap();
         Self(Arc::new(Mutex::new(conn)))
     }
@@ -670,7 +712,441 @@ impl Db {
         )?;
         Ok(())
     }
+
+    // ---- IPTV ----
+
+    pub fn iptv_sources(&self) -> Result<Vec<IptvSource>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT s.id, s.name, s.url, s.epg_url, s.refresh_secs, s.enabled,
+                    s.last_refreshed, s.last_error, s.created_at,
+                    (SELECT count(*) FROM iptv_channels c WHERE c.source_id = s.id)
+             FROM iptv_sources s
+             ORDER BY s.id ASC",
+        )?;
+        let rows = st.query_map([], iptv_source_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn iptv_source(&self, id: i64) -> Result<Option<IptvSource>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT s.id, s.name, s.url, s.epg_url, s.refresh_secs, s.enabled,
+                        s.last_refreshed, s.last_error, s.created_at,
+                        (SELECT count(*) FROM iptv_channels c WHERE c.source_id = s.id)
+                 FROM iptv_sources s
+                 WHERE s.id = ?1",
+                [id],
+                iptv_source_row,
+            )
+            .optional()?)
+    }
+
+    pub fn create_iptv_source(&self, name: &str, url: &str, epg_url: Option<&str>, refresh_secs: i64) -> Result<IptvSource> {
+        let id = {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO iptv_sources (name, url, epg_url, refresh_secs, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, unixepoch())",
+                params![name, url, epg_url, refresh_secs],
+            )?;
+            conn.last_insert_rowid()
+        };
+        Ok(self.iptv_source(id)?.expect("inserted iptv source"))
+    }
+
+    pub fn update_iptv_source(
+        &self,
+        id: i64,
+        name: &str,
+        url: &str,
+        epg_url: Option<&str>,
+        enabled: bool,
+        refresh_secs: i64,
+    ) -> Result<Option<IptvSource>> {
+        let changed = self.conn().execute(
+            "UPDATE iptv_sources SET name = ?2, url = ?3, epg_url = ?4, enabled = ?5, refresh_secs = ?6 WHERE id = ?1",
+            params![id, name, url, epg_url, enabled, refresh_secs],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.iptv_source(id)
+    }
+
+    pub fn delete_iptv_source(&self, id: i64) -> Result<bool> {
+        let n = self.conn().execute("DELETE FROM iptv_sources WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+
+    pub fn iptv_due_sources(&self, now: i64) -> Result<Vec<IptvSource>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT s.id, s.name, s.url, s.epg_url, s.refresh_secs, s.enabled,
+                    s.last_refreshed, s.last_error, s.created_at,
+                    (SELECT count(*) FROM iptv_channels c WHERE c.source_id = s.id)
+             FROM iptv_sources s
+             WHERE s.enabled = 1 AND (s.last_refreshed IS NULL OR (?1 - s.last_refreshed) >= s.refresh_secs)
+             ORDER BY s.id ASC",
+        )?;
+        let rows = st.query_map([now], iptv_source_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn iptv_record_error(&self, source_id: i64, error: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE iptv_sources SET last_error = ?2 WHERE id = ?1",
+            params![source_id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn iptv_mark_refreshed(&self, source_id: i64, now: i64, error: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE iptv_sources SET last_refreshed = ?2, last_error = ?3 WHERE id = ?1",
+            params![source_id, now, error],
+        )?;
+        Ok(())
+    }
+
+    /// Replace a source's channels in one transaction, preserving channel IDs
+    /// by matching `(source_id, tvg_id)` (when `tvg_id` is non-empty) or `(source_id, url)`
+    /// so viewer favorites stay intact across playlist updates.
+    pub fn iptv_replace_channels(&self, source_id: i64, channels: &[IptvChannelInput], now: i64) -> Result<usize> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+
+        let existing: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare("SELECT id, tvg_id, url FROM iptv_channels WHERE source_id = ?1 ORDER BY position ASC, id ASC")?;
+            let rows = st.query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut by_both: HashMap<(String, String), VecDeque<i64>> = HashMap::new();
+        let mut by_tvg: HashMap<String, VecDeque<i64>> = HashMap::new();
+        let mut by_url: HashMap<String, VecDeque<i64>> = HashMap::new();
+        for (id, tvg_id, url) in &existing {
+            if !tvg_id.is_empty() {
+                by_both.entry((tvg_id.clone(), url.clone())).or_default().push_back(*id);
+                by_tvg.entry(tvg_id.clone()).or_default().push_back(*id);
+            }
+            by_url.entry(url.clone()).or_default().push_back(*id);
+        }
+
+        let mut used: HashSet<i64> = HashSet::new();
+        let pop_unused = |queue: &mut VecDeque<i64>, used: &HashSet<i64>| -> Option<i64> {
+            while let Some(id) = queue.pop_front() {
+                if !used.contains(&id) {
+                    return Some(id);
+                }
+            }
+            None
+        };
+
+        {
+            let mut update_st = tx.prepare(
+                "UPDATE iptv_channels
+                 SET tvg_id = ?2, name = ?3, group_name = ?4, logo = ?5, url = ?6,
+                     user_agent = ?7, referrer = ?8, position = ?9, updated_at = ?10
+                 WHERE id = ?1",
+            )?;
+            let mut insert_st = tx.prepare(
+                "INSERT INTO iptv_channels
+                 (source_id, tvg_id, name, group_name, logo, url, user_agent, referrer, position, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+
+            for (pos, ch) in channels.iter().enumerate() {
+                let matched = (!ch.tvg_id.is_empty())
+                    .then(|| by_both.get_mut(&(ch.tvg_id.clone(), ch.url.clone())).and_then(|q| pop_unused(q, &used)))
+                    .flatten()
+                    .or_else(|| {
+                        (!ch.tvg_id.is_empty())
+                            .then(|| by_tvg.get_mut(&ch.tvg_id).and_then(|q| pop_unused(q, &used)))
+                            .flatten()
+                    })
+                    .or_else(|| by_url.get_mut(&ch.url).and_then(|q| pop_unused(q, &used)));
+
+                if let Some(id) = matched {
+                    used.insert(id);
+                    update_st.execute(params![
+                        id, ch.tvg_id, ch.name, ch.group_name, ch.logo, ch.url,
+                        ch.user_agent, ch.referrer, pos as i64, now
+                    ])?;
+                } else {
+                    insert_st.execute(params![
+                        source_id, ch.tvg_id, ch.name, ch.group_name, ch.logo, ch.url,
+                        ch.user_agent, ch.referrer, pos as i64, now
+                    ])?;
+                }
+            }
+        }
+
+        {
+            let mut del_st = tx.prepare("DELETE FROM iptv_channels WHERE id = ?1")?;
+            for (id, _, _) in existing {
+                if !used.contains(&id) {
+                    del_st.execute([id])?;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(channels.len())
+    }
+
+    pub fn iptv_replace_epg(&self, source_id: i64, programs: &[IptvEpgProgram]) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM iptv_epg WHERE source_id = ?1", [source_id])?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO iptv_epg (source_id, channel_tvg_id, start, stop, title, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for p in programs {
+                st.execute(params![source_id, p.channel_tvg_id, p.start, p.stop, p.title, p.description])?;
+            }
+        }
+        tx.commit()?;
+        Ok(programs.len())
+    }
+
+    pub fn iptv_groups(&self) -> Result<Vec<IptvGroup>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT c.group_name, count(*)
+             FROM iptv_channels c
+             JOIN iptv_sources s ON s.id = c.source_id
+             WHERE s.enabled = 1 AND c.group_name != ''
+             GROUP BY c.group_name
+             ORDER BY c.group_name COLLATE NOCASE ASC",
+        )?;
+        let rows = st.query_map([], |r| Ok(IptvGroup { name: r.get(0)?, count: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn iptv_channels(
+        &self,
+        viewer: i64,
+        group: Option<&str>,
+        q: Option<&str>,
+        source_id: Option<i64>,
+        favorites_only: bool,
+    ) -> Result<Vec<IptvChannel>> {
+        let conn = self.conn();
+        let mut sql = String::from(
+            "SELECT c.id, c.source_id, c.tvg_id, c.name, c.group_name, c.logo, c.url,
+                    c.user_agent, c.referrer, c.position, c.updated_at,
+                    (f.channel_id IS NOT NULL) AS favorite
+             FROM iptv_channels c
+             JOIN iptv_sources s ON s.id = c.source_id
+             LEFT JOIN iptv_favorites f ON f.channel_id = c.id AND f.viewer_id = ?1
+             WHERE s.enabled = 1",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![viewer.into()];
+        if let Some(g) = group.map(str::trim).filter(|g| !g.is_empty()) {
+            args.push(g.to_string().into());
+            sql.push_str(&format!(" AND c.group_name = ?{}", args.len()));
+        }
+        if let Some(sid) = source_id {
+            args.push(sid.into());
+            sql.push_str(&format!(" AND c.source_id = ?{}", args.len()));
+        }
+        if favorites_only {
+            sql.push_str(" AND f.channel_id IS NOT NULL");
+        }
+        if let Some(query) = q.map(str::trim).filter(|q| !q.is_empty()) {
+            let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            args.push(pattern.into());
+            let idx = args.len();
+            sql.push_str(&format!(" AND (c.name LIKE ?{idx} ESCAPE '\\' OR c.group_name LIKE ?{idx} ESCAPE '\\')"));
+        }
+        sql.push_str(" ORDER BY c.source_id ASC, c.position ASC, c.id ASC");
+
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args.iter()), iptv_channel_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Load a single channel from an enabled source.
+    pub fn iptv_channel(&self, viewer: i64, id: i64) -> Result<Option<IptvChannel>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT c.id, c.source_id, c.tvg_id, c.name, c.group_name, c.logo, c.url,
+                        c.user_agent, c.referrer, c.position, c.updated_at,
+                        (f.channel_id IS NOT NULL) AS favorite
+                 FROM iptv_channels c
+                 JOIN iptv_sources s ON s.id = c.source_id
+                 LEFT JOIN iptv_favorites f ON f.channel_id = c.id AND f.viewer_id = ?1
+                 WHERE s.enabled = 1 AND c.id = ?2",
+                params![viewer, id],
+                iptv_channel_row,
+            )
+            .optional()?)
+    }
+
+    pub fn add_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO iptv_favorites (viewer_id, channel_id, added) VALUES (?1, ?2, unixepoch())",
+            params![viewer, channel_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM iptv_favorites WHERE viewer_id = ?1 AND channel_id = ?2",
+            params![viewer, channel_id],
+        )?;
+        Ok(())
+    }
+
+    /// Return `(now, next)` EPG entries keyed by `(source_id, channel_tvg_id)` at `now` (unix secs).
+    pub fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT e.source_id, e.channel_tvg_id, e.start, e.stop, e.title, e.description
+             FROM iptv_epg e
+             JOIN iptv_sources s ON s.id = e.source_id
+             WHERE s.enabled = 1 AND e.stop > ?1
+             ORDER BY e.source_id ASC, e.channel_tvg_id ASC, e.start ASC",
+        )?;
+        let mut map: std::collections::HashMap<(i64, String), (Option<IptvNow>, Option<IptvNext>)> =
+            std::collections::HashMap::new();
+        let rows = st.query_map([now], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (source_id, tvg_id, start, stop, title, description) = row?;
+            let entry = map.entry((source_id, tvg_id)).or_insert((None, None));
+            if start <= now && stop > now {
+                if entry.0.is_none() {
+                    entry.0 = Some(IptvNow { title, description, start, stop });
+                }
+            } else if start > now && entry.1.is_none() {
+                entry.1 = Some(IptvNext { title, start, stop });
+            }
+        }
+        Ok(map)
+    }
 }
+
+fn iptv_source_row(r: &Row) -> rusqlite::Result<IptvSource> {
+    Ok(IptvSource {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        url: r.get(2)?,
+        epg_url: r.get(3)?,
+        refresh_secs: r.get(4)?,
+        enabled: r.get(5)?,
+        last_refreshed: r.get(6)?,
+        last_error: r.get(7)?,
+        created_at: r.get(8)?,
+        channel_count: r.get(9)?,
+    })
+}
+
+fn iptv_channel_row(r: &Row) -> rusqlite::Result<IptvChannel> {
+    Ok(IptvChannel {
+        id: r.get(0)?,
+        source_id: r.get(1)?,
+        tvg_id: r.get(2)?,
+        name: r.get(3)?,
+        group_name: r.get(4)?,
+        logo: r.get(5)?,
+        url: r.get(6)?,
+        user_agent: r.get(7)?,
+        referrer: r.get(8)?,
+        position: r.get(9)?,
+        updated_at: r.get(10)?,
+        favorite: r.get(11)?,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IptvSource {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub epg_url: Option<String>,
+    pub refresh_secs: i64,
+    pub enabled: bool,
+    pub last_refreshed: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub channel_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IptvChannelInput {
+    pub tvg_id: String,
+    pub name: String,
+    pub group_name: String,
+    pub logo: String,
+    pub url: String,
+    pub user_agent: Option<String>,
+    pub referrer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IptvChannel {
+    pub id: i64,
+    pub source_id: i64,
+    pub tvg_id: String,
+    pub name: String,
+    pub group_name: String,
+    pub logo: String,
+    pub url: String,
+    pub user_agent: Option<String>,
+    pub referrer: Option<String>,
+    pub position: i64,
+    pub updated_at: i64,
+    pub favorite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IptvEpgProgram {
+    pub channel_tvg_id: String,
+    pub start: i64,
+    pub stop: i64,
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IptvGroup {
+    pub name: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IptvNow {
+    pub title: String,
+    pub description: String,
+    pub start: i64,
+    pub stop: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IptvNext {
+    pub title: String,
+    pub start: i64,
+    pub stop: i64,
+}
+
+pub type IptvEpgNowNextMap = std::collections::HashMap<(i64, String), (Option<IptvNow>, Option<IptvNext>)>;
 
 fn set_libraries(tx: &rusqlite::Transaction, viewer: i64, libraries: &[String]) -> Result<()> {
     tx.execute("DELETE FROM viewer_libraries WHERE viewer_id = ?1", [viewer])?;
@@ -923,5 +1399,120 @@ mod tests {
         let (all_title, total) = db.items_page(0, "A", Sort::Title, None, 0).unwrap();
         assert_eq!(total, 6);
         assert_eq!(all_title, db.items(0, "A").unwrap());
+    }
+
+    #[test]
+    fn iptv_refresh_preserves_channel_ids_and_favorites_and_cascades() {
+        let db = Db::memory();
+        let v1 = db.create_viewer("Alice", None, false, &[]).unwrap();
+        let v2 = db.create_viewer("Bob", None, false, &[]).unwrap();
+
+        let src = db.create_iptv_source("Main", "https://example.com/list.m3u", None, 21_600).unwrap();
+        let initial = vec![
+            IptvChannelInput {
+                tvg_id: "bbc1.uk".into(),
+                name: "BBC One".into(),
+                group_name: "UK".into(),
+                logo: "https://img/bbc1.png".into(),
+                url: "https://stream/old-bbc1.m3u8".into(),
+                user_agent: None,
+                referrer: None,
+            },
+            IptvChannelInput {
+                tvg_id: "".into(),
+                name: "Local Cam".into(),
+                group_name: "Cams".into(),
+                logo: "".into(),
+                url: "http://stream/cam1.ts".into(),
+                user_agent: None,
+                referrer: None,
+            },
+            IptvChannelInput {
+                tvg_id: "gone.tv".into(),
+                name: "Removed Soon".into(),
+                group_name: "Misc".into(),
+                logo: "".into(),
+                url: "http://stream/gone.m3u8".into(),
+                user_agent: None,
+                referrer: None,
+            },
+        ];
+        db.iptv_replace_channels(src.id, &initial, 1000).unwrap();
+        let chs = db.iptv_channels(v1, None, None, None, false).unwrap();
+        assert_eq!(chs.len(), 3);
+        let bbc_id = chs[0].id;
+        let cam_id = chs[1].id;
+        let gone_id = chs[2].id;
+
+        db.add_iptv_favorite(v1, bbc_id).unwrap();
+        db.add_iptv_favorite(v1, cam_id).unwrap();
+        db.add_iptv_favorite(v1, gone_id).unwrap();
+        db.add_iptv_favorite(v2, bbc_id).unwrap();
+
+        // Playlist update: BBC One URL changed (same tvg_id), Local Cam renamed (same URL),
+        // Removed Soon dropped, and a new channel added.
+        let updated = vec![
+            IptvChannelInput {
+                tvg_id: "bbc1.uk".into(),
+                name: "BBC One HD".into(),
+                group_name: "UK".into(),
+                logo: "https://img/bbc1-hd.png".into(),
+                url: "https://stream/new-bbc1.m3u8".into(),
+                user_agent: Some("Player/2".into()),
+                referrer: None,
+            },
+            IptvChannelInput {
+                tvg_id: "".into(),
+                name: "Local Cam HD".into(),
+                group_name: "Cams".into(),
+                logo: "".into(),
+                url: "http://stream/cam1.ts".into(),
+                user_agent: None,
+                referrer: None,
+            },
+            IptvChannelInput {
+                tvg_id: "news.us".into(),
+                name: "News".into(),
+                group_name: "News".into(),
+                logo: "".into(),
+                url: "https://stream/news.m3u8".into(),
+                user_agent: None,
+                referrer: None,
+            },
+        ];
+        db.iptv_replace_channels(src.id, &updated, 2000).unwrap();
+
+        let after = db.iptv_channels(v1, None, None, None, false).unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].id, bbc_id, "matched by tvg_id kept ID");
+        assert_eq!(after[0].name, "BBC One HD");
+        assert_eq!(after[0].url, "https://stream/new-bbc1.m3u8");
+        assert!(after[0].favorite, "v1 favorite survived URL change");
+
+        assert_eq!(after[1].id, cam_id, "matched by url kept ID");
+        assert_eq!(after[1].name, "Local Cam HD");
+        assert!(after[1].favorite, "v1 favorite survived rename");
+
+        assert!(!after[2].favorite);
+        assert_eq!(db.iptv_channel(v1, gone_id).unwrap(), None, "removed channel deleted");
+
+        // EPG now/next lookup
+        db.iptv_replace_epg(src.id, &[
+            IptvEpgProgram { channel_tvg_id: "bbc1.uk".into(), start: 900, stop: 1100, title: "Now Show".into(), description: "Live".into() },
+            IptvEpgProgram { channel_tvg_id: "bbc1.uk".into(), start: 1100, stop: 1200, title: "Next Show".into(), description: "Later".into() },
+        ]).unwrap();
+        let epg = db.iptv_epg_now_next(1000).unwrap();
+        let (now, next) = epg.get(&(src.id, "bbc1.uk".into())).unwrap();
+        assert_eq!(now.as_ref().unwrap().title, "Now Show");
+        assert_eq!(next.as_ref().unwrap().title, "Next Show");
+
+        // Deleting viewer cascades their favorites without affecting other viewers.
+        db.delete_viewer(v2).unwrap();
+        assert!(db.iptv_channel(v1, bbc_id).unwrap().unwrap().favorite);
+
+        // Deleting source cascades channels, EPG, and favorites.
+        assert!(db.delete_iptv_source(src.id).unwrap());
+        assert!(db.iptv_channels(v1, None, None, None, false).unwrap().is_empty());
+        assert!(db.iptv_epg_now_next(1000).unwrap().is_empty());
     }
 }

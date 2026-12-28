@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command};
 
 use crate::db::Item;
@@ -25,12 +26,24 @@ use crate::playback::{AudioMode, HlsPlan, VideoMode};
 pub const GOP: u32 = 6;
 const IDLE: Duration = Duration::from_secs(120);
 const WAIT: Duration = Duration::from_secs(60);
+const LIVE_WAIT: Duration = Duration::from_secs(15);
 
 pub struct Hls {
     root: PathBuf,
     ffmpeg: String,
     encoder: Encoder,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    live: Mutex<HashMap<String, Arc<LiveSession>>>,
+}
+
+pub struct LiveSession {
+    pub id: String,
+    url: String,
+    user_agent: Option<String>,
+    referrer: Option<String>,
+    dir: PathBuf,
+    child: tokio::sync::Mutex<Option<Child>>,
+    last_used: Mutex<Instant>,
 }
 
 pub struct Session {
@@ -64,7 +77,7 @@ impl Hls {
             std::fs::remove_dir_all(&root).with_context(|| format!("clearing {}", root.display()))?;
         }
         std::fs::create_dir_all(&root)?;
-        Ok(Self { root, ffmpeg, encoder, sessions: Mutex::default() })
+        Ok(Self { root, ffmpeg, encoder, sessions: Mutex::default(), live: Mutex::default() })
     }
 
     pub fn encoder(&self) -> &Encoder {
@@ -141,6 +154,122 @@ impl Hls {
             let _ = tokio::fs::remove_dir_all(&s.dir).await;
             tracing::info!(session = %s.id, "session closed");
         }
+
+        let idle_live: Vec<Arc<LiveSession>> = {
+            let mut live = self.live.lock().unwrap();
+            let ids: Vec<String> = live.iter()
+                .filter(|(_, s)| s.last_used.lock().unwrap().elapsed() > IDLE)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| live.remove(id)).collect()
+        };
+        for s in idle_live {
+            if let Some(mut child) = s.child.lock().await.take() {
+                let _ = child.kill().await;
+            }
+            let _ = tokio::fs::remove_dir_all(&s.dir).await;
+            tracing::info!(session = %s.id, "live session closed");
+        }
+    }
+
+    /// Create or reuse an on-demand live HLS repackaging session for an IPTV channel.
+    pub fn live_session(
+        &self,
+        channel_id: i64,
+        url: &str,
+        user_agent: Option<&str>,
+        referrer: Option<&str>,
+    ) -> Result<Arc<LiveSession>> {
+        let mut hasher = Sha256::new();
+        hasher.update(url.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(user_agent.unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(referrer.unwrap_or("").as_bytes());
+        let digest = hasher.finalize();
+        let short_hash = format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]);
+        let id = format!("live-{channel_id}-{short_hash}");
+
+        let mut live = self.live.lock().unwrap();
+        if let Some(s) = live.get(&id) {
+            *s.last_used.lock().unwrap() = Instant::now();
+            return Ok(s.clone());
+        }
+        let dir = self.root.join(&id);
+        std::fs::create_dir_all(&dir)?;
+        let session = Arc::new(LiveSession {
+            id: id.clone(),
+            url: url.to_string(),
+            user_agent: user_agent.map(str::to_string),
+            referrer: referrer.map(str::to_string),
+            dir,
+            child: tokio::sync::Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+        });
+        live.insert(id, session.clone());
+        Ok(session)
+    }
+
+    pub fn get_live(&self, id: &str) -> Option<Arc<LiveSession>> {
+        let s = self.live.lock().unwrap().get(id).cloned()?;
+        *s.last_used.lock().unwrap() = Instant::now();
+        Some(s)
+    }
+
+    /// Ensure the live repackager is running and return the current `index.m3u8`
+    /// with `query` (viewer token) appended to every segment URI.
+    pub async fn live_playlist(&self, s: &LiveSession, query: &str) -> Result<String> {
+        let playlist_path = s.dir.join("index.m3u8");
+        let deadline = Instant::now() + LIVE_WAIT;
+        loop {
+            {
+                let mut child_guard = s.child.lock().await;
+                let need_spawn = match child_guard.as_mut() {
+                    None => true,
+                    Some(c) => match c.try_wait()? {
+                        Some(status) => {
+                            child_guard.take();
+                            if !playlist_path.exists() {
+                                bail!("live ffmpeg exited ({status}) before writing playlist");
+                            }
+                            true
+                        }
+                        None => false,
+                    },
+                };
+                if need_spawn {
+                    let args = live_ffmpeg_args(s);
+                    tracing::info!(session = %s.id, "starting live ffmpeg");
+                    tracing::debug!("ffmpeg {}", args.join(" "));
+                    let child = Command::new(&self.ffmpeg)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::inherit())
+                        .kill_on_drop(true)
+                        .spawn()?;
+                    *child_guard = Some(child);
+                }
+            }
+            if let Ok(text) = tokio::fs::read_to_string(&playlist_path).await
+                && text.lines().any(|l| !l.is_empty() && !l.starts_with('#'))
+            {
+                return Ok(rewrite_live_playlist(&text, query));
+            }
+            if Instant::now() > deadline {
+                bail!("timed out waiting for live HLS playlist");
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    /// Path to a live HLS `.ts` segment, if it exists and has a safe filename.
+    pub fn live_segment(&self, s: &LiveSession, name: &str) -> Option<PathBuf> {
+        if !name.ends_with(".ts") || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return None;
+        }
+        let path = s.dir.join(name);
+        path.is_file().then_some(path)
     }
 
     /// Path of a finished segment (`Some(n)`) or the init segment (`None`),
@@ -350,6 +479,55 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
         dir.join("ffmpeg.m3u8").to_string_lossy().into_owned(),
     ]);
     a
+}
+
+fn live_ffmpeg_args(s: &LiveSession) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-nostdin", "-y"].map(String::from).to_vec();
+    if let Some(ua) = s.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
+        a.extend(["-user_agent".into(), ua.to_string()]);
+    }
+    if let Some(ref_url) = s.referrer.as_deref().filter(|s| !s.trim().is_empty()) {
+        a.extend(["-headers".into(), format!("Referer: {ref_url}\r\n")]);
+    }
+    if s.url.starts_with("http://") || s.url.starts_with("https://") {
+        a.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"].map(String::from));
+    }
+    a.extend([
+        "-i".into(),
+        s.url.clone(),
+        "-c".into(),
+        "copy".into(),
+        "-f".into(),
+        "hls".into(),
+        "-hls_time".into(),
+        "2".into(),
+        "-hls_list_size".into(),
+        "6".into(),
+        "-hls_flags".into(),
+        "delete_segments+append_list".into(),
+        "-hls_segment_filename".into(),
+        s.dir.join("seg%d.ts").to_string_lossy().into_owned(),
+        s.dir.join("index.m3u8").to_string_lossy().into_owned(),
+    ]);
+    a
+}
+
+fn rewrite_live_playlist(text: &str, query: &str) -> String {
+    if query.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(line);
+        } else {
+            out.push_str(trimmed);
+            out.push_str(query);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Convert an audio file Apple players can't open into AAC, once.

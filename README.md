@@ -106,6 +106,13 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/favorites` | the viewer's favorites in their folders, newest first: `{movies, episodes, tracks: [item], shows: [{library, name, episodes, cover}], albums: [album], artists: [{name, albums, tracks, cover}]}` |
 | `PUT /api/favorites`, `DELETE /api/favorites` | mark or unmark one: `{"type": "item", "id"}`, `{"type": "show", library, name}`, `{"type": "album", library?, album_artist, album}` (no `library`: in any folder) or `{"type": "artist", name}`. Items and albums carry `favorite: bool` |
 | `POST /api/scan` | owner only: rescan all libraries |
+| `GET /api/iptv/sources`, `POST /api/iptv/sources` | owner only: list or add M3U/M3U8 IPTV sources (`{name, url, epg_url?, refresh_secs?}`) |
+| `PUT /api/iptv/sources/{id}`, `DELETE /api/iptv/sources/{id}` | owner only: update or remove an IPTV source (cascades channels, EPG and favorites) |
+| `POST /api/iptv/sources/{id}/refresh` | owner only: trigger an immediate background refresh (`202 Accepted`) |
+| `GET /api/iptv/groups` | distinct IPTV channel groups across enabled sources: `[{name, count}]` |
+| `GET /api/iptv/channels?group=&q=&source_id=&favorites_only=` | IPTV channels from enabled sources with `favorite`, `now`, and `next` EPG entries |
+| `PUT /api/iptv/channels/{id}/favorite`, `DELETE /api/iptv/channels/{id}/favorite` | per-viewer IPTV channel favorites |
+| `GET /api/iptv/channels/{id}/play` | `{mode, url}`: direct HLS URL or on-demand live `ffmpeg` HLS repackaging |
 
 Remote access is up to you (Tailscale, a reverse proxy, ...). Sign-in is meant for a household, not the open internet: keep the server off it.
 
