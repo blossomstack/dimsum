@@ -122,8 +122,15 @@ struct ViewerOut {
     libraries: Option<Vec<String>>,
 }
 
-fn viewer_out(v: crate::db::Viewer, with_libraries: bool) -> ViewerOut {
-    ViewerOut { id: v.id, name: v.name, owner: v.owner, locked: v.secret.is_some(), libraries: with_libraries.then_some(v.libraries) }
+fn viewer_out(app: &App, v: crate::db::Viewer, with_libraries: bool) -> ViewerOut {
+    let libraries = with_libraries.then(|| {
+        if v.owner && !v.libraries_scoped {
+            app.config.libraries.iter().map(|l| l.name.clone()).collect()
+        } else {
+            v.libraries
+        }
+    });
+    ViewerOut { id: v.id, name: v.name, owner: v.owner, locked: v.secret.is_some(), libraries }
 }
 
 #[derive(Serialize)]
@@ -136,7 +143,7 @@ fn sign_in(app: &App, id: i64) -> Result<Json<SignedIn>> {
     let (token, hash) = auth::new_token()?;
     app.db.add_session(&hash, id)?;
     let v = app.db.viewer(id)?.ok_or_else(|| not_found("viewer"))?;
-    Ok(Json(SignedIn { token, viewer: viewer_out(v, false) }))
+    Ok(Json(SignedIn { token, viewer: viewer_out(app, v, false) }))
 }
 
 fn bad_request(msg: &str) -> Error {
@@ -184,7 +191,7 @@ async fn setup(State(app): Shared, Json(body): Json<SetupIn>) -> Result<Json<Sig
 
 /// Who can sign in on this server, for the profile picker.
 async fn viewers(State(app): Shared) -> Result<Json<Vec<ViewerOut>>> {
-    Ok(Json(app.db.viewers()?.into_iter().map(|v| viewer_out(v, false)).collect()))
+    Ok(Json(app.db.viewers()?.into_iter().map(|v| viewer_out(&app, v, false)).collect()))
 }
 
 #[derive(Deserialize)]
@@ -218,12 +225,12 @@ async fn logout(access: Access, State(app): Shared) -> Result<StatusCode> {
 
 async fn me(access: Access, State(app): Shared) -> Result<Json<ViewerOut>> {
     let v = app.db.viewer(access.viewer)?.ok_or_else(|| not_found("viewer"))?;
-    Ok(Json(viewer_out(v, false)))
+    Ok(Json(viewer_out(&app, v, false)))
 }
 
 async fn viewer(_: Owner, State(app): Shared, Path(id): Path<i64>) -> Result<Json<ViewerOut>> {
     let v = app.db.viewer(id)?.ok_or_else(|| not_found("viewer"))?;
-    Ok(Json(viewer_out(v, true)))
+    Ok(Json(viewer_out(&app, v, true)))
 }
 
 #[derive(Deserialize)]
@@ -231,9 +238,8 @@ struct ViewerIn {
     name: String,
     /// A viewer's PIN: absent keeps it, empty removes it. For the owner, a new password.
     pin: Option<String>,
-    /// Names of registered folders the viewer may see.
-    #[serde(default)]
-    libraries: Vec<String>,
+    /// Names of registered folders the viewer (or owner) may see; absent on PUT keeps existing selection.
+    libraries: Option<Vec<String>>,
 }
 
 fn valid_libraries(app: &App, libraries: Vec<String>) -> Result<Vec<String>> {
@@ -253,12 +259,12 @@ async fn create_viewer(_: Owner, State(app): Shared, Json(body): Json<ViewerIn>)
         }
         None => None,
     };
-    let libraries = valid_libraries(&app, body.libraries)?;
+    let libraries = valid_libraries(&app, body.libraries.unwrap_or_default())?;
     let id = app
         .db
         .create_viewer(&valid_name(&body.name)?, secret.as_deref(), false, &libraries)
         .map_err(|_| Error(StatusCode::CONFLICT, "a viewer with that name exists".into()))?;
-    Ok(Json(viewer_out(app.db.viewer(id)?.ok_or_else(|| not_found("viewer"))?, true)))
+    Ok(Json(viewer_out(&app, app.db.viewer(id)?.ok_or_else(|| not_found("viewer"))?, true)))
 }
 
 async fn update_viewer(_: Owner, State(app): Shared, Path(id): Path<i64>, Json(body): Json<ViewerIn>) -> Result<Json<ViewerOut>> {
@@ -272,11 +278,14 @@ async fn update_viewer(_: Owner, State(app): Shared, Path(id): Path<i64>, Json(b
             Some(Some(auth::hash_secret(new)?))
         }
     };
-    let libraries = if v.owner { Vec::new() } else { valid_libraries(&app, body.libraries)? };
+    let libraries = match body.libraries {
+        Some(libs) => Some(valid_libraries(&app, libs)?),
+        None => None,
+    };
     app.db
-        .update_viewer(id, &valid_name(&body.name)?, secret.as_ref().map(|s| s.as_deref()), &libraries)
+        .update_viewer(id, &valid_name(&body.name)?, secret.as_ref().map(|s| s.as_deref()), libraries.as_deref())
         .map_err(|_| Error(StatusCode::CONFLICT, "a viewer with that name exists".into()))?;
-    Ok(Json(viewer_out(app.db.viewer(id)?.ok_or_else(|| not_found("viewer"))?, true)))
+    Ok(Json(viewer_out(&app, app.db.viewer(id)?.ok_or_else(|| not_found("viewer"))?, true)))
 }
 
 async fn delete_viewer(_: Owner, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
@@ -359,10 +368,20 @@ struct LibraryOut {
     tracks: usize,
 }
 
+#[derive(Deserialize)]
+struct LibrariesIn {
+    /// Owner only: include every registered folder, even those hidden from the owner's own view.
+    all: Option<bool>,
+}
+
 /// The registered folders this viewer sees, with what's in them.
-async fn libraries(access: Access, State(app): Shared) -> Result<Json<Vec<LibraryOut>>> {
+async fn libraries(access: Access, State(app): Shared, Query(q): Query<LibrariesIn>) -> Result<Json<Vec<LibraryOut>>> {
+    let show_all = q.all == Some(true);
+    if show_all && !access.owner {
+        return Err(Error(StatusCode::FORBIDDEN, "only the owner can do that".into()));
+    }
     let mut out = Vec::new();
-    for lib in app.config.libraries.iter().filter(|l| access.sees_library(&l.name)) {
+    for lib in app.config.libraries.iter().filter(|l| show_all || access.sees_library(&l.name)) {
         let items = app.db.items(access.viewer, &lib.name)?;
         let tracks = items.iter().filter(|i| i.kind == "track").count();
         out.push(LibraryOut { name: lib.name.clone(), videos: items.len() - tracks, tracks });
@@ -2184,5 +2203,100 @@ mod tests {
         assert_eq!(headers.get("x-total-count").unwrap(), "3");
         assert_eq!(doc_page.as_array().unwrap().len(), 1);
         assert_eq!(doc_page[0]["name"], "CCTV-13");
+    }
+
+    #[tokio::test]
+    async fn owner_folder_selection_and_libraries_all_query() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+
+        let (status, owner) = s.call("POST", "/api/setup", None, json!({"name": "Mum", "password": "123456"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let owner_token = owner["token"].as_str().unwrap().to_string();
+        let owner_id = owner["viewer"]["id"].as_i64().unwrap();
+        let o = Some(owner_token.as_str());
+
+        let (_, kid) = s.call("POST", "/api/viewers", o, json!({"name": "Kid", "libraries": ["Kids"]})).await;
+        let (_, signed_kid) = s.call("POST", "/api/login", None, json!({"viewer": kid["id"]})).await;
+        let kid_token = signed_kid["token"].as_str().unwrap().to_string();
+        let k = Some(kid_token.as_str());
+
+        let cartoon = s.id("Cartoon");
+        let thriller = s.id("Thriller");
+
+        // New owner defaults to unscoped (sees all registered folders), and GET /api/viewers/{id} returns all of them.
+        assert!(!s.app.db.viewer(owner_id).unwrap().unwrap().libraries_scoped);
+        let (status, owner_detail) = s.call("GET", &format!("/api/viewers/{owner_id}"), o, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(owner_detail["libraries"], json!(["Kids", "Adults"]));
+        let (_, libs) = s.call("GET", "/api/libraries", o, null.clone()).await;
+        assert_eq!(libs, json!([{"name": "Kids", "videos": 1, "tracks": 1}, {"name": "Adults", "videos": 1, "tracks": 0}]));
+
+        // Updating owner's name without passing `libraries` keeps them unscoped.
+        let (status, updated) = s.call("PUT", &format!("/api/viewers/{owner_id}"), o, json!({"name": "Mom"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["name"], "Mom");
+        assert_eq!(updated["libraries"], json!(["Kids", "Adults"]));
+        assert!(!s.app.db.viewer(owner_id).unwrap().unwrap().libraries_scoped);
+
+        // Invalid folder name is rejected for owner too.
+        assert_eq!(
+            s.call("PUT", &format!("/api/viewers/{owner_id}"), o, json!({"name": "Mom", "libraries": ["Nope"]})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Scoping owner to ["Kids"] hides Adults across all viewer-scoped endpoints.
+        let (status, scoped) = s.call("PUT", &format!("/api/viewers/{owner_id}"), o, json!({"name": "Mom", "libraries": ["Kids"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(scoped["libraries"], json!(["Kids"]));
+        assert!(s.app.db.viewer(owner_id).unwrap().unwrap().libraries_scoped);
+
+        assert_eq!(s.call("GET", "/api/libraries", o, null.clone()).await.1, json!([{"name": "Kids", "videos": 1, "tracks": 1}]));
+        assert_eq!(s.call("GET", "/api/libraries/Kids/items", o, null.clone()).await.0, StatusCode::OK);
+        assert_eq!(s.call("GET", "/api/libraries/Adults/items", o, null.clone()).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call("GET", &format!("/api/items/{cartoon}"), o, null.clone()).await.0, StatusCode::OK);
+        assert_eq!(s.call("GET", &format!("/api/items/{thriller}"), o, null.clone()).await.0, StatusCode::NOT_FOUND);
+        let (_, found_thriller) = s.call("GET", "/api/search?q=thriller", o, null.clone()).await;
+        assert!(titles(&found_thriller).is_empty());
+        let (_, found_cartoon) = s.call("GET", "/api/search?q=cartoon", o, null.clone()).await;
+        assert_eq!(titles(&found_cartoon), ["Cartoon"]);
+        let (_, recent) = s.call("GET", "/api/recent", o, null.clone()).await;
+        let recent_titles: Vec<&str> = recent.as_array().unwrap().iter().map(|e| e["title"].as_str().unwrap()).collect();
+        assert_eq!(recent_titles, ["Cartoon"]);
+
+        // Owner still sees all registered folders via `?all=true` and retains admin access.
+        let (status, all_libs) = s.call("GET", "/api/libraries?all=true", o, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(all_libs, json!([{"name": "Kids", "videos": 1, "tracks": 1}, {"name": "Adults", "videos": 1, "tracks": 0}]));
+        assert_eq!(s.call("POST", "/api/scan", o, null.clone()).await.0, StatusCode::ACCEPTED);
+
+        // Non-owners get 403 on `?all=true`, unauthenticated gets 401.
+        assert_eq!(s.call("GET", "/api/libraries?all=true", k, null.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(s.call("GET", "/api/libraries?all=true", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+
+        // Updating owner's name or password without `libraries` preserves their scoped selection.
+        let (status, renamed) = s.call("PUT", &format!("/api/viewers/{owner_id}"), o, json!({"name": "Mum", "pin": "newpass1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(renamed["libraries"], json!(["Kids"]));
+        // Password change signs out old token; sign back in with new password.
+        assert_eq!(s.call("GET", "/api/libraries", o, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+        let (status, signed_owner) = s.call("POST", "/api/login", None, json!({"viewer": owner_id, "secret": "newpass1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let owner_token2 = signed_owner["token"].as_str().unwrap().to_string();
+        let o2 = Some(owner_token2.as_str());
+        assert_eq!(s.call("GET", "/api/libraries", o2, null.clone()).await.1, json!([{"name": "Kids", "videos": 1, "tracks": 1}]));
+
+        // Owner can deselect all folders explicitly, yet still list all via `?all=true` and re-enable them.
+        let (status, empty_owner) = s.call("PUT", &format!("/api/viewers/{owner_id}"), o2, json!({"name": "Mum", "libraries": []})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty_owner["libraries"], json!([]));
+        assert_eq!(s.call("GET", "/api/libraries", o2, null.clone()).await.1, json!([]));
+        assert_eq!(s.call("GET", "/api/libraries?all=true", o2, null.clone()).await.1, all_libs);
+
+        let (status, restored) = s.call("PUT", &format!("/api/viewers/{owner_id}"), o2, json!({"name": "Mum", "libraries": ["Kids", "Adults"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(restored["libraries"], json!(["Adults", "Kids"]));
+        assert_eq!(s.call("GET", "/api/libraries", o2, null.clone()).await.1, all_libs);
+        assert_eq!(s.call("GET", &format!("/api/items/{thriller}"), o2, null.clone()).await.0, StatusCode::OK);
     }
 }
