@@ -423,7 +423,7 @@ struct NowPlayingCard: View {
     var body: some View {
         let audio = model.audio
         if let track = audio.current {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Button { expanded = true } label: {
                     HStack(spacing: 12) {
                         ArtView(url: model.cover(track), aspect: 1, title: track.album ?? track.title, symbol: "music.note")
@@ -432,7 +432,7 @@ struct NowPlayingCard: View {
                             Text(track.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                             Text(track.artist ?? "").font(.caption).foregroundStyle(DS.Color.secondary).lineLimit(1)
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
                     }
                     .contentShape(Rectangle())
                 }
@@ -445,6 +445,17 @@ struct NowPlayingCard: View {
                     .accessibilityLabel(audio.isPlaying ? "Pause" : "Play")
                 Button { audio.next() } label: { Image(systemName: "forward.fill").font(.title3) }
                     .accessibilityLabel("Next")
+                if !audio.isPlaying {
+                    Button { audio.stop() } label: {
+                        Image(systemName: "xmark")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(DS.Color.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Dismiss")
+                    .accessibilityIdentifier("mini-player-dismiss")
+                }
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)

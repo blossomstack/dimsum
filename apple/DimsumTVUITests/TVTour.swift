@@ -426,13 +426,20 @@ final class TVTour: XCTestCase {
         sleep(1)
         shot("tv-l1-live-tv")
 
-        select(app.buttons["live-filter:News"].firstMatch, "News group filter")
-        XCTAssertTrue(worldNews.waitForExistence(timeout: 5), "World News 24 in News group")
+        // Select World Channels source -> clean Documentary category appears.
+        select(app.buttons["live-source:World Channels"].firstMatch, "World Channels source")
+        let docFilter = app.buttons["live-filter:Documentary"].firstMatch
+        XCTAssertTrue(docFilter.waitForExistence(timeout: 10), "Clean Documentary category for World Channels")
+        select(docFilter, "Documentary category")
+        let cctv = app.buttons.matching(identifier: "channel:CCTV-9 Documentary").firstMatch
+        XCTAssertTrue(cctv.waitForExistence(timeout: 10), "CCTV-9 Documentary visible")
         remote.press(.down)
         sleep(1)
-        shot("tv-l2-live-tv-group")
+        shot("tv-l2-live-tv-source")
 
+        select(app.buttons["live-source:All"].firstMatch, "All Sources")
         select(app.buttons["live-filter:All"].firstMatch, "All filter")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 10), "World News 24 back")
         focus(worldNews, "World News 24")
         remote.press(.select, forDuration: 1.5)
         let addFav = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Add to Favorites'")).firstMatch

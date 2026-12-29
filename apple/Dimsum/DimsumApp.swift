@@ -71,27 +71,44 @@ struct RootView: View {
         #else
         let video = libraries.filter { $0.videos > 0 }
         let music = libraries.filter { $0.tracks > 0 }
-        TabView {
+        @Bindable var bindable = model
+        TabView(selection: $bindable.selectedIOSTab) {
             if !video.isEmpty {
-                HomeView().tabItem { Label("Home", systemImage: "house") }
-                BrowseView().tabItem { Label("Movies & Shows", systemImage: "film.stack") }
+                HomeView()
+                    .tabItem { Label("Home", systemImage: "house") }
+                    .tag(IOSTab.home)
+                BrowseView()
+                    .tabItem { Label("Movies & Shows", systemImage: "film.stack") }
+                    .tag(IOSTab.browse)
             }
             if model.hasLiveTV {
-                LiveTVView().tabItem { Label("Live TV", systemImage: "tv") }
+                LiveTVView()
+                    .tabItem { Label("Live TV", systemImage: "tv") }
+                    .tag(IOSTab.liveTV)
             }
             if !music.isEmpty {
-                MusicView().tabItem { Label("Music", systemImage: "music.note") }
+                MusicView()
+                    .tabItem { Label("Music", systemImage: "music.note") }
+                    .tag(IOSTab.music)
             }
-            SearchView().tabItem { Label("Search", systemImage: "magnifyingglass") }
+            SearchView()
+                .tabItem { Label("Search", systemImage: "magnifyingglass") }
+                .tag(IOSTab.search)
         }
         .sheet(isPresented: Binding(get: { model.showProfile }, set: { model.showProfile = $0 })) {
             ProfileView()
                 .preferredColorScheme(.dark)
         }
         .safeAreaInset(edge: .bottom) {
-            // Hidden while typing, when the tab bar it sits on is under the keyboard.
-            if !typing { NowPlayingCard().padding(.horizontal).padding(.bottom, 56) }
+            // Hidden while typing, or when paused on video/Live TV tabs.
+            if !typing && model.showMiniPlayer {
+                NowPlayingCard()
+                    .padding(.horizontal)
+                    .padding(.bottom, 56)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.easeInOut(duration: 0.2), value: model.showMiniPlayer)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in typing = true }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in typing = false }
         #endif
@@ -109,6 +126,11 @@ struct RootView: View {
             model.viewer = try await api.me()
             let found = try await api.libraries()
             model.libraries = found
+            #if os(iOS)
+            if !found.contains(where: { $0.videos > 0 }) && (model.selectedIOSTab == .home || model.selectedIOSTab == .browse) {
+                model.selectedIOSTab = found.contains(where: { $0.tracks > 0 }) ? .music : .search
+            }
+            #endif
             libraries = found
             await model.loadFavorites()
             await model.loadIPTV(includeSources: model.viewer?.owner == true)

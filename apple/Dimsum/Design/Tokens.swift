@@ -157,7 +157,7 @@ private struct MiniPlayerClearance: ViewModifier {
     @Environment(AppModel.self) private var model
 
     func body(content: Content) -> some View {
-        content.safeAreaPadding(.bottom, model.audio.current != nil ? 76 : 0)
+        content.safeAreaPadding(.bottom, model.showMiniPlayer ? 76 : 0)
     }
 }
 #endif
