@@ -48,7 +48,7 @@ struct MusicView: View {
             .profileToolbarButton()
             .musicDestinations()
             .onAppear { visits += 1 }
-            .task { await model.loadMusic() }
+            .task(id: model.progressVersion) { await model.loadMusic() }
             #if !os(tvOS)
             .refreshable {
                 await model.loadMusic(force: true)

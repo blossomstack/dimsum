@@ -489,6 +489,18 @@ struct API {
         try await get("/api/libraries")
     }
 
+    /// Every registered folder on the server, for the owner's viewer editor;
+    /// falls back to `libraries()` on older servers or if forbidden.
+    func allLibraries() async throws -> [Library] {
+        do {
+            return try await get("/api/libraries?all=true")
+        } catch let failure as API.Failure where failure.code == 401 {
+            throw failure
+        } catch {
+            return try await libraries()
+        }
+    }
+
     func items(in library: Library) async throws -> [Item] {
         try await get("/api/libraries/\(escape(library.name))/items")
     }

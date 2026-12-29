@@ -427,6 +427,8 @@ final class AppModel {
     private(set) var videos: VideoCatalog?
     /// Recently added films and shows from `/api/recent`; nil if not yet loaded or unsupported (404).
     private(set) var recent: [RecentEntry]?
+    /// Items in progress from `/api/continue`.
+    private(set) var continueWatching: [Item] = []
     /// True when at least one video library still has more pages to load.
     private(set) var hasMoreVideos = false
     private(set) var isLoadingMoreVideos = false
@@ -439,11 +441,20 @@ final class AppModel {
     private func resetVideos() {
         videos = nil
         recent = nil
+        continueWatching = []
         hasMoreVideos = false
         isLoadingMoreVideos = false
         videoItems = []
         libraryOffsets = [:]
         libraryTotals = [:]
+    }
+
+    @MainActor
+    func loadContinueWatching() async {
+        guard let api else { return }
+        if let items = try? await api.continueWatching() {
+            continueWatching = items
+        }
     }
 
     @MainActor
@@ -533,6 +544,38 @@ final class AppModel {
         } else {
             music = MusicCatalog(tracks: tracks)
         }
+    }
+
+    /// Re-fetches the viewer's visible libraries and refreshes all catalogs immediately.
+    @MainActor
+    func reloadLibraries() async {
+        guard let api, token != nil else { return }
+        guard let found = try? await api.libraries() else { return }
+        libraries = found
+        #if os(iOS)
+        let hasVideo = found.contains { $0.videos > 0 }
+        let hasMusic = found.contains { $0.tracks > 0 }
+        if !hasVideo && (selectedIOSTab == .home || selectedIOSTab == .browse) {
+            selectedIOSTab = hasLiveTV ? .liveTV : (hasMusic ? .music : .search)
+        } else if !hasMusic && selectedIOSTab == .music {
+            selectedIOSTab = hasVideo ? .home : (hasLiveTV ? .liveTV : .search)
+        }
+        #endif
+        resetVideos()
+        music = nil
+        favorites.reset()
+
+        async let contTask: Void = loadContinueWatching()
+        async let recentTask: Void = loadRecent(limit: 20)
+        async let videosTask: Void = loadVideos()
+        async let favTask: Void = loadFavorites()
+        if found.contains(where: { $0.tracks > 0 }) {
+            async let musicTask: Void = loadMusic(force: true)
+            _ = await (contTask, recentTask, videosTask, favTask, musicTask)
+        } else {
+            _ = await (contTask, recentTask, videosTask, favTask)
+        }
+        progressVersion += 1
     }
 
     /// Accepts "host", "host:port" or a full URL; the server's default port is 8096.
