@@ -67,6 +67,7 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 | `data_dir` | *(required)* | Directory for `dimsum.db`, transcodes, and caches |
 | `fetch_covers` | `false` | Look up missing album covers in the background (≤1 req/s; local and embedded art always win; audio files are never modified) |
 | `scan_interval_secs` | `900` | Seconds between background library rescans (`0` disables periodic rescans; startup and manual scans still run) |
+| `iptv_proxy` | `null` | Optional outbound proxy URL (`socks5h://`, `socks5://`, `http://`, `https://`) for all IPTV outbound traffic (M3U/EPG, streams, logos); overridable via `DIMSUM_IPTV_PROXY`. When set, live playback and channel logos proxy through the server with sanitized headers so clients never contact upstream hosts directly |
 | `ffmpeg` | `{}` | Paths (`ffmpeg`, `ffprobe`) and hardware encoding (`hwaccel`, `vaapi_device`) |
 | `libraries` | `[]` | List of `{name, path}` media folders |
 
@@ -114,7 +115,10 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/iptv/groups?source_id=` | clean individual IPTV channel categories across enabled sources (or one source), sorted by `count` descending: `[{name, count}]` |
 | `GET /api/iptv/channels?group=&q=&source_id=&favorites_only=&limit=&offset=` | IPTV channels from enabled sources with clean `group`, `groups`, `favorite`, `now`, and `next` EPG entries. Optional paging (`X-Total-Count` carries the total matching channels) |
 | `PUT /api/iptv/channels/{id}/favorite`, `DELETE /api/iptv/channels/{id}/favorite` | per-viewer IPTV channel favorites |
-| `GET /api/iptv/channels/{id}/play` | `{mode, url}`: direct HLS URL or on-demand live `ffmpeg` HLS repackaging |
+| `GET /api/iptv/channels/{id}/play` | `{mode, url}`: direct HLS URL (when `iptv_proxy` is unset), proxied HLS manifest (`/manifest.m3u8`), or on-demand live `ffmpeg` HLS repackaging |
+| `GET /api/iptv/channels/{id}/manifest.m3u8` | Server-proxied HLS manifest with variant playlists, segments, and `#EXT-X-KEY`/`#EXT-X-MAP` URIs rewritten to HMAC-signed `/proxy` URLs |
+| `GET /api/iptv/channels/{id}/proxy?u=&s=&kind=` | HMAC-verified IPTV HLS sub-playlist/segment proxy (prevents open-proxy/SSRF abuse) |
+| `GET /api/iptv/channels/{id}/logo` | Server-proxied, disk-cached channel logo (`data_dir/cache/iptv-logos/`) |
 
 Remote access is up to you (Tailscale, a reverse proxy, ...). Sign-in is meant for a household, not the open internet: keep the server off it.
 

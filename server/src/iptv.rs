@@ -3,24 +3,32 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::db::{Db, IptvChannelInput, IptvEpgProgram};
 
+pub const DEFAULT_IPTV_USER_AGENT: &str = "VLC/3.0.20";
 pub const DEFAULT_REFRESH_SECS: i64 = 21_600; // 6 hours
 pub const MIN_REFRESH_SECS: i64 = 60;
 pub const MAX_M3U_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_EPG_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_EPG_DECOMPRESSED_BYTES: usize = 100 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_LOGO_BYTES: usize = 2 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const M3U_TIMEOUT: Duration = Duration::from_secs(20);
 const EPG_TIMEOUT: Duration = Duration::from_secs(30);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
+const LOGO_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TICK: Duration = Duration::from_secs(60);
 const ERROR_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_REFRESHES: usize = 4;
@@ -52,12 +60,8 @@ pub fn validate_http_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// True when the channel can be played directly by HLS-capable clients (AVPlayer)
-/// without server-side repackaging.
-pub fn is_direct_hls(url: &str, user_agent: Option<&str>, referrer: Option<&str>) -> bool {
-    if user_agent.is_some_and(|s| !s.trim().is_empty()) || referrer.is_some_and(|s| !s.trim().is_empty()) {
-        return false;
-    }
+/// True when the URL looks like an HLS playlist (`.m3u8`).
+pub fn is_hls_url(url: &str) -> bool {
     let no_frag = url.split('#').next().unwrap_or(url);
     let (path, query) = match no_frag.split_once('?') {
         Some((p, q)) => (p, q),
@@ -68,6 +72,15 @@ pub fn is_direct_hls(url: &str, user_agent: Option<&str>, referrer: Option<&str>
     }
     let q = query.to_ascii_lowercase();
     q.contains(".m3u8") || q.contains("format=m3u8") || q.contains("output=m3u8") || q.contains("type=m3u8")
+}
+
+/// True when the channel can be played directly by HLS-capable clients (AVPlayer)
+/// without server-side repackaging.
+pub fn is_direct_hls(url: &str, user_agent: Option<&str>, referrer: Option<&str>) -> bool {
+    if user_agent.is_some_and(|s| !s.trim().is_empty()) || referrer.is_some_and(|s| !s.trim().is_empty()) {
+        return false;
+    }
+    is_hls_url(url)
 }
 
 /// Split a raw M3U `group-title` value on `;` and `|`, trimming whitespace,
@@ -634,10 +647,13 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// Background IPTV refresh coordinator.
+/// Background IPTV refresh coordinator and outbound HTTP client.
 pub struct Iptv {
     db: Db,
     client: reqwest::Client,
+    proxy_enabled: bool,
+    hmac_key: [u8; 32],
+    logo_cache_dir: PathBuf,
     tx: mpsc::UnboundedSender<i64>,
     rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<i64>>>,
     in_flight: Arc<Mutex<HashSet<i64>>>,
@@ -646,22 +662,210 @@ pub struct Iptv {
 }
 
 impl Iptv {
-    pub fn new(db: Db) -> Result<Self> {
-        let client = reqwest::Client::builder()
+    pub fn new(db: Db, proxy_url: Option<&str>, logo_cache_dir: PathBuf) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent(concat!("dimsum/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("building IPTV HTTP client")?;
+            .referer(false)
+            .user_agent(DEFAULT_IPTV_USER_AGENT);
+        let proxy_url = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+        let proxy_enabled = if let Some(url) = proxy_url {
+            crate::config::validate_iptv_proxy(url)?;
+            builder = builder.proxy(reqwest::Proxy::all(url).context("configuring IPTV proxy")?);
+            true
+        } else {
+            false
+        };
+        let client = builder.build().context("building IPTV HTTP client")?;
+        let mut hmac_key = [0u8; 32];
+        getrandom::fill(&mut hmac_key).map_err(|e| anyhow::anyhow!("generating IPTV HMAC key: {e}"))?;
         let (tx, rx) = mpsc::unbounded_channel();
         Ok(Self {
             db,
             client,
+            proxy_enabled,
+            hmac_key,
+            logo_cache_dir,
             tx,
             rx: tokio::sync::Mutex::new(Some(rx)),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             last_failure: Arc::new(Mutex::new(HashMap::new())),
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REFRESHES)),
         })
+    }
+
+    pub fn has_proxy(&self) -> bool {
+        self.proxy_enabled
+    }
+
+    /// Build a sanitized outbound GET request for IPTV traffic (streams, manifests,
+    /// segments, logos). Applies explicit `#EXTVLCOPT` `User-Agent` (defaulting to
+    /// `DEFAULT_IPTV_USER_AGENT`) and explicit `#EXTVLCOPT` `Referer` only when set.
+    pub fn build_request(
+        &self,
+        url: &str,
+        user_agent: Option<&str>,
+        referrer: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let ua = user_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_IPTV_USER_AGENT);
+        let mut req = self.client.get(url).header(reqwest::header::USER_AGENT, ua);
+        if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::REFERER, ref_url);
+        }
+        req
+    }
+
+    /// Compute an HMAC-SHA256 hex signature binding `(channel_id, url)` to this server process.
+    pub fn sign_proxy_url(&self, channel_id: i64, url: &str) -> String {
+        let msg = format!("{channel_id}\0{url}");
+        let mac = hmac_sha256(&self.hmac_key, msg.as_bytes());
+        hex_lower(&mac)
+    }
+
+    /// Constant-time verification of a proxy URL signature.
+    pub fn verify_proxy_url(&self, channel_id: i64, url: &str, sig: &str) -> bool {
+        let expected = self.sign_proxy_url(channel_id, url);
+        if sig.len() != expected.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (a, b) in sig.bytes().zip(expected.bytes()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+
+    /// Rewrite an HLS manifest so every variant playlist, media segment, and
+    /// `#EXT-X-KEY` / `#EXT-X-MAP` / `#EXT-X-MEDIA` URI routes through this server's
+    /// HMAC-signed `/api/iptv/channels/{id}/proxy` endpoint.
+    pub fn rewrite_hls_manifest(
+        &self,
+        manifest: &str,
+        base_url: &reqwest::Url,
+        channel_id: i64,
+        token: &str,
+    ) -> String {
+        let encoded_token = percent_encode_query(token);
+        let make_proxy = |resolved: &reqwest::Url, is_playlist: bool| -> String {
+            let sig = self.sign_proxy_url(channel_id, resolved.as_str());
+            let encoded_u = percent_encode_query(resolved.as_str());
+            if is_playlist {
+                format!("/api/iptv/channels/{channel_id}/proxy?u={encoded_u}&s={sig}&kind=m3u8&t={encoded_token}")
+            } else {
+                format!("/api/iptv/channels/{channel_id}/proxy?u={encoded_u}&s={sig}&t={encoded_token}")
+            }
+        };
+
+        let mut out = String::with_capacity(manifest.len() + 256);
+        let mut next_is_variant = false;
+
+        for raw_line in manifest.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                out.push('\n');
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                if starts_with_ignore_ascii_case(trimmed, "#EXT-X-STREAM-INF:") {
+                    next_is_variant = true;
+                    out.push_str(trimmed);
+                } else if starts_with_ignore_ascii_case(trimmed, "#EXT-X-") && trimmed.contains("URI=\"") {
+                    let is_playlist_tag = starts_with_ignore_ascii_case(trimmed, "#EXT-X-MEDIA:")
+                        || starts_with_ignore_ascii_case(trimmed, "#EXT-X-I-FRAME-STREAM-INF:")
+                        || starts_with_ignore_ascii_case(trimmed, "#EXT-X-RENDITION-REPORT:");
+                    out.push_str(&rewrite_tag_uris(trimmed, base_url, is_playlist_tag, &make_proxy));
+                } else {
+                    out.push_str(trimmed);
+                }
+                out.push('\n');
+                continue;
+            }
+
+            if let Ok(resolved) = base_url.join(trimmed)
+                && matches!(resolved.scheme(), "http" | "https")
+            {
+                let is_playlist = next_is_variant || is_hls_url(resolved.as_str());
+                out.push_str(&make_proxy(&resolved, is_playlist));
+            } else {
+                out.push_str(trimmed);
+            }
+            next_is_variant = false;
+            out.push('\n');
+        }
+
+        out
+    }
+
+    /// Fetch an upstream HLS manifest via the IPTV client (with proxy & sanitized headers),
+    /// returning the final URL after redirects and the UTF-8 playlist text.
+    pub async fn fetch_manifest(
+        &self,
+        url: &str,
+        user_agent: Option<&str>,
+        referrer: Option<&str>,
+    ) -> Result<(reqwest::Url, String)> {
+        let res = self
+            .build_request(url, user_agent, referrer)
+            .timeout(MANIFEST_TIMEOUT)
+            .send()
+            .await
+            .with_context(|| format!("fetching manifest {url}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            bail!("HTTP {status} fetching manifest");
+        }
+        let final_url = res.url().clone();
+        let bytes = read_capped_body(res, MAX_MANIFEST_BYTES).await?;
+        Ok((final_url, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Fetch a channel logo (from on-disk cache if present, else via the IPTV client
+    /// with proxy & sanitized headers), returning `(bytes, content_type)`.
+    pub async fn fetch_logo(
+        &self,
+        url: &str,
+        user_agent: Option<&str>,
+        referrer: Option<&str>,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        let key = hex_lower(&Sha256::digest(url.as_bytes()));
+        let cache_path = self.logo_cache_dir.join(format!("{key}.bin"));
+        if let Ok(bytes) = tokio::fs::read(&cache_path).await
+            && !bytes.is_empty()
+        {
+            let ct = detect_image_content_type(&bytes);
+            return Ok((bytes, ct));
+        }
+
+        let res = self
+            .build_request(url, user_agent, referrer)
+            .timeout(LOGO_TIMEOUT)
+            .send()
+            .await
+            .with_context(|| format!("fetching logo {url}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            bail!("HTTP {status} fetching logo");
+        }
+        let bytes = read_capped_body(res, MAX_LOGO_BYTES).await?;
+        if bytes.is_empty() {
+            bail!("empty logo response");
+        }
+
+        if tokio::fs::create_dir_all(&self.logo_cache_dir).await.is_ok() {
+            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = self
+                .logo_cache_dir
+                .join(format!("{key}.tmp.{}.{seq}", std::process::id()));
+            if tokio::fs::write(&tmp_path, &bytes).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp_path, &cache_path).await;
+            }
+        }
+
+        let ct = detect_image_content_type(&bytes);
+        Ok((bytes, ct))
     }
 
     /// Queue an immediate background refresh for `source_id`. Non-blocking.
@@ -798,7 +1002,7 @@ impl Iptv {
 }
 
 async fn fetch_capped(client: &reqwest::Client, url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>> {
-    let mut res = client
+    let res = client
         .get(url)
         .timeout(timeout)
         .send()
@@ -808,6 +1012,11 @@ async fn fetch_capped(client: &reqwest::Client, url: &str, timeout: Duration, ma
     if !status.is_success() {
         bail!("HTTP {status} fetching {url}");
     }
+    read_capped_body(res, max_bytes).await
+}
+
+/// Read an HTTP response body up to `max_bytes`.
+pub async fn read_capped_body(mut res: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     if let Some(len) = res.content_length()
         && len as usize > max_bytes
     {
@@ -821,6 +1030,113 @@ async fn fetch_capped(client: &reqwest::Client, url: &str, timeout: Duration, ma
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// RFC 3986 percent-encoding for URL query parameter values.
+pub fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn rewrite_tag_uris(
+    line: &str,
+    base_url: &reqwest::Url,
+    is_playlist_tag: bool,
+    make_proxy: &impl Fn(&reqwest::Url, bool) -> String,
+) -> String {
+    let mut out = String::with_capacity(line.len() + 128);
+    let mut rest = line;
+    while let Some(pos) = rest.find("URI=\"") {
+        let prefix = &rest[..pos];
+        let valid_boundary = prefix
+            .bytes()
+            .next_back()
+            .is_none_or(|b| matches!(b, b':' | b',' | b' ' | b'\t'));
+        out.push_str(prefix);
+        out.push_str("URI=\"");
+        rest = &rest[pos + 5..];
+        if !valid_boundary {
+            continue;
+        }
+        let Some(end_quote) = rest.find('"') else {
+            out.push_str(rest);
+            return out;
+        };
+        let uri_val = &rest[..end_quote];
+        if let Ok(resolved) = base_url.join(uri_val)
+            && matches!(resolved.scheme(), "http" | "https")
+        {
+            let is_playlist = is_playlist_tag || is_hls_url(resolved.as_str());
+            out.push_str(&make_proxy(&resolved, is_playlist));
+        } else {
+            out.push_str(uri_val);
+        }
+        out.push('"');
+        rest = &rest[end_quote + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Sniff an image `Content-Type` from leading magic bytes.
+pub fn detect_image_content_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        "image/x-icon"
+    } else {
+        let head = std::str::from_utf8(&bytes[..bytes.len().min(256)]).unwrap_or("").trim_start();
+        if head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg")) {
+            "image/svg+xml"
+        } else {
+            "application/octet-stream"
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1021,7 +1337,8 @@ mod tests {
         });
 
         let db = Db::memory();
-        let iptv = Iptv::new(db.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let iptv = Iptv::new(db.clone(), None, dir.path().join("logos")).unwrap();
         let src = db.create_iptv_source("Mock", &format!("{base}/list.m3u"), None, 21_600).unwrap();
 
         // First refresh succeeds: indexes channel + auto-discovered EPG.
@@ -1062,5 +1379,145 @@ mod tests {
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         let y = y + i64::from(m <= 2);
         format!("{y:04}{m:02}{d:02}{hour:02}{min:02}{sec:02} +0000")
+    }
+
+    #[tokio::test]
+    async fn outbound_headers_are_sanitized() {
+        use axum::Router;
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+
+        #[derive(Debug)]
+        struct CapturedHeaders {
+            ua: Option<String>,
+            referer: Option<String>,
+            accept_language: Option<String>,
+            x_forwarded_for: Option<String>,
+            x_real_ip: Option<String>,
+            cookie: Option<String>,
+        }
+
+        let captured: Arc<Mutex<Vec<CapturedHeaders>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+
+        let router = Router::new().route(
+            "/check",
+            get(move |headers: HeaderMap| {
+                let cap = cap.clone();
+                async move {
+                    let h = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    cap.lock().unwrap().push(CapturedHeaders {
+                        ua: h("user-agent"),
+                        referer: h("referer"),
+                        accept_language: h("accept-language"),
+                        x_forwarded_for: h("x-forwarded-for"),
+                        x_real_ip: h("x-real-ip"),
+                        cookie: h("cookie"),
+                    });
+                    "ok"
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let iptv = Iptv::new(Db::memory(), None, dir.path().join("logos")).unwrap();
+        let url = format!("http://{addr}/check");
+
+        // Default request: generic VLC UA, no Referer, no tracking headers.
+        let r1 = iptv.build_request(&url, None, None).send().await.unwrap();
+        assert!(r1.status().is_success());
+
+        // Custom #EXTVLCOPT UA & Referer are honored.
+        let r2 = iptv
+            .build_request(&url, Some("MyPlayer/2.0"), Some("https://ref.example.com/live"))
+            .send()
+            .await
+            .unwrap();
+        assert!(r2.status().is_success());
+
+        let rows = captured.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ua.as_deref(), Some(DEFAULT_IPTV_USER_AGENT));
+        assert_eq!(rows[0].referer, None);
+        assert_eq!(rows[0].accept_language, None, "no Accept-Language");
+        assert_eq!(rows[0].x_forwarded_for, None, "no X-Forwarded-For");
+        assert_eq!(rows[0].x_real_ip, None, "no X-Real-IP");
+        assert_eq!(rows[0].cookie, None, "no Cookie");
+
+        assert_eq!(rows[1].ua.as_deref(), Some("MyPlayer/2.0"));
+        assert_eq!(rows[1].referer.as_deref(), Some("https://ref.example.com/live"));
+        assert_eq!(rows[1].accept_language, None);
+        assert_eq!(rows[1].x_forwarded_for, None);
+        assert_eq!(rows[1].x_real_ip, None);
+        assert_eq!(rows[1].cookie, None);
+    }
+
+    #[test]
+    fn hls_manifest_rewriting_and_hmac_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let iptv = Iptv::new(Db::memory(), None, dir.path().join("logos")).unwrap();
+        let base = reqwest::Url::parse("https://cdn.example.com/live/ch1/master.m3u8?auth=1").unwrap();
+
+        let manifest = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",URI=\"audio/en.m3u8\"
+#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k1.key\",IV=0x0001
+#EXT-X-MAP:URI=\"../init/init.mp4\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000
+variants/720p.m3u8?tok=xyz
+#EXTINF:4.0,
+seg001.ts
+#EXTINF:4.0,
+https://other.example.com/seg002.ts
+";
+        let rewritten = iptv.rewrite_hls_manifest(manifest, &base, 42, "tok123");
+        assert!(!rewritten.contains("https://cdn.example.com/"), "must not leak raw upstream URLs");
+        assert!(!rewritten.contains("https://other.example.com/"), "must not leak raw absolute segment URLs");
+
+        // Extract every /api/iptv/channels/42/proxy?... URL and verify signatures.
+        let mut urls = Vec::new();
+        for line in rewritten.lines() {
+            if line.starts_with("/api/iptv/channels/42/proxy?") {
+                urls.push(line.to_string());
+            } else if let Some(start) = line.find("URI=\"") {
+                let rest = &line[start + 5..];
+                let end = rest.find('"').unwrap();
+                urls.push(rest[..end].to_string());
+            }
+        }
+        assert_eq!(urls.len(), 6, "rewritten:\n{rewritten}");
+
+        // Check expected resolved targets and kind flags.
+        let expected = [
+            ("https://cdn.example.com/live/ch1/audio/en.m3u8", true),
+            ("https://cdn.example.com/live/ch1/keys/k1.key", false),
+            ("https://cdn.example.com/live/init/init.mp4", false),
+            ("https://cdn.example.com/live/ch1/variants/720p.m3u8?tok=xyz", true),
+            ("https://cdn.example.com/live/ch1/seg001.ts", false),
+            ("https://other.example.com/seg002.ts", false),
+        ];
+        for (proxy_url, (exp_target, exp_m3u8)) in urls.iter().zip(expected.iter()) {
+            let parsed = reqwest::Url::parse(&format!("http://localhost{proxy_url}")).unwrap();
+            let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(params.get("u").map(String::as_str), Some(*exp_target));
+            assert_eq!(params.get("t").map(String::as_str), Some("tok123"));
+            assert_eq!(params.get("kind").map(String::as_str) == Some("m3u8"), *exp_m3u8);
+            let sig = params.get("s").unwrap();
+            assert!(iptv.verify_proxy_url(42, exp_target, sig));
+            assert!(!iptv.verify_proxy_url(43, exp_target, sig), "channel id mismatch must fail");
+            assert!(!iptv.verify_proxy_url(42, "https://evil.example.com/ssrf", sig), "tampered URL must fail");
+        }
     }
 }

@@ -73,6 +73,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/iptv/channels", get(iptv_channels))
         .route("/api/iptv/channels/{id}/favorite", put(add_iptv_favorite).delete(remove_iptv_favorite))
         .route("/api/iptv/channels/{id}/play", get(iptv_play))
+        .route("/api/iptv/channels/{id}/manifest.m3u8", get(iptv_manifest))
+        .route("/api/iptv/channels/{id}/proxy", get(iptv_proxy))
+        .route("/api/iptv/channels/{id}/logo", get(iptv_logo))
         .route("/api/hls/{session}/{file}", get(hls_file))
         .with_state(app)
 }
@@ -996,6 +999,7 @@ struct IptvChannelOut {
 async fn iptv_channels(
     access: Access,
     State(app): Shared,
+    headers: axum::http::HeaderMap,
     Query(query): Query<IptvChannelsQuery>,
 ) -> Result<Response> {
     let (channels, total) = app.db.iptv_channels(
@@ -1010,6 +1014,8 @@ async fn iptv_channels(
         },
     )?;
     let epg = app.db.iptv_epg_now_next(iptv::now_unix())?;
+    let proxy_enabled = app.iptv.has_proxy();
+    let token_q = access.query();
     let out: Vec<IptvChannelOut> = channels
         .into_iter()
         .map(|ch| {
@@ -1020,13 +1026,22 @@ async fn iptv_channels(
             };
             let groups = iptv::parse_groups(&ch.group_name);
             let group = groups.first().cloned().unwrap_or_default();
+            let logo = if proxy_enabled {
+                if iptv::validate_http_url(&ch.logo).is_ok() {
+                    proxied_logo_url(&headers, ch.id, &token_q)
+                } else {
+                    String::new()
+                }
+            } else {
+                ch.logo
+            };
             IptvChannelOut {
                 id: ch.id,
                 source_id: ch.source_id,
                 name: ch.name,
                 group,
                 groups,
-                logo: ch.logo,
+                logo,
                 tvg_id: ch.tvg_id,
                 favorite: ch.favorite,
                 now,
@@ -1035,6 +1050,33 @@ async fn iptv_channels(
         })
         .collect();
     Ok(([("x-total-count", total.to_string())], Json(out)).into_response())
+}
+
+/// Build the proxied logo URL for a channel. Uses an absolute URL when `Host`
+/// (or `X-Forwarded-Host`) is present so existing clients calling `URL(string: logo)`
+/// directly without a base URL continue to load logos without leaking upstream hosts.
+fn proxied_logo_url(headers: &axum::http::HeaderMap, channel_id: i64, token_query: &str) -> String {
+    let path = format!("/api/iptv/channels/{channel_id}/logo{token_query}");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c.is_control()));
+    match host {
+        Some(h) => {
+            let scheme = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|s| s.eq_ignore_ascii_case("https"))
+                .map_or("http", |_| "https");
+            format!("{scheme}://{h}{path}")
+        }
+        None => path,
+    }
 }
 
 async fn add_iptv_favorite(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
@@ -1050,15 +1092,164 @@ async fn remove_iptv_favorite(access: Access, State(app): Shared, Path(id): Path
 
 async fn iptv_play(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<Json<serde_json::Value>> {
     let ch = app.db.iptv_channel(access.viewer, id)?.ok_or_else(|| not_found("iptv channel"))?;
+    let q = access.query();
+    if app.iptv.has_proxy() {
+        if iptv::is_hls_url(&ch.url) {
+            return Ok(Json(json!({
+                "mode": "hls",
+                "url": format!("/api/iptv/channels/{}/manifest.m3u8{q}", ch.id),
+            })));
+        }
+        let session = app.hls.live_session(
+            ch.id,
+            &ch.url,
+            ch.user_agent.as_deref(),
+            ch.referrer.as_deref(),
+            Some(app.iptv.clone()),
+        )?;
+        return Ok(Json(json!({
+            "mode": "hls",
+            "url": format!("/api/hls/{}/index.m3u8{q}", session.id),
+        })));
+    }
     if iptv::is_direct_hls(&ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref()) {
         return Ok(Json(json!({ "mode": "direct", "url": ch.url })));
     }
-    let session = app.hls.live_session(ch.id, &ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref())?;
-    let q = access.query();
+    let session = app.hls.live_session(ch.id, &ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref(), None)?;
     Ok(Json(json!({
         "mode": "hls",
         "url": format!("/api/hls/{}/index.m3u8{q}", session.id),
     })))
+}
+
+async fn iptv_manifest(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<Response> {
+    let ch = app.db.iptv_channel(access.viewer, id)?.ok_or_else(|| not_found("iptv channel"))?;
+    let (final_url, body) = app
+        .iptv
+        .fetch_manifest(&ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref())
+        .await
+        .map_err(|e| Error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let rewritten = app.iptv.rewrite_hls_manifest(&body, &final_url, ch.id, &access.token);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        rewritten,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct IptvProxyQuery {
+    u: String,
+    s: String,
+    kind: Option<String>,
+}
+
+async fn iptv_proxy(
+    access: Access,
+    State(app): Shared,
+    Path(id): Path<i64>,
+    Query(query): Query<IptvProxyQuery>,
+) -> Result<Response> {
+    let ch = app.db.iptv_channel(access.viewer, id)?.ok_or_else(|| not_found("iptv channel"))?;
+    iptv::validate_http_url(&query.u).map_err(|e| bad_request(&e.to_string()))?;
+    if !app.iptv.verify_proxy_url(ch.id, &query.u, &query.s) {
+        return Err(Error(StatusCode::FORBIDDEN, "invalid proxy signature".into()));
+    }
+
+    let res = app
+        .iptv
+        .build_request(&query.u, ch.user_agent.as_deref(), ch.referrer.as_deref())
+        .send()
+        .await
+        .map_err(|e| Error(StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))?;
+    let status = res.status();
+    if !status.is_success() {
+        return Err(Error(StatusCode::BAD_GATEWAY, format!("upstream returned HTTP {status}")));
+    }
+
+    let upstream_ct = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let is_m3u8 = query.kind.as_deref() == Some("m3u8") || upstream_ct.to_ascii_lowercase().contains("mpegurl");
+
+    if is_m3u8 {
+        let final_url = res.url().clone();
+        let bytes = iptv::read_capped_body(res, iptv::MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|e| Error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let rewritten = app.iptv.rewrite_hls_manifest(&text, &final_url, ch.id, &access.token);
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            rewritten,
+        )
+            .into_response());
+    }
+
+    let content_type = clean_segment_content_type(&upstream_ct, &query.u);
+    let content_length = res.content_length();
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+    }
+    let body = Body::from_stream(res.bytes_stream());
+    Ok(builder.body(body).map_err(anyhow::Error::from)?)
+}
+
+fn clean_segment_content_type(upstream: &str, url: &str) -> &'static str {
+    let media_type = upstream.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "video/mp2t" => "video/mp2t",
+        "video/mp4" => "video/mp4",
+        "audio/mp4" => "audio/mp4",
+        "audio/aac" => "audio/aac",
+        "audio/mpeg" => "audio/mpeg",
+        "text/vtt" => "text/vtt; charset=utf-8",
+        "application/octet-stream" => "application/octet-stream",
+        _ => {
+            let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+            if path.ends_with(".ts") {
+                "video/mp2t"
+            } else if path.ends_with(".m4s") || path.ends_with(".mp4") {
+                "video/mp4"
+            } else if path.ends_with(".aac") {
+                "audio/aac"
+            } else if path.ends_with(".vtt") {
+                "text/vtt; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            }
+        }
+    }
+}
+
+async fn iptv_logo(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<Response> {
+    let ch = app.db.iptv_channel(access.viewer, id)?.ok_or_else(|| not_found("iptv channel"))?;
+    let logo_url = iptv::validate_http_url(&ch.logo).map_err(|_| not_found("logo"))?;
+    let (bytes, content_type) = app
+        .iptv
+        .fetch_logo(&logo_url, ch.user_agent.as_deref(), ch.referrer.as_deref())
+        .await
+        .map_err(|e| Error(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -1075,8 +1266,13 @@ mod tests {
 
     impl Server {
         fn new() -> Self {
+            Self::with_proxy(None)
+        }
+
+        fn with_proxy(proxy_url: Option<&str>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut config: Config = serde_json::from_value(json!({ "data_dir": dir.path().join("data") })).unwrap();
+            config.iptv_proxy = proxy_url.map(str::to_string);
             let db = Db::memory();
             for name in ["Kids", "Adults"] {
                 config.libraries.push(Library { name: name.into(), path: dir.path().join(name) });
@@ -1088,9 +1284,31 @@ mod tests {
             }
             let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), crate::encoder::Encoder::Software).unwrap();
             let covers = Covers::new(config.data_dir.join("cache").join("albums")).unwrap();
-            let iptv = Arc::new(Iptv::new(db.clone()).unwrap());
+            let iptv = Arc::new(
+                Iptv::new(
+                    db.clone(),
+                    config.iptv_proxy.as_deref(),
+                    config.data_dir.join("cache").join("iptv-logos"),
+                )
+                .unwrap(),
+            );
             let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
             Server { app, _dir: dir }
+        }
+
+        async fn call_bytes(&self, method: &str, uri: &str, token: Option<&str>, extra_headers: &[(&str, &str)]) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+            let mut req = HttpRequest::builder().method(method).uri(uri);
+            if let Some(t) = token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            for (k, v) in extra_headers {
+                req = req.header(*k, *v);
+            }
+            let res = router(self.app.clone()).oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            let status = res.status();
+            let headers = res.headers().clone();
+            let bytes = to_bytes(res.into_body(), 4 << 20).await.unwrap().to_vec();
+            (status, headers, bytes)
         }
 
         async fn call_full(&self, method: &str, uri: &str, token: Option<&str>, body: serde_json::Value) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
@@ -1712,7 +1930,7 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        let iptv = Arc::new(Iptv::new(db.clone()).unwrap());
+        let iptv = Arc::new(Iptv::new(db.clone(), None, config.data_dir.join("cache").join("iptv-logos")).unwrap());
         let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
         let s = Server { app, _dir: dir };
 
@@ -2298,5 +2516,298 @@ mod tests {
         assert_eq!(restored["libraries"], json!(["Adults", "Kids"]));
         assert_eq!(s.call("GET", "/api/libraries", o2, null.clone()).await.1, all_libs);
         assert_eq!(s.call("GET", &format!("/api/items/{thriller}"), o2, null.clone()).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn iptv_proxy_mode_play_and_logo_rewriting() {
+        let s = Server::with_proxy(Some("socks5h://127.0.0.1:1080"));
+        let null = serde_json::Value::Null;
+        let (owner_token, _kid_id, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let o = Some(owner_token.as_str());
+        let k = Some(kid_token.as_str());
+        let now = crate::iptv::now_unix();
+
+        let (_, src) = s
+            .call("POST", "/api/iptv/sources", o, json!({"name": "Test", "url": "https://src.example.com/list.m3u"}))
+            .await;
+        let sid = src["id"].as_i64().unwrap();
+        s.app
+            .db
+            .iptv_replace_channels(
+                sid,
+                &[
+                    crate::db::IptvChannelInput {
+                        tvg_id: "ch1".into(),
+                        name: "HLS Channel".into(),
+                        group_name: "News".into(),
+                        logo: "https://logos.example.com/ch1.png".into(),
+                        url: "https://cdn.example.com/live/ch1.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                    crate::db::IptvChannelInput {
+                        tvg_id: "ch2".into(),
+                        name: "TS Channel".into(),
+                        group_name: "News".into(),
+                        logo: "".into(),
+                        url: "http://cdn.example.com/live/ch2.ts".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+
+        // Without Host header: logo is rewritten to relative proxy path.
+        let (status, channels) = s.call("GET", "/api/iptv/channels", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let hls_id = channels[0]["id"].as_i64().unwrap();
+        let ts_id = channels[1]["id"].as_i64().unwrap();
+        assert_eq!(channels[0]["logo"], format!("/api/iptv/channels/{hls_id}/logo?t={kid_token}"));
+        assert_eq!(channels[1]["logo"], "");
+
+        // With Host header (as Apple TV / iPhone send): logo is an absolute URL pointing to Dimsum.
+        let (status, _, raw_with_host) = s
+            .call_bytes("GET", "/api/iptv/channels", k, &[("host", "dimsum.local:8096")])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let with_host: serde_json::Value = serde_json::from_slice(&raw_with_host).unwrap();
+        assert_eq!(
+            with_host[0]["logo"],
+            format!("http://dimsum.local:8096/api/iptv/channels/{hls_id}/logo?t={kid_token}")
+        );
+
+        // /play NEVER returns mode=direct when iptv_proxy is configured.
+        let (status, hls_play) = s.call("GET", &format!("/api/iptv/channels/{hls_id}/play"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hls_play["mode"], "hls");
+        assert_eq!(hls_play["url"], format!("/api/iptv/channels/{hls_id}/manifest.m3u8?t={kid_token}"));
+
+        let (status, ts_play) = s.call("GET", &format!("/api/iptv/channels/{ts_id}/play"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ts_play["mode"], "hls");
+        assert!(ts_play["url"].as_str().unwrap().starts_with(&format!("/api/hls/live-{ts_id}-")));
+    }
+
+    #[tokio::test]
+    async fn iptv_manifest_proxy_signature_and_logo_routes() {
+        use axum::http::HeaderMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SeenHeader {
+            path: String,
+            ua: Option<String>,
+            referer: Option<String>,
+            accept_language: Option<String>,
+            x_forwarded_for: Option<String>,
+            cookie: Option<String>,
+        }
+
+        let seen_headers: Arc<std::sync::Mutex<Vec<SeenHeader>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logo_hits = Arc::new(AtomicUsize::new(0));
+        let logo_down = Arc::new(AtomicBool::new(false));
+
+        let record = |store: &Arc<std::sync::Mutex<Vec<SeenHeader>>>, path: &str, headers: &HeaderMap| {
+            let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+            store.lock().unwrap().push(SeenHeader {
+                path: path.into(),
+                ua: h("user-agent"),
+                referer: h("referer"),
+                accept_language: h("accept-language"),
+                x_forwarded_for: h("x-forwarded-for"),
+                cookie: h("cookie"),
+            });
+        };
+
+        let png_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-data".to_vec();
+        let upstream = Router::new()
+            .route(
+                "/start.m3u8",
+                get(|| async { axum::response::Redirect::temporary("/cdn/live/master.m3u8") }),
+            )
+            .route(
+                "/cdn/live/master.m3u8",
+                get({
+                    let seen = seen_headers.clone();
+                    move |headers: HeaderMap| {
+                        let seen = seen.clone();
+                        async move {
+                            record(&seen, "/cdn/live/master.m3u8", &headers);
+                            (
+                                [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/index.m3u8\n",
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cdn/live/720p/index.m3u8",
+                get({
+                    let seen = seen_headers.clone();
+                    move |headers: HeaderMap| {
+                        let seen = seen.clone();
+                        async move {
+                            record(&seen, "/cdn/live/720p/index.m3u8", &headers);
+                            (
+                                [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                                "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg0.ts\n",
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cdn/live/720p/seg0.ts",
+                get({
+                    let seen = seen_headers.clone();
+                    move |headers: HeaderMap| {
+                        let seen = seen.clone();
+                        async move {
+                            record(&seen, "/cdn/live/720p/seg0.ts", &headers);
+                            ([(header::CONTENT_TYPE, "video/mp2t")], b"TS-SEGMENT-BYTES".as_slice())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/logo.png",
+                get({
+                    let hits = logo_hits.clone();
+                    let down = logo_down.clone();
+                    let png = png_bytes.clone();
+                    move || {
+                        let hits = hits.clone();
+                        let down = down.clone();
+                        let png = png.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            if down.load(Ordering::SeqCst) {
+                                (StatusCode::SERVICE_UNAVAILABLE, Vec::new()).into_response()
+                            } else {
+                                ([(header::CONTENT_TYPE, "image/png")], png).into_response()
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let s = Server::new();
+        let (owner_token, _kid_id, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let o = Some(owner_token.as_str());
+        let k = Some(kid_token.as_str());
+        let now = crate::iptv::now_unix();
+
+        let (_, src) = s
+            .call("POST", "/api/iptv/sources", o, json!({"name": "Mock", "url": format!("http://{addr}/list.m3u")}))
+            .await;
+        let sid = src["id"].as_i64().unwrap();
+        s.app
+            .db
+            .iptv_replace_channels(
+                sid,
+                &[crate::db::IptvChannelInput {
+                    tvg_id: "ch1".into(),
+                    name: "Mock Channel".into(),
+                    group_name: "News".into(),
+                    logo: format!("http://{addr}/logo.png"),
+                    url: format!("http://{addr}/start.m3u8"),
+                    user_agent: None,
+                    referrer: None,
+                }],
+                now,
+            )
+            .unwrap();
+        let ch_id = s.app.db.iptv_channels(0, &IptvChannelFilter::default()).unwrap().0[0].id;
+
+        // 1. Fetch /manifest.m3u8 with leaky client headers -> upstream must NOT see them.
+        let (status, headers, body) = s
+            .call_bytes(
+                "GET",
+                &format!("/api/iptv/channels/{ch_id}/manifest.m3u8?t={kid_token}"),
+                None,
+                &[
+                    ("user-agent", "AppleCoreMedia/1.0"),
+                    ("accept-language", "en-US,en;q=0.9"),
+                    ("x-forwarded-for", "203.0.113.99"),
+                    ("cookie", "session=secret"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "application/vnd.apple.mpegurl");
+        let master_text = String::from_utf8(body).unwrap();
+        let variant_proxy = master_text
+            .lines()
+            .find(|l| l.starts_with(&format!("/api/iptv/channels/{ch_id}/proxy?")))
+            .expect("rewritten variant line");
+        assert!(variant_proxy.contains("kind=m3u8"));
+
+        // 2. Fetch rewritten variant playlist via /proxy -> recursively rewritten!
+        let (status, headers, body) = s.call_bytes("GET", variant_proxy, None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "application/vnd.apple.mpegurl");
+        let media_text = String::from_utf8(body).unwrap();
+        let seg_proxy = media_text
+            .lines()
+            .find(|l| l.starts_with(&format!("/api/iptv/channels/{ch_id}/proxy?")))
+            .expect("rewritten segment line");
+        assert!(media_text.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"/api/iptv/channels/"));
+        assert!(media_text.contains("#EXT-X-MAP:URI=\"/api/iptv/channels/"));
+
+        // 3. Fetch rewritten segment via /proxy -> streams raw TS bytes cleanly.
+        let (status, headers, seg_bytes) = s.call_bytes("GET", seg_proxy, None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "video/mp2t");
+        assert_eq!(seg_bytes, b"TS-SEGMENT-BYTES");
+
+        // 4. Tampered URL or forged signature MUST return 403 Forbidden.
+        let (status, _, _) = s
+            .call_bytes(
+                "GET",
+                &format!("/api/iptv/channels/{ch_id}/proxy?u=http%3A%2F%2F169.254.169.254%2Flatest&s=deadbeef&t={kid_token}"),
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Verify all upstream requests had sanitized headers.
+        {
+            let rows = seen_headers.lock().unwrap();
+            assert_eq!(rows.len(), 3);
+            for row in rows.iter() {
+                assert_eq!(row.ua.as_deref(), Some(iptv::DEFAULT_IPTV_USER_AGENT), "path={}", row.path);
+                assert_eq!(row.referer, None, "path={}", row.path);
+                assert_eq!(row.accept_language, None, "path={}", row.path);
+                assert_eq!(row.x_forwarded_for, None, "path={}", row.path);
+                assert_eq!(row.cookie, None, "path={}", row.path);
+            }
+        }
+
+        // 5. Logo proxy fetches & caches on disk.
+        let (status, headers, logo_body) = s
+            .call_bytes("GET", &format!("/api/iptv/channels/{ch_id}/logo?t={kid_token}"), None, &[])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(logo_body, png_bytes);
+        assert_eq!(logo_hits.load(Ordering::SeqCst), 1);
+
+        // Even if upstream goes down, cached logo still serves 200 without hitting upstream again.
+        logo_down.store(true, Ordering::SeqCst);
+        let (status, _, cached_body) = s
+            .call_bytes("GET", &format!("/api/iptv/channels/{ch_id}/logo"), k, &[])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cached_body, png_bytes);
+        assert_eq!(logo_hits.load(Ordering::SeqCst), 1);
     }
 }
