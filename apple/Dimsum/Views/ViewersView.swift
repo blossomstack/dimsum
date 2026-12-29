@@ -679,6 +679,7 @@ let rowBadge: CGFloat = 36
 struct ManageViewersView: View {
     @Environment(AppModel.self) private var model
     @State private var viewers: [Viewer] = []
+    @State private var allLibraries: [Library] = []
     @State private var adding = false
 
     var body: some View {
@@ -722,7 +723,7 @@ struct ManageViewersView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(v.name)
                                         .font(DS.Font.cardTitle)
-                                    Text(v.owner ? "Owner · sees everything" : (v.locked ? "PIN" : "No PIN"))
+                                    Text(subtitle(for: v))
                                         .font(DS.Font.cardSubtitle)
                                         .opacity(0.6)
                                 }
@@ -776,13 +777,52 @@ struct ManageViewersView: View {
     private static let iconWidth: CGFloat = 24
     #endif
 
+    private func subtitle(for viewer: Viewer) -> String {
+        let prefix = viewer.owner ? "Owner" : (viewer.locked ? "PIN" : "No PIN")
+        guard let libs = viewer.libraries else { return prefix }
+        let summary: String
+        if libs.isEmpty {
+            summary = "No folders"
+        } else if !allLibraries.isEmpty && Set(libs).isSuperset(of: allLibraries.map(\.name)) {
+            summary = "All folders"
+        } else {
+            let ordered = allLibraries.isEmpty
+                ? libs
+                : allLibraries.map(\.name).filter { libs.contains($0) }
+            let names = ordered.isEmpty ? libs : ordered
+            summary = names.count <= 3 ? names.joined(separator: ", ") : "\(names.count) folders"
+        }
+        return "\(prefix) · \(summary)"
+    }
+
     private func load() async {
         guard let api = model.api else { return }
-        viewers = (try? await api.viewers()) ?? viewers
+        async let allLibsTask = try? api.allLibraries()
+        async let viewersTask = try? api.viewers()
+        if let libs = await allLibsTask {
+            allLibraries = libs
+        } else if allLibraries.isEmpty {
+            allLibraries = model.libraries
+        }
+        guard let list = await viewersTask else { return }
+        let detailed = await withTaskGroup(of: (Int, Viewer).self, returning: [Viewer].self) { group in
+            for (idx, v) in list.enumerated() {
+                group.addTask {
+                    let full = (try? await api.viewer(v.id)) ?? v
+                    return (idx, full)
+                }
+            }
+            var result = list
+            for await (idx, full) in group {
+                result[idx] = full
+            }
+            return result
+        }
+        viewers = detailed
     }
 }
 
-/// Name, PIN and the registered folders of a viewer; for the owner, name and code.
+/// Name, PIN/code and registered folders of a viewer (including the owner).
 struct ViewerEditor: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -791,6 +831,7 @@ struct ViewerEditor: View {
     @State private var name = ""
     @State private var usePin = false
     @State private var pin = ""
+    @State private var availableLibraries: [Library] = []
     @State private var libraries: Set<String> = []
     @State private var loaded = false
     @State private var busy = false
@@ -798,6 +839,7 @@ struct ViewerEditor: View {
     @State private var confirmDelete = false
 
     private var isOwner: Bool { viewer?.owner == true }
+    private var folderOptions: [Library] { availableLibraries.isEmpty ? model.libraries : availableLibraries }
 
     var body: some View {
         Form {
@@ -835,34 +877,37 @@ struct ViewerEditor: View {
                 #if !os(tvOS)
                 .listRowBackground(DS.Color.raised)
                 #endif
-
-                Section {
-                    ForEach(model.libraries) { lib in
-                        Button {
-                            if libraries.contains(lib.name) { libraries.remove(lib.name) } else { libraries.insert(lib.name) }
-                        } label: {
-                            HStack {
-                                Label(lib.name, systemImage: "folder")
-                                    .foregroundStyle(Color.primary)
-                                Spacer()
-                                if libraries.contains(lib.name) {
-                                    Image(systemName: "checkmark")
-                                        .fontWeight(.semibold)
-                                        .foregroundStyle(DS.Color.accent)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                    }
-                } header: {
-                    Text("Can see")
-                } footer: {
-                    Text("Everything in the ticked folders, and nothing else.")
-                }
-                #if !os(tvOS)
-                .listRowBackground(DS.Color.raised)
-                #endif
             }
+
+            Section {
+                ForEach(folderOptions) { lib in
+                    Button {
+                        if libraries.contains(lib.name) { libraries.remove(lib.name) } else { libraries.insert(lib.name) }
+                    } label: {
+                        HStack {
+                            Label(lib.name, systemImage: "folder")
+                                .foregroundStyle(Color.primary)
+                            Spacer()
+                            if libraries.contains(lib.name) {
+                                Image(systemName: "checkmark")
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(DS.Color.accent)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("folder:\(lib.name)")
+                }
+            } header: {
+                Text("Folders")
+            } footer: {
+                Text(isOwner
+                    ? "Choose which folders appear in your library. You always keep owner access."
+                    : "Everything in the ticked folders, and nothing else.")
+            }
+            #if !os(tvOS)
+            .listRowBackground(DS.Color.raised)
+            #endif
 
             if let error {
                 Text(error).foregroundStyle(.red)
@@ -875,7 +920,7 @@ struct ViewerEditor: View {
             // In the form rather than the toolbar, where the remote reaches it; Menu cancels.
             Section {
                 Button("Save") { Task { await save() } }
-                    .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(busy || (viewer != nil && !loaded) || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             #endif
 
@@ -903,7 +948,7 @@ struct ViewerEditor: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") { Task { await save() } }
-                    .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(busy || (viewer != nil && !loaded) || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         #endif
@@ -917,13 +962,31 @@ struct ViewerEditor: View {
 
     private func load() async {
         guard !loaded else { return }
-        loaded = true
-        guard let viewer else { return }
-        name = viewer.name
-        usePin = viewer.locked
-        if let api = model.api, let full = try? await api.viewer(viewer.id) {
-            libraries = Set(full.libraries ?? [])
+        if let viewer {
+            name = viewer.name
+            usePin = viewer.locked
+            if let existing = viewer.libraries {
+                libraries = Set(existing)
+            }
         }
+        if let api = model.api {
+            async let libsTask = try? api.allLibraries()
+            if let viewer {
+                async let viewerTask = try? api.viewer(viewer.id)
+                let (allLibs, full) = await (libsTask, viewerTask)
+                availableLibraries = allLibs ?? model.libraries
+                if let fullLibs = full?.libraries {
+                    libraries = Set(fullLibs)
+                } else if isOwner && libraries.isEmpty {
+                    libraries = Set(availableLibraries.map(\.name))
+                }
+            } else {
+                availableLibraries = (await libsTask) ?? model.libraries
+            }
+        } else {
+            availableLibraries = model.libraries
+        }
+        loaded = true
     }
 
     private func save() async {
@@ -940,13 +1003,20 @@ struct ViewerEditor: View {
             return
         }
         // Kept in the server's order, so it reads the same everywhere.
-        let ordered = model.libraries.map(\.name).filter(libraries.contains)
+        let ordered = folderOptions.map(\.name).filter(libraries.contains)
         let change = API.ViewerChange(name: name.trimmingCharacters(in: .whitespaces), pin: pinChange, libraries: ordered)
         busy = true
         defer { busy = false }
         do {
-            if let viewer { _ = try await api.updateViewer(viewer.id, change) }
-            else { _ = try await api.createViewer(change) }
+            if let viewer {
+                let updated = try await api.updateViewer(viewer.id, change)
+                if viewer.id == model.viewer?.id {
+                    model.viewer = updated
+                    await model.reloadLibraries()
+                }
+            } else {
+                _ = try await api.createViewer(change)
+            }
             saved()
             dismiss()
         } catch {

@@ -265,6 +265,56 @@ final class TVTour: XCTestCase {
         shot("s3-back")
     }
 
+    /// Verifies the owner can toggle their own folders in ViewerEditor and see tabs refresh live.
+    func testOwnerFolders() {
+        app.launchArguments = ["-server", "", "-subtitleLanguage", ""]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Connect to your Dimsum server"].waitForExistence(timeout: 10), "connect screen")
+        type(server, into: app.textFields.firstMatch, "address field")
+        select(app.buttons["Connect"], "Connect")
+
+        let picker = app.staticTexts["Who's watching?"]
+        let tabs = navBar
+        for _ in 0..<15 where !picker.exists && !tabs.exists { sleep(1) }
+        if !picker.exists {
+            select(tabs.buttons.element(boundBy: tabs.buttons.count - 1), "profile tab")
+            select(app.buttons["Switch Viewer"], "Switch Viewer")
+        }
+        XCTAssertTrue(picker.waitForExistence(timeout: 10), "viewer picker")
+        select(button(containing: "Owner"), "Owner")
+        type("123456", into: app.secureTextFields["Owner code"], "owner code")
+        select(app.buttons["Sign In"], "Sign In")
+
+        XCTAssertTrue(tabs.buttons["Music"].waitForExistence(timeout: 15), "Music tab visible initially")
+        select(tabs.buttons["Owner"], "Owner profile tab")
+        select(app.buttons["Viewers"], "Viewers")
+
+        let ownerAll = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Owner' AND label CONTAINS 'All folders'")).firstMatch
+        XCTAssertTrue(ownerAll.waitForExistence(timeout: 10), "Owner shows All folders")
+        select(ownerAll, "Owner row")
+        select(app.buttons["folder:Music"], "uncheck Music")
+        shot("o1-owner-editor")
+        select(app.buttons["Save"], "Save")
+
+        XCTAssertTrue(app.navigationBars["Viewers"].waitForExistence(timeout: 10), "back to Viewers")
+        let ownerScoped = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Owner' AND label CONTAINS 'Movies' AND label CONTAINS 'Shows'")).firstMatch
+        XCTAssertTrue(ownerScoped.waitForExistence(timeout: 10), "Owner row updated without Music")
+        remote.press(.menu)
+
+        XCTAssertTrue(app.buttons["Switch Viewer"].waitForExistence(timeout: 10), "back on Profile")
+        XCTAssertFalse(tabs.buttons["Music"].exists, "Music tab hidden immediately")
+
+        // Re-open editor: Music is still listed via ?all=true so owner can re-enable it.
+        select(app.buttons["Viewers"], "Viewers")
+        select(ownerScoped, "Owner row again")
+        select(app.buttons["folder:Music"], "re-enable Music")
+        select(app.buttons["Save"], "Save")
+        XCTAssertTrue(ownerAll.waitForExistence(timeout: 10), "Owner row restored to All folders")
+        remote.press(.menu)
+
+        XCTAssertTrue(tabs.buttons["Music"].waitForExistence(timeout: 10), "Music tab restored immediately")
+    }
+
     /// Verifies tvOS player UX: swipe-down Info panel metadata, transport bar Subtitles/Audio menus,
     /// and episode playback metadata.
     func testPlayerUX() {

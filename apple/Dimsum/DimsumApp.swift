@@ -15,7 +15,7 @@ struct DimsumApp: App {
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @State private var typing = false
-    @State private var libraries: [Library]?
+    @State private var loaded = false
     @State private var needsSetup = false
     @State private var error: String?
 
@@ -32,8 +32,8 @@ struct RootView: View {
                 OwnerSetupView()
             } else if model.token == nil && error == nil {
                 ViewerPickerView()
-            } else if let libraries {
-                tabs(libraries)
+            } else if loaded {
+                tabs(model.libraries)
             } else if let error {
                 VStack(spacing: 24) {
                     Image(systemName: "wifi.exclamationmark")
@@ -116,7 +116,7 @@ struct RootView: View {
 
     private func load() async {
         guard let api = model.api else { return }
-        libraries = nil
+        loaded = false
         error = nil
         needsSetup = false
         do {
@@ -131,7 +131,7 @@ struct RootView: View {
                 model.selectedIOSTab = found.contains(where: { $0.tracks > 0 }) ? .music : .search
             }
             #endif
-            libraries = found
+            loaded = true
             await model.loadFavorites()
             await model.loadIPTV(includeSources: model.viewer?.owner == true)
         }

@@ -59,13 +59,14 @@ extension Item {
 /// Home: a hero for what to watch now, then Up Next, Recently Added, Shows and Movies.
 struct HomeView: View {
     @Environment(AppModel.self) private var model
-    @State private var resume: [Item] = []
     @State private var loaded = false
     @State private var playing: PlayRequest?
     @State private var path = NavigationPath()
     /// Down from the tab bar lands on Resume or Play, not on whichever hero button is nearest.
     @FocusState private var playFocused: Bool
     @Namespace private var heroScope
+
+    private var resume: [Item] { model.continueWatching }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -266,12 +267,11 @@ struct HomeView: View {
     }
 
     private func load() async {
-        guard let api = model.api else { return }
-        async let cont = try? api.continueWatching()
+        async let contTask: Void = model.loadContinueWatching()
         async let recentTask: Void = model.loadRecent(limit: 20)
         async let favTask: Void = model.loadFavorites()
         async let videosTask: Void = model.loadVideos()
-        if let c = await cont { resume = c }
+        await contTask
         await recentTask
         loaded = true
         await favTask
