@@ -41,9 +41,15 @@ pub struct LiveSession {
     url: String,
     user_agent: Option<String>,
     referrer: Option<String>,
+    iptv: Option<Arc<crate::iptv::Iptv>>,
     dir: PathBuf,
-    child: tokio::sync::Mutex<Option<Child>>,
+    proc: tokio::sync::Mutex<Option<LiveProc>>,
     last_used: Mutex<Instant>,
+}
+
+struct LiveProc {
+    child: Child,
+    pump: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct Session {
@@ -164,8 +170,11 @@ impl Hls {
             ids.iter().filter_map(|id| live.remove(id)).collect()
         };
         for s in idle_live {
-            if let Some(mut child) = s.child.lock().await.take() {
-                let _ = child.kill().await;
+            if let Some(mut p) = s.proc.lock().await.take() {
+                if let Some(pump) = p.pump.take() {
+                    pump.abort();
+                }
+                let _ = p.child.kill().await;
             }
             let _ = tokio::fs::remove_dir_all(&s.dir).await;
             tracing::info!(session = %s.id, "live session closed");
@@ -173,12 +182,15 @@ impl Hls {
     }
 
     /// Create or reuse an on-demand live HLS repackaging session for an IPTV channel.
+    /// When `iptv` is `Some`, upstream bytes are fetched via the IPTV HTTP client
+    /// (with proxy and sanitized headers) and piped to `ffmpeg -i pipe:0`.
     pub fn live_session(
         &self,
         channel_id: i64,
         url: &str,
         user_agent: Option<&str>,
         referrer: Option<&str>,
+        iptv: Option<Arc<crate::iptv::Iptv>>,
     ) -> Result<Arc<LiveSession>> {
         let mut hasher = Sha256::new();
         hasher.update(url.as_bytes());
@@ -186,6 +198,8 @@ impl Hls {
         hasher.update(user_agent.unwrap_or("").as_bytes());
         hasher.update(b"\0");
         hasher.update(referrer.unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(if iptv.is_some() { b"piped" as &[u8] } else { b"direct" });
         let digest = hasher.finalize();
         let short_hash = format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]);
         let id = format!("live-{channel_id}-{short_hash}");
@@ -202,8 +216,9 @@ impl Hls {
             url: url.to_string(),
             user_agent: user_agent.map(str::to_string),
             referrer: referrer.map(str::to_string),
+            iptv,
             dir,
-            child: tokio::sync::Mutex::new(None),
+            proc: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
         });
         live.insert(id, session.clone());
@@ -223,12 +238,15 @@ impl Hls {
         let deadline = Instant::now() + LIVE_WAIT;
         loop {
             {
-                let mut child_guard = s.child.lock().await;
-                let need_spawn = match child_guard.as_mut() {
+                let mut proc_guard = s.proc.lock().await;
+                let need_spawn = match proc_guard.as_mut() {
                     None => true,
-                    Some(c) => match c.try_wait()? {
+                    Some(p) => match p.child.try_wait()? {
                         Some(status) => {
-                            child_guard.take();
+                            if let Some(pump) = p.pump.take() {
+                                pump.abort();
+                            }
+                            proc_guard.take();
                             if !playlist_path.exists() {
                                 bail!("live ffmpeg exited ({status}) before writing playlist");
                             }
@@ -238,17 +256,52 @@ impl Hls {
                     },
                 };
                 if need_spawn {
-                    let args = live_ffmpeg_args(s);
-                    tracing::info!(session = %s.id, "starting live ffmpeg");
-                    tracing::debug!("ffmpeg {}", args.join(" "));
-                    let child = Command::new(&self.ffmpeg)
-                        .args(&args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::inherit())
-                        .kill_on_drop(true)
-                        .spawn()?;
-                    *child_guard = Some(child);
+                    let piped = s.iptv.is_some();
+                    let args = live_ffmpeg_args(s, piped);
+                    if let Some(iptv) = s.iptv.as_ref() {
+                        let res = iptv
+                            .build_request(&s.url, s.user_agent.as_deref(), s.referrer.as_deref())
+                            .send()
+                            .await
+                            .with_context(|| format!("opening live stream {}", s.url))?;
+                        let status = res.status();
+                        if !status.is_success() {
+                            bail!("upstream live stream returned HTTP {status}");
+                        }
+                        tracing::info!(session = %s.id, "starting piped live ffmpeg");
+                        tracing::debug!("ffmpeg {}", args.join(" "));
+                        let mut child = Command::new(&self.ffmpeg)
+                            .args(&args)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::inherit())
+                            .kill_on_drop(true)
+                            .spawn()?;
+                        let stdin = child.stdin.take().context("taking live ffmpeg stdin")?;
+                        let pump = tokio::spawn(async move {
+                            use tokio::io::AsyncWriteExt;
+                            let mut res = res;
+                            let mut stdin = stdin;
+                            while let Ok(Some(chunk)) = res.chunk().await {
+                                if stdin.write_all(&chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = stdin.shutdown().await;
+                        });
+                        *proc_guard = Some(LiveProc { child, pump: Some(pump) });
+                    } else {
+                        tracing::info!(session = %s.id, "starting live ffmpeg");
+                        tracing::debug!("ffmpeg {}", args.join(" "));
+                        let child = Command::new(&self.ffmpeg)
+                            .args(&args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::inherit())
+                            .kill_on_drop(true)
+                            .spawn()?;
+                        *proc_guard = Some(LiveProc { child, pump: None });
+                    }
                 }
             }
             if let Ok(text) = tokio::fs::read_to_string(&playlist_path).await
@@ -481,20 +534,27 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
     a
 }
 
-fn live_ffmpeg_args(s: &LiveSession) -> Vec<String> {
-    let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-nostdin", "-y"].map(String::from).to_vec();
-    if let Some(ua) = s.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
+fn live_ffmpeg_args(s: &LiveSession, piped: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-y"].map(String::from).to_vec();
+    if !piped {
+        a.push("-nostdin".into());
+        let ua = s
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::iptv::DEFAULT_IPTV_USER_AGENT);
         a.extend(["-user_agent".into(), ua.to_string()]);
-    }
-    if let Some(ref_url) = s.referrer.as_deref().filter(|s| !s.trim().is_empty()) {
-        a.extend(["-headers".into(), format!("Referer: {ref_url}\r\n")]);
-    }
-    if s.url.starts_with("http://") || s.url.starts_with("https://") {
-        a.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"].map(String::from));
+        if let Some(ref_url) = s.referrer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            a.extend(["-headers".into(), format!("Referer: {ref_url}\r\n")]);
+        }
+        if s.url.starts_with("http://") || s.url.starts_with("https://") {
+            a.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"].map(String::from));
+        }
     }
     a.extend([
         "-i".into(),
-        s.url.clone(),
+        if piped { "pipe:0".into() } else { s.url.clone() },
         "-c".into(),
         "copy".into(),
         "-f".into(),
@@ -586,5 +646,73 @@ mod tests {
         let last = s.segments() - 2;
         hls.file(&s, Some(last)).await.unwrap();
         hls.file(&s, None).await.unwrap();
+    }
+
+    #[test]
+    fn live_ffmpeg_args_sanitizes_ua_and_supports_piped_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), Encoder::Software).unwrap();
+        let s = hls
+            .live_session(1, "http://stream.example.com/live.ts", None, None, None)
+            .unwrap();
+        let direct = live_ffmpeg_args(&s, false);
+        let ua_idx = direct.iter().position(|a| a == "-user_agent").unwrap();
+        assert_eq!(direct[ua_idx + 1], crate::iptv::DEFAULT_IPTV_USER_AGENT);
+        assert!(!direct.iter().any(|a| a == "-headers"));
+        assert!(direct.windows(2).any(|w| w[0] == "-i" && w[1] == "http://stream.example.com/live.ts"));
+
+        let piped = live_ffmpeg_args(&s, true);
+        assert!(piped.windows(2).any(|w| w[0] == "-i" && w[1] == "pipe:0"));
+        assert!(!piped.iter().any(|a| a == "-nostdin"));
+        assert!(!piped.iter().any(|a| a == "-user_agent"));
+        assert!(!piped.iter().any(|a| a == "-headers"));
+    }
+
+    #[tokio::test]
+    async fn piped_live_session_repackages_http_ts_stream() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ts_path = dir.path().join("sample.ts");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=15:d=6",
+                "-f", "lavfi", "-i", "sine=d=6",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+                "-c:a", "aac", "-f", "mpegts",
+            ])
+            .arg(&ts_path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let ts_bytes = std::fs::read(&ts_path).unwrap();
+
+        let router = Router::new().route(
+            "/live.ts",
+            get({
+                let ts_bytes = ts_bytes.clone();
+                move || {
+                    let ts_bytes = ts_bytes.clone();
+                    async move { ([("content-type", "video/mp2t")], ts_bytes) }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let iptv = Arc::new(crate::iptv::Iptv::new(crate::db::Db::memory(), None, dir.path().join("logos")).unwrap());
+        let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), Encoder::Software).unwrap();
+        let session = hls
+            .live_session(7, &format!("http://{addr}/live.ts"), None, None, Some(iptv))
+            .unwrap();
+        let playlist = hls.live_playlist(&session, "?t=tok").await.unwrap();
+        assert!(playlist.contains("#EXTM3U"));
+        let seg_line = playlist.lines().find(|l| l.contains(".ts?t=tok")).unwrap();
+        let seg_name = seg_line.split('?').next().unwrap();
+        assert!(hls.live_segment(&session, seg_name).is_some());
     }
 }

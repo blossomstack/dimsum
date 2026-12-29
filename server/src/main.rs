@@ -41,13 +41,21 @@ async fn main() -> Result<()> {
     let config = config::Config::load(&args.config)?;
     std::fs::create_dir_all(&config.data_dir)?;
 
+    match &config.iptv_proxy {
+        Some(url) => tracing::info!(proxy = %config::redact_proxy_url(url), "IPTV outbound proxy enabled"),
+        None => tracing::info!("IPTV outbound proxy disabled"),
+    }
     let encoder = encoder::pick(&config.ffmpeg).await?;
     tracing::info!(encoder = encoder.name(), "video encoder");
     let db = db::Db::open(&config.data_dir.join("dimsum.db"))?;
     db.forget_unregistered(&config.libraries.iter().map(|l| l.name.clone()).collect::<Vec<_>>())?;
     let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
     let covers = covers::Covers::new(config.data_dir.join("cache").join("albums"))?;
-    let iptv = Arc::new(iptv::Iptv::new(db.clone())?);
+    let iptv = Arc::new(iptv::Iptv::new(
+        db.clone(),
+        config.iptv_proxy.as_deref(),
+        config.data_dir.join("cache").join("iptv-logos"),
+    )?);
     let app = Arc::new(api::App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.

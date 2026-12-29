@@ -22,6 +22,9 @@ pub struct Config {
     /// Seconds between background library rescans (`0` disables periodic rescans; startup and manual scans still run).
     #[serde(default = "default_scan_interval_secs")]
     pub scan_interval_secs: u64,
+    /// Optional outbound proxy URL (`socks5h://`, `socks5://`, `http://`, `https://`) for IPTV traffic only.
+    #[serde(default)]
+    pub iptv_proxy: Option<String>,
     #[serde(default)]
     pub ffmpeg: Ffmpeg,
     /// The registered folders. What's in them (films, episodes, music) is worked out per file.
@@ -92,13 +95,63 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let config: Config =
+        let mut config: Config =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         let mut names = std::collections::HashSet::new();
         for lib in &config.libraries {
             anyhow::ensure!(names.insert(&lib.name), "duplicate library name {:?}", lib.name);
         }
+        let env_proxy = std::env::var("DIMSUM_IPTV_PROXY").ok();
+        config.apply_iptv_proxy_override(env_proxy.as_deref())?;
         Ok(config)
+    }
+
+    /// Normalize `iptv_proxy` (dropping empty/whitespace-only values), apply an
+    /// optional `DIMSUM_IPTV_PROXY` env override, and validate the resulting proxy URL.
+    pub fn apply_iptv_proxy_override(&mut self, env_val: Option<&str>) -> Result<()> {
+        self.iptv_proxy = self
+            .iptv_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(v) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+            self.iptv_proxy = Some(v.to_string());
+        }
+        if let Some(ref url) = self.iptv_proxy {
+            validate_iptv_proxy(url)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate that `raw` is a supported outbound proxy URL (`http://`, `https://`,
+/// `socks5://`, `socks5h://`) accepted by `reqwest::Proxy::all`.
+pub fn validate_iptv_proxy(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw).context("invalid iptv_proxy URL")?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        scheme => anyhow::bail!(
+            "unsupported iptv_proxy scheme {:?} (expected http, https, socks5, or socks5h)",
+            scheme
+        ),
+    }
+    anyhow::ensure!(parsed.host_str().is_some_and(|h| !h.is_empty()), "iptv_proxy URL must include a host");
+    reqwest::Proxy::all(raw).context("invalid iptv_proxy URL")?;
+    Ok(())
+}
+
+/// Format a proxy URL for logs without credentials, path, or query (`scheme://host[:port]`).
+pub fn redact_proxy_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("<unknown>");
+            match u.port() {
+                Some(port) => format!("{}://{host}:{port}", u.scheme()),
+                None => format!("{}://{host}", u.scheme()),
+            }
+        }
+        Err(_) => "<invalid-proxy-url>".into(),
     }
 }
 
@@ -114,6 +167,39 @@ mod tests {
         assert_eq!(c.ffmpeg.hwaccel, "auto");
         assert!(!c.fetch_covers);
         assert_eq!(c.scan_interval_secs, 900);
+        assert_eq!(c.iptv_proxy, None);
+    }
+
+    #[test]
+    fn iptv_proxy_parses_overrides_validates_and_redacts() {
+        let mut cfg: Config = serde_json::from_str(r#"{"data_dir": "/data", "iptv_proxy": "  socks5h://127.0.0.1:1080  "}"#).unwrap();
+        cfg.apply_iptv_proxy_override(None).unwrap();
+        assert_eq!(cfg.iptv_proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+
+        // Empty/whitespace env override is ignored.
+        cfg.apply_iptv_proxy_override(Some("   ")).unwrap();
+        assert_eq!(cfg.iptv_proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+
+        // Non-empty env override takes precedence.
+        cfg.apply_iptv_proxy_override(Some("http://user:secret@proxy.example.com:8080")).unwrap();
+        assert_eq!(cfg.iptv_proxy.as_deref(), Some("http://user:secret@proxy.example.com:8080"));
+        assert_eq!(
+            redact_proxy_url(cfg.iptv_proxy.as_deref().unwrap()),
+            "http://proxy.example.com:8080"
+        );
+        assert_eq!(redact_proxy_url("socks5h://u:p@10.0.0.2:1080/path?q=1"), "socks5h://10.0.0.2:1080");
+
+        // Whitespace-only JSON value normalizes to None.
+        let mut empty_cfg: Config = serde_json::from_str(r#"{"data_dir": "/data", "iptv_proxy": "   "}"#).unwrap();
+        empty_cfg.apply_iptv_proxy_override(None).unwrap();
+        assert_eq!(empty_cfg.iptv_proxy, None);
+
+        // Unsupported scheme or malformed URL is rejected.
+        let mut bad_cfg: Config = serde_json::from_str(r#"{"data_dir": "/data", "iptv_proxy": "ftp://proxy.local:21"}"#).unwrap();
+        assert!(bad_cfg.apply_iptv_proxy_override(None).is_err());
+
+        let mut bad_env: Config = serde_json::from_str(r#"{"data_dir": "/data"}"#).unwrap();
+        assert!(bad_env.apply_iptv_proxy_override(Some("not a url")).is_err());
     }
 
     #[test]
