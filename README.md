@@ -72,7 +72,7 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 
 ## Viewers
 
-The first app to connect creates the **owner**, who has a code (6+ characters), sees everything and manages viewers. Each **viewer** sees only the registered folders the owner ticked for them, has their own watch progress, and can have a 4–8 digit PIN (none by default). Five wrong tries lock a viewer for a minute.
+The first app to connect creates the **owner**, who has a code (6+ characters), sees all registered folders by default (and can optionally pick a subset for their own view), and manages viewers. Each **viewer** sees only the registered folders the owner ticked for them, has their own watch progress, and can have a 4–8 digit PIN (none by default). Five wrong tries lock a viewer for a minute.
 
 Devices sign in and keep a token. Send it as `Authorization: Bearer <token>`, or as `?t=<token>` where a player can't send headers; the URLs from `/play` and the HLS playlists already carry it.
 
@@ -85,13 +85,13 @@ Devices sign in and keep a token. Send it as `Authorization: Bearer <token>`, or
 | `GET /api/viewers` | who can sign in: `[{id, name, owner, locked}]` |
 | `POST /api/login` | `{viewer, secret?}` returns `{token, viewer}` |
 | `POST /api/logout`, `GET /api/me` | |
-| `POST /api/viewers`, `GET/PUT/DELETE /api/viewers/{id}` | owner only: `{name, pin?, libraries: [name]}`; `pin: ""` removes it |
+| `POST /api/viewers`, `GET/PUT/DELETE /api/viewers/{id}` | owner only: `{name, pin?, libraries?: [name]}`; `pin: ""` removes a viewer's PIN. Omitting `libraries` on `PUT` keeps the existing folder selection; passing `libraries` updates it (including for the owner) |
 
 Everything below needs a signed-in viewer and only shows what they may see.
 
 | | |
 |---|---|
-| `GET /api/libraries` | registered folders: `[{name, videos, tracks}]` |
+| `GET /api/libraries?all=true` | registered folders this viewer sees: `[{name, videos, tracks}]`. With `all=true` (owner only, `403` for non-owners), returns all registered folders even if the owner hid some from their own view |
 | `GET /api/libraries/{name}/items?limit=&offset=&sort=added\|title` | items in a folder (`kind`: movie, episode or track), each with `added` (unix seconds). Optional paging and sorting (`X-Total-Count` carries the folder's total). Tracks also have `artist`, `album_artist`, `release_date` (`YYYY[-MM[-DD]]`), `genre`, `label`, `composer` and `quality: {codec, lossless, sample_rate, bit_depth, bitrate, channels}` |
 | `GET /api/albums?library=` | albums in the viewer's folders (or one of them): `[{library, album, album_artist, cover, year, release_date, genre, label, tracks, duration, quality, track_ids}]`; `cover` is an item id for `/image` |
 | `DELETE /api/albums/cover` | owner only: `{"album_artist"?, "album"}` clears a cached online cover (or miss) so it can be re-fetched in the background |

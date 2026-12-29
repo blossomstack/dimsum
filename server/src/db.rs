@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS viewers (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     secret TEXT,                 -- argon2 hash of the owner's password or a viewer's PIN
-    owner INTEGER NOT NULL DEFAULT 0
+    owner INTEGER NOT NULL DEFAULT 0,
+    libraries_scoped INTEGER NOT NULL DEFAULT 0
 );
 DROP TABLE IF EXISTS viewer_folders; -- replaced by whole registered folders
 CREATE TABLE IF NOT EXISTS viewer_libraries (
@@ -125,6 +126,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         if !have.iter().any(|h| h == name) {
             conn.execute_batch(&format!("ALTER TABLE items ADD COLUMN {name} {ty}"))?;
         }
+    }
+    let mut vst = conn.prepare("SELECT name FROM pragma_table_info('viewers')")?;
+    let vhave: Vec<String> = vst.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if !vhave.iter().any(|h| h == "libraries_scoped") {
+        conn.execute_batch("ALTER TABLE viewers ADD COLUMN libraries_scoped INTEGER NOT NULL DEFAULT 0")?;
     }
     // Rows from before `added` was kept: the file's mtime is the best guess. Tracks
     // waiting to be probed again (mtime -1) get theirs on the next scan, in `upsert`.
@@ -587,9 +593,9 @@ impl Db {
 
     pub fn viewer(&self, id: i64) -> Result<Option<Viewer>> {
         let conn = self.conn();
-        let Some((name, secret, owner)) = conn
-            .query_row("SELECT name, secret, owner FROM viewers WHERE id = ?1", [id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?))
+        let Some((name, secret, owner, libraries_scoped)) = conn
+            .query_row("SELECT name, secret, owner, libraries_scoped FROM viewers WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?))
             })
             .optional()?
         else {
@@ -597,7 +603,7 @@ impl Db {
         };
         let mut st = conn.prepare("SELECT library FROM viewer_libraries WHERE viewer_id = ?1 ORDER BY library")?;
         let libraries = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(Some(Viewer { id, name, secret, owner, libraries }))
+        Ok(Some(Viewer { id, name, secret, owner, libraries_scoped, libraries }))
     }
 
     pub fn create_viewer(&self, name: &str, secret: Option<&str>, owner: bool, libraries: &[String]) -> Result<i64> {
@@ -611,7 +617,8 @@ impl Db {
     }
 
     /// `secret`: None keeps it, Some(None) removes it.
-    pub fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, libraries: &[String]) -> Result<()> {
+    /// `libraries`: None keeps existing folder selection (and `libraries_scoped`); Some updates it and marks `libraries_scoped = 1`.
+    pub fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, libraries: Option<&[String]>) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("UPDATE viewers SET name = ?2 WHERE id = ?1", params![id, name])?;
@@ -620,7 +627,10 @@ impl Db {
             // A new PIN or password signs out the devices that used the old one.
             tx.execute("DELETE FROM sessions WHERE viewer_id = ?1", [id])?;
         }
-        set_libraries(&tx, id, libraries)?;
+        if let Some(libraries) = libraries {
+            tx.execute("UPDATE viewers SET libraries_scoped = 1 WHERE id = ?1", [id])?;
+            set_libraries(&tx, id, libraries)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1243,7 +1253,9 @@ pub struct Viewer {
     pub name: String,
     pub secret: Option<String>,
     pub owner: bool,
-    /// Registered folders this viewer sees; the owner sees all.
+    /// True once an owner has explicitly picked folders; false means all registered folders.
+    pub libraries_scoped: bool,
+    /// Registered folders this viewer sees (or selected folders for a scoped owner).
     pub libraries: Vec<String>,
 }
 
@@ -1597,5 +1609,44 @@ mod tests {
         assert!(db.delete_iptv_source(src.id).unwrap());
         assert!(db.iptv_channels(v1, &IptvChannelFilter::default()).unwrap().0.is_empty());
         assert!(db.iptv_epg_now_next(1000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrating_old_viewers_adds_libraries_scoped_and_update_preserves_or_scopes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE viewers (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, secret TEXT, owner INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO viewers VALUES (1, 'Owner', 'hash', 1);
+             INSERT INTO viewers VALUES (2, 'Kid', NULL, 0);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let db = Db(Arc::new(Mutex::new(conn)));
+
+        let owner = db.viewer(1).unwrap().unwrap();
+        assert!(owner.owner && !owner.libraries_scoped && owner.libraries.is_empty());
+
+        // Updating name without libraries keeps libraries_scoped = false.
+        db.update_viewer(1, "Boss", None, None).unwrap();
+        let owner = db.viewer(1).unwrap().unwrap();
+        assert_eq!((owner.name.as_str(), owner.libraries_scoped), ("Boss", false));
+
+        // Updating with explicit libraries sets libraries_scoped = true.
+        db.update_viewer(1, "Boss", None, Some(&["Music".into()])).unwrap();
+        let owner = db.viewer(1).unwrap().unwrap();
+        assert!(owner.libraries_scoped);
+        assert_eq!(owner.libraries, ["Music"]);
+
+        // Updating name without libraries preserves existing selection.
+        db.update_viewer(1, "Chief", None, None).unwrap();
+        let owner = db.viewer(1).unwrap().unwrap();
+        assert_eq!((owner.name.as_str(), owner.libraries_scoped), ("Chief", true));
+        assert_eq!(owner.libraries, ["Music"]);
+
+        // Passing an empty slice explicitly clears folders while keeping libraries_scoped = true.
+        db.update_viewer(1, "Chief", None, Some(&[])).unwrap();
+        let owner = db.viewer(1).unwrap().unwrap();
+        assert!(owner.libraries_scoped && owner.libraries.is_empty());
     }
 }

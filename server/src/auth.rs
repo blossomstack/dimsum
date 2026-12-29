@@ -79,8 +79,8 @@ impl Throttle {
 pub struct Access {
     pub viewer: i64,
     pub owner: bool,
-    /// Registered folders this request may see: all of them for the owner, the
-    /// ticked ones still in the config for a viewer.
+    /// Registered folders this request may see: all of them for an unscoped owner,
+    /// or the ticked ones still in the config.
     libraries: Vec<String>,
     pub token: String,
 }
@@ -128,7 +128,7 @@ impl FromRequestParts<Arc<App>> for Access {
             .libraries
             .iter()
             .map(|l| l.name.clone())
-            .filter(|l| viewer.owner || viewer.libraries.contains(l))
+            .filter(|l| (viewer.owner && !viewer.libraries_scoped) || viewer.libraries.contains(l))
             .collect();
         Ok(Access { viewer: viewer.id, owner: viewer.owner, libraries, token })
     }
