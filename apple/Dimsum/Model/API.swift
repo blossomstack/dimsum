@@ -227,10 +227,37 @@ struct IptvSource: Decodable, Identifiable, Hashable {
     }
 }
 
+struct IptvFilterSource: Decodable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let channelCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case channelCount = "channel_count"
+    }
+}
+
+struct IptvFilters: Decodable, Hashable {
+    let sources: [IptvFilterSource]
+    let groups: [IptvGroup]
+    let totalChannels: Int
+
+    enum CodingKeys: String, CodingKey {
+        case sources, groups
+        case totalChannels = "total_channels"
+    }
+}
+
 struct IptvGroup: Decodable, Identifiable, Hashable {
     let name: String
     let count: Int
     var id: String { name }
+}
+
+struct IptvChannelPage {
+    let channels: [IptvChannel]
+    let total: Int
 }
 
 struct IptvNow: Decodable, Hashable {
@@ -265,6 +292,7 @@ struct IptvChannel: Decodable, Identifiable, Hashable {
     let sourceId: Int
     let name: String
     let group: String
+    let groups: [String]
     let logo: String
     let tvgId: String
     var favorite: Bool
@@ -272,9 +300,27 @@ struct IptvChannel: Decodable, Identifiable, Hashable {
     let next: IptvNext?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, group, logo, favorite, now, next
+        case id, name, group, groups, logo, favorite, now, next
         case sourceId = "source_id"
         case tvgId = "tvg_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        sourceId = try c.decode(Int.self, forKey: .sourceId)
+        name = try c.decode(String.self, forKey: .name)
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        if let decodedGroups = try c.decodeIfPresent([String].self, forKey: .groups) {
+            groups = decodedGroups
+        } else {
+            groups = group.isEmpty ? [] : [group]
+        }
+        logo = try c.decodeIfPresent(String.self, forKey: .logo) ?? ""
+        tvgId = try c.decodeIfPresent(String.self, forKey: .tvgId) ?? ""
+        favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+        now = try c.decodeIfPresent(IptvNow.self, forKey: .now)
+        next = try c.decodeIfPresent(IptvNext.self, forKey: .next)
     }
 
     var logoURL: URL? {
@@ -562,21 +608,55 @@ struct API {
         _ = try await send(request)
     }
 
-    func iptvGroups() async throws -> [IptvGroup] {
-        try await get("/api/iptv/groups")
+    func iptvFilters(sourceId: Int? = nil) async throws -> IptvFilters {
+        let path = sourceId.map { "/api/iptv/filters?source_id=\($0)" } ?? "/api/iptv/filters"
+        do {
+            return try await get(path)
+        } catch let failure as API.Failure where failure.code == 404 {
+            // Graceful fallback for older servers without /api/iptv/filters.
+            let groups = try await iptvGroups(sourceId: sourceId)
+            return IptvFilters(sources: [], groups: groups, totalChannels: groups.reduce(0) { $0 + $1.count })
+        }
     }
 
-    func iptvChannels(group: String? = nil, query: String? = nil, sourceId: Int? = nil, favoritesOnly: Bool = false) async throws -> [IptvChannel] {
+    func iptvGroups(sourceId: Int? = nil) async throws -> [IptvGroup] {
+        let path = sourceId.map { "/api/iptv/groups?source_id=\($0)" } ?? "/api/iptv/groups"
+        return try await get(path)
+    }
+
+    /// Paged IPTV channels; reads `X-Total-Count` (falling back to `channels.count` on older servers).
+    func iptvChannelsPage(
+        group: String? = nil,
+        query: String? = nil,
+        sourceId: Int? = nil,
+        favoritesOnly: Bool = false,
+        limit: Int? = nil,
+        offset: Int? = nil
+    ) async throws -> IptvChannelPage {
         var items: [URLQueryItem] = []
         if let group, !group.isEmpty { items.append(URLQueryItem(name: "group", value: group)) }
         if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
         if let sourceId { items.append(URLQueryItem(name: "source_id", value: String(sourceId))) }
         if favoritesOnly { items.append(URLQueryItem(name: "favorites_only", value: "true")) }
-        if items.isEmpty { return try await get("/api/iptv/channels") }
-        var parts = URLComponents()
-        parts.queryItems = items
-        let q = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
-        return try await get("/api/iptv/channels?\(q)")
+        if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        if let offset { items.append(URLQueryItem(name: "offset", value: String(offset))) }
+        let path: String
+        if items.isEmpty {
+            path = "/api/iptv/channels"
+        } else {
+            var parts = URLComponents()
+            parts.queryItems = items
+            let q = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
+            path = "/api/iptv/channels?\(q)"
+        }
+        let (data, http) = try await sendWithResponse(URLRequest(url: url(path)))
+        let channels = try JSONDecoder().decode([IptvChannel].self, from: data)
+        let total = http?.value(forHTTPHeaderField: "X-Total-Count").flatMap(Int.init) ?? channels.count
+        return IptvChannelPage(channels: channels, total: total)
+    }
+
+    func iptvChannels(group: String? = nil, query: String? = nil, sourceId: Int? = nil, favoritesOnly: Bool = false) async throws -> [IptvChannel] {
+        try await iptvChannelsPage(group: group, query: query, sourceId: sourceId, favoritesOnly: favoritesOnly).channels
     }
 
     func setIptvFavorite(_ channelId: Int, _ on: Bool) async throws {

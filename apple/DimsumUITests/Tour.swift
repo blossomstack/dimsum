@@ -153,30 +153,72 @@ final class Tour: XCTestCase {
         shot("16-change-server")
     }
 
-    /// Walks Live TV guide, group filters, favorites, live playback, Search, and IPTV Sources on iPhone.
+    /// Walks Live TV guide (compact Guide List, Grid toggle, Source + clean Categories, inline search,
+    /// Favorites, live playback), smart Music mini-player visibility, Search, and IPTV Sources on iPhone.
     func testLiveTV() {
         app.signInAsOwner()
         XCTAssertTrue(app.staticTexts["Up Next"].waitForExistence(timeout: 15))
 
+        // Smart Music mini-player visibility: play music, pause it, verify hidden on Live TV when paused.
+        tap(app.tabBars.buttons["Music"], "Music tab")
+        tap(button(beginningWith: "Quiet Hours"), "Quiet Hours album")
+        tap(app.buttons["Play"].firstMatch, "Play album")
+        let miniPlayer = button(beginningWith: "Now Playing")
+        XCTAssertTrue(miniPlayer.waitForExistence(timeout: 10), "mini-player visible on Music while playing")
+
         tap(app.tabBars.buttons["Live TV"], "Live TV tab")
         let worldNews = app.buttons.matching(identifier: "channel:World News 24").firstMatch
         XCTAssertTrue(worldNews.waitForExistence(timeout: 15), "Live TV channels loaded")
+        XCTAssertTrue(miniPlayer.waitForExistence(timeout: 5), "mini-player visible on Live TV while playing")
+
+        // Pause music on Music tab -> mini-player stays on Music with Dismiss button, hides on Live TV.
+        tap(app.tabBars.buttons["Music"], "Music tab")
+        tap(app.buttons["Pause"].firstMatch, "Pause mini-player")
+        XCTAssertTrue(app.buttons["mini-player-dismiss"].waitForExistence(timeout: 5), "Dismiss button shown when paused on Music")
+
+        tap(app.tabBars.buttons["Live TV"], "Live TV tab")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 10), "Live TV visible")
+        XCTAssertTrue(miniPlayer.waitForNonExistence(timeout: 5), "paused mini-player hidden on Live TV")
         sleep(1)
         shot("l1-live-tv")
 
-        tap(app.buttons["live-filter:News"].firstMatch, "News group filter")
-        XCTAssertTrue(worldNews.waitForExistence(timeout: 5), "World News 24 in News group")
+        // Source selector dynamically updates clean categories (e.g. World Channels -> Documentary).
+        let sourceMenu = app.buttons["live-source-menu"].firstMatch
+        XCTAssertTrue(sourceMenu.waitForExistence(timeout: 5), "Source selector menu")
+        sourceMenu.tap()
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'World Channels'")).firstMatch, "World Channels source")
+        let docFilter = app.buttons["live-filter:Documentary"].firstMatch
+        XCTAssertTrue(docFilter.waitForExistence(timeout: 10), "Clean Documentary category after selecting World Channels")
+        let cctv = app.buttons.matching(identifier: "channel:CCTV-9 Documentary").firstMatch
+        XCTAssertTrue(cctv.waitForExistence(timeout: 10), "CCTV-9 Documentary listed")
         sleep(1)
-        shot("l2-live-tv-group")
+        shot("l2-live-tv-source")
+
+        // Switch back to All Sources and test News category + Grid toggle.
+        sourceMenu.tap()
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'All Sources'")).firstMatch, "All Sources")
+        tap(app.buttons["live-filter:News"].firstMatch, "News group filter")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 10), "World News 24 in News group")
+
+        tap(app.buttons["live-layout-toggle"].firstMatch, "Toggle to Grid view")
+        sleep(1)
+        shot("l2b-live-tv-grid")
+        tap(app.buttons["live-layout-toggle"].firstMatch, "Toggle back to List view")
 
         tap(app.buttons["live-filter:All"].firstMatch, "All filter")
-        XCTAssertTrue(worldNews.waitForExistence(timeout: 5))
-        worldNews.press(forDuration: 1.0)
-        tap(app.buttons["Add to Favorites"].firstMatch, "Add to Favorites")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 10))
+        tap(app.buttons["channel-fav:World News 24"].firstMatch, "One-tap favorite heart")
         XCTAssertTrue(app.staticTexts["Favorites"].waitForExistence(timeout: 10), "Favorites shelf appears")
         sleep(1)
         shot("l3-live-tv-favorites")
 
+        // Dismiss paused mini-player from Music tab.
+        tap(app.tabBars.buttons["Music"], "Music tab")
+        tap(app.buttons["mini-player-dismiss"].firstMatch, "Dismiss paused mini-player")
+        XCTAssertTrue(miniPlayer.waitForNonExistence(timeout: 5), "mini-player dismissed")
+
+        tap(app.tabBars.buttons["Live TV"], "Live TV tab")
+        XCTAssertTrue(worldNews.waitForExistence(timeout: 10))
         worldNews.tap()
         sleep(4)
         shot("l4-live-player")

@@ -1,6 +1,12 @@
 import Foundation
 import Observation
 
+#if os(iOS)
+enum IOSTab: Hashable {
+    case home, browse, liveTV, music, search
+}
+#endif
+
 @Observable
 final class AppModel {
     private static let serverKey = "server"
@@ -30,6 +36,22 @@ final class AppModel {
     var homeFocusTrigger = 0
     /// Presents ProfileView as a sheet on iOS (keeps bottom TabView at ≤ 5 tabs).
     var showProfile = false
+    #if os(iOS)
+    /// Active bottom tab on iOS, used to decide whether the floating music mini-player is shown.
+    var selectedIOSTab: IOSTab = .home
+
+    /// Shows the floating mini-player on Home, Movies & Shows, and Live TV only while playing;
+    /// on Music and Search it remains visible whenever a track is loaded so playback can resume.
+    var showMiniPlayer: Bool {
+        guard audio.current != nil else { return false }
+        switch selectedIOSTab {
+        case .music, .search:
+            return true
+        case .home, .browse, .liveTV:
+            return audio.isPlaying
+        }
+    }
+    #endif
 
     var api: API? {
         server.map { base in
@@ -123,15 +145,32 @@ final class AppModel {
     private(set) var music: MusicCatalog?
 
     /// Live TV / IPTV state.
+    static let iptvPageSize = 80
     private(set) var iptvSources: [IptvSource] = []
+    private(set) var iptvFilterSources: [IptvFilterSource] = []
     private(set) var iptvGroups: [IptvGroup] = []
+    private(set) var iptvTotalAllChannels = 0
     private(set) var iptvChannels: [IptvChannel] = []
+    private(set) var iptvTotalChannels = 0
+    private(set) var iptvFavoriteChannels: [IptvChannel] = []
     private(set) var iptvSupported = true
     private(set) var iptvLoaded = false
+    private(set) var isLoadingIPTVChannels = false
+    private(set) var isLoadingMoreIPTV = false
     private(set) var iptvError: String?
 
+    @ObservationIgnored private var iptvActiveSourceId: Int?
+    @ObservationIgnored private var iptvActiveGroup: String?
+    @ObservationIgnored private var iptvActiveQuery = ""
+    @ObservationIgnored private var iptvActiveFavoritesOnly = false
+    @ObservationIgnored private var iptvQueryGeneration = 0
+
     var hasLiveTV: Bool {
-        iptvSupported && (!iptvChannels.isEmpty || iptvSources.contains(where: \.enabled))
+        iptvSupported && (iptvTotalAllChannels > 0 || !iptvChannels.isEmpty || !iptvFilterSources.isEmpty || iptvSources.contains(where: \.enabled))
+    }
+
+    var hasMoreIPTVChannels: Bool {
+        iptvChannels.count < iptvTotalChannels
     }
 
     var hasSyncingIptvSource: Bool {
@@ -140,38 +179,190 @@ final class AppModel {
 
     private func resetIPTV() {
         iptvSources = []
+        iptvFilterSources = []
         iptvGroups = []
+        iptvTotalAllChannels = 0
         iptvChannels = []
+        iptvTotalChannels = 0
+        iptvFavoriteChannels = []
         iptvSupported = true
         iptvLoaded = false
+        isLoadingIPTVChannels = false
+        isLoadingMoreIPTV = false
         iptvError = nil
+        iptvActiveSourceId = nil
+        iptvActiveGroup = nil
+        iptvActiveQuery = ""
+        iptvActiveFavoritesOnly = false
+        iptvQueryGeneration += 1
     }
 
     @MainActor
     func loadIPTV(includeSources: Bool = false) async {
         guard let api, token != nil else { return }
         iptvError = nil
+        let generation = iptvQueryGeneration + 1
+        iptvQueryGeneration = generation
+        let sourceId = iptvActiveSourceId
+        let group = iptvActiveGroup
+        let query = iptvActiveQuery
+        let favoritesOnly = iptvActiveFavoritesOnly
         do {
-            async let groupsTask = api.iptvGroups()
-            async let channelsTask = api.iptvChannels()
-            let (groups, channels) = try await (groupsTask, channelsTask)
+            async let filtersTask = api.iptvFilters(sourceId: sourceId)
+            async let channelsTask = api.iptvChannelsPage(
+                group: group,
+                query: query.isEmpty ? nil : query,
+                sourceId: sourceId,
+                favoritesOnly: favoritesOnly,
+                limit: Self.iptvPageSize,
+                offset: 0
+            )
+            async let favoritesTask = api.iptvChannelsPage(
+                sourceId: sourceId,
+                favoritesOnly: true,
+                limit: Self.iptvPageSize,
+                offset: 0
+            )
+            let (filters, page, favPage) = try await (filtersTask, channelsTask, favoritesTask)
+            guard generation == iptvQueryGeneration else { return }
             iptvSupported = true
-            iptvGroups = groups
-            iptvChannels = channels
+            iptvFilterSources = filters.sources
+            iptvGroups = filters.groups
+            if sourceId == nil {
+                iptvTotalAllChannels = max(filters.totalChannels, page.total)
+            } else {
+                iptvTotalAllChannels = filters.sources.reduce(0) { $0 + $1.channelCount }
+            }
+            iptvChannels = page.channels
+            iptvTotalChannels = page.total
+            iptvFavoriteChannels = favPage.channels
             iptvLoaded = true
         } catch let failure as API.Failure where failure.code == 404 {
             iptvSupported = false
+            iptvFilterSources = []
             iptvGroups = []
+            iptvTotalAllChannels = 0
             iptvChannels = []
+            iptvTotalChannels = 0
+            iptvFavoriteChannels = []
             iptvSources = []
             iptvLoaded = true
             return
         } catch {
+            guard generation == iptvQueryGeneration else { return }
             iptvError = error.localizedDescription
             iptvLoaded = true
         }
         if includeSources || viewer?.owner == true {
             await loadIPTVSources()
+        }
+    }
+
+    @MainActor
+    func loadIPTVFilters(sourceId: Int?) async {
+        guard let api, token != nil else { return }
+        do {
+            let filters = try await api.iptvFilters(sourceId: sourceId)
+            iptvSupported = true
+            iptvFilterSources = filters.sources
+            iptvGroups = filters.groups
+            if sourceId == nil {
+                iptvTotalAllChannels = max(filters.totalChannels, iptvTotalAllChannels)
+            } else {
+                iptvTotalAllChannels = filters.sources.reduce(0) { $0 + $1.channelCount }
+            }
+        } catch let failure as API.Failure where failure.code == 404 {
+            iptvSupported = false
+        } catch {
+            // Keep existing filter state on transient error.
+        }
+    }
+
+    @MainActor
+    func loadIPTVChannels(
+        sourceId: Int? = nil,
+        group: String? = nil,
+        query: String = "",
+        favoritesOnly: Bool = false
+    ) async {
+        guard let api, token != nil else { return }
+        iptvActiveSourceId = sourceId
+        iptvActiveGroup = group
+        iptvActiveQuery = query
+        iptvActiveFavoritesOnly = favoritesOnly
+        let generation = iptvQueryGeneration + 1
+        iptvQueryGeneration = generation
+        isLoadingIPTVChannels = true
+        iptvError = nil
+        defer {
+            if generation == iptvQueryGeneration {
+                isLoadingIPTVChannels = false
+            }
+        }
+        do {
+            let page = try await api.iptvChannelsPage(
+                group: group,
+                query: query.isEmpty ? nil : query,
+                sourceId: sourceId,
+                favoritesOnly: favoritesOnly,
+                limit: Self.iptvPageSize,
+                offset: 0
+            )
+            guard generation == iptvQueryGeneration else { return }
+            iptvChannels = page.channels
+            iptvTotalChannels = page.total
+            iptvLoaded = true
+        } catch let failure as API.Failure where failure.code == 404 {
+            iptvSupported = false
+        } catch {
+            guard generation == iptvQueryGeneration else { return }
+            iptvError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func refreshIPTVFavorites(sourceId: Int? = nil) async {
+        guard let api, token != nil else { return }
+        if let favPage = try? await api.iptvChannelsPage(
+            sourceId: sourceId,
+            favoritesOnly: true,
+            limit: Self.iptvPageSize,
+            offset: 0
+        ) {
+            iptvFavoriteChannels = favPage.channels
+        }
+    }
+
+    @MainActor
+    func loadMoreChannels() async {
+        guard let api, token != nil, !isLoadingMoreIPTV, !isLoadingIPTVChannels, hasMoreIPTVChannels else { return }
+        let generation = iptvQueryGeneration
+        let offset = iptvChannels.count
+        let sourceId = iptvActiveSourceId
+        let group = iptvActiveGroup
+        let query = iptvActiveQuery
+        let favoritesOnly = iptvActiveFavoritesOnly
+        isLoadingMoreIPTV = true
+        defer { isLoadingMoreIPTV = false }
+        do {
+            let page = try await api.iptvChannelsPage(
+                group: group,
+                query: query.isEmpty ? nil : query,
+                sourceId: sourceId,
+                favoritesOnly: favoritesOnly,
+                limit: Self.iptvPageSize,
+                offset: offset
+            )
+            guard generation == iptvQueryGeneration else { return }
+            if page.channels.isEmpty {
+                iptvTotalChannels = iptvChannels.count
+            } else {
+                let existing = Set(iptvChannels.map(\.id))
+                iptvChannels += page.channels.filter { !existing.contains($0.id) }
+                iptvTotalChannels = page.total
+            }
+        } catch {
+            // Keep existing pages on transient error.
         }
     }
 
@@ -193,15 +384,40 @@ final class AppModel {
     func toggleIptvFavorite(_ channel: IptvChannel) {
         guard let api else { return }
         let target = !channel.favorite
+        var updated = channel
+        updated.favorite = target
+
         if let idx = iptvChannels.firstIndex(where: { $0.id == channel.id }) {
-            iptvChannels[idx].favorite = target
+            if !target && iptvActiveFavoritesOnly {
+                iptvChannels.remove(at: idx)
+                iptvTotalChannels = max(0, iptvTotalChannels - 1)
+            } else {
+                iptvChannels[idx].favorite = target
+            }
         }
+        if target {
+            if let idx = iptvFavoriteChannels.firstIndex(where: { $0.id == channel.id }) {
+                iptvFavoriteChannels[idx].favorite = true
+            } else {
+                iptvFavoriteChannels.append(updated)
+            }
+        } else {
+            iptvFavoriteChannels.removeAll { $0.id == channel.id }
+        }
+
         Task {
             do {
                 try await api.setIptvFavorite(channel.id, target)
             } catch {
                 if let idx = iptvChannels.firstIndex(where: { $0.id == channel.id }) {
                     iptvChannels[idx].favorite = !target
+                }
+                if target {
+                    iptvFavoriteChannels.removeAll { $0.id == channel.id }
+                } else if !iptvFavoriteChannels.contains(where: { $0.id == channel.id }) {
+                    var restored = channel
+                    restored.favorite = true
+                    iptvFavoriteChannels.append(restored)
                 }
             }
         }

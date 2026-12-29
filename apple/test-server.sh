@@ -193,6 +193,17 @@ channels = [
      "Ridgeline Descent", "Backcountry skiing and mountaineering across the Dolomites.", -12, 48, "Summit Stories"),
 ]
 
+world_channels = [
+    ("cctv-9", "CCTV-9 Documentary", "Culture;Documentary", "",
+     "Wild China", "Exploring landscapes and wildlife across Yunnan and Tibet.", -20, 40, "Silk Road Stories"),
+    ("nhk-world", "NHK World", "News;Documentary", f"{base}/logos/world-news.png",
+     "Newsline Asia", "Hourly news bulletin covering Asia and the Pacific.", -15, 45, "Direct Talk"),
+    ("arte-live", "Arte Live", "Culture;Documentary", "",
+     "European Architecture", "Inside landmark contemporary museums across Europe.", -30, 30, "Night Concert"),
+    ("travel-asia", "Travel Asia", "Travel", "",
+     "Kyoto Morning", "Quiet temples, tea houses, and autumn gardens.", -5, 55, "Harbour Markets"),
+]
+
 m3u = ["#EXTM3U"]
 for tvg_id, name, group, logo, *_ in channels:
     logo_attr = f' tvg-logo="{logo}"' if logo else ""
@@ -201,13 +212,22 @@ for tvg_id, name, group, logo, *_ in channels:
 with open(os.path.join(out_dir, "playlist.m3u8"), "w") as f:
     f.write("\n".join(m3u) + "\n")
 
+m3u2 = ["#EXTM3U"]
+for tvg_id, name, group, logo, *_ in world_channels:
+    logo_attr = f' tvg-logo="{logo}"' if logo else ""
+    m3u2.append(f'#EXTINF:-1 tvg-id="{tvg_id}"{logo_attr} group-title="{group}",{name}')
+    m3u2.append(stream)
+with open(os.path.join(out_dir, "world.m3u8"), "w") as f:
+    f.write("\n".join(m3u2) + "\n")
+
 now = datetime.now(timezone.utc)
 def fmt(dt): return dt.strftime("%Y%m%d%H%M%S +0000")
 
+all_channels = channels + world_channels
 xml = ['<?xml version="1.0" encoding="UTF-8"?>', "<tv>"]
-for tvg_id, name, *_ in channels:
+for tvg_id, name, *_ in all_channels:
     xml.append(f'  <channel id="{tvg_id}"><display-name>{name}</display-name></channel>')
-for tvg_id, _name, _group, _logo, now_title, now_desc, s_min, e_min, next_title in channels:
+for tvg_id, _name, _group, _logo, now_title, now_desc, s_min, e_min, next_title in all_channels:
     t0 = now + timedelta(minutes=s_min)
     t1 = now + timedelta(minutes=e_min)
     t2 = t1 + timedelta(minutes=60)
@@ -250,10 +270,11 @@ for a in d["albums"]: print(json.dumps({"type": "album", "library": a["library"]
 for a in d["artists"]: print(json.dumps({"type": "artist", "name": a["name"]}))
 ' | while read -r fav; do post DELETE /api/favorites "$fav" > /dev/null; done
 
-# Seed a realistic IPTV source if none exists yet, and clear any IPTV channel favorites.
+# Seed realistic IPTV sources if none exist yet, and clear any IPTV channel favorites.
 if [ "$(post GET /api/iptv/sources | json 'len(d)')" = 0 ]; then
     post POST /api/iptv/sources "{\"name\": \"Home TV\", \"url\": \"http://127.0.0.1:$iptv_port/playlist.m3u8\", \"epg_url\": \"http://127.0.0.1:$iptv_port/epg.xml\"}" > /dev/null
-    until post GET /api/iptv/channels | grep -q "World News 24"; do sleep 0.5; done
+    post POST /api/iptv/sources "{\"name\": \"World Channels\", \"url\": \"http://127.0.0.1:$iptv_port/world.m3u8\", \"epg_url\": \"http://127.0.0.1:$iptv_port/epg.xml\"}" > /dev/null
+    until post GET /api/iptv/channels | grep -q "World News 24" && post GET /api/iptv/channels | grep -q "CCTV-9 Documentary"; do sleep 0.5; done
 fi
 post GET /api/iptv/channels | python3 -c '
 import sys, json

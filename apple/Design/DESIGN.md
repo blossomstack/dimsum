@@ -14,7 +14,7 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 |---|---|
 | **Home** | Hero (what to watch now) · Up Next · Recently Added · Shows · Movies |
 | **Movies & Shows** | Filter pills (All / Shows / Movies) · Shows grid · Movies grid, A–Z, across all video folders |
-| **Live TV** | Favorites shelf · Group filter pills (All / Favorites / M3U groups) · 16:9 Live channel grid (hidden when no IPTV channels or enabled sources exist) |
+| **Live TV** | Favorites shelf · Source selector (when multiple sources exist) · Clean category pills (All / Favorites / deduplicated categories) · Inline channel filter (iPhone) · Compact Channel Guide List with Grid toggle (iPhone) or 16:9 focus-sectioned channel grid (tvOS) · Paged loading (hidden when no IPTV channels or enabled sources exist) |
 | **Music** | Now Playing banner (TV) · Artists shelf (circles) · Albums grid |
 | **Search** | Keyboard · results as shelves: Shows, Movies, Episodes, Live TV, Artists, Albums, Songs |
 | **Profile** (*viewer's name*) | Avatar · Switch Viewer · Library (Viewers, Look for New Files) · Live TV (IPTV Sources, owner only) · Server (Address, Change server) |
@@ -92,18 +92,27 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 Live TV is designed to feel native to the Apple TV app and Channels DVR—quiet dark glass, generous channel logo framing, and glanceable live EPG—never a dense spreadsheet or list of URLs.
 
 - **Tab visibility:** **Live TV** auto-appears in `TVRootTabs` (tvOS) and `TabView` (iOS) whenever the server has IPTV channels or an enabled IPTV source, and is hidden otherwise so non-IPTV users see zero clutter.
-- **16:9 Live Channel Card (`ChannelCard`):**
+- **16:9 Live Channel Card (`ChannelCard`, tvOS & iPhone Grid):**
   - Subtle dark-glass gradient canvas (`#141722` → `#1C2030` with a faint radial top-right highlight and hairline inner border) so both white and dark transparent channel logos read cleanly without harsh boxes.
-  - Centered, generously padded channel logo (`scaledToFit`, never stretched or cropped). When a channel has no logo or it fails to load, falls back to a crisp typographic monogram (2–3 initials derived from the channel name) paired with a faint TV glyph over a deterministic muted gradient.
+  - Centered, generously padded channel logo (`scaledToFit`, never stretched or cropped) with inner rounded corners (`cornerRadius: 8`) and extra top clearance below the `• LIVE` badge so opaque white-background logos look sharp and never collide with the `• LIVE` pill. When a channel has no logo or it fails to load, falls back to a crisp typographic monogram (2–3 initials derived from the channel name) paired with a faint TV glyph over a deterministic muted gradient.
   - Top-left: translucent dark pill with a 6 pt live red dot and tracked `"LIVE"` label.
   - Top-right: subtle pink filled heart badge when favorited.
   - Bottom edge of the 16:9 frame: slim `DS.Color.accent` `ProgressBar` showing live progress through the current EPG programme (`now`) when start/stop timestamps are present.
   - Below the frame (`Caption`): channel name (`cardTitle`), current EPG programme title (`now.title`, `cardSubtitle`, primary-secondary contrast), and a quiet `Up next: <next.title>` hint (`tertiary`) when available.
   - Uses `.lockupButton()` and `.lockupArt()` so only the 16:9 tile lifts and shines on tvOS focus while captions remain sharp. Long press (context menu) toggles Favorite or plays immediately.
+- **Compact Channel Guide List (`ChannelRow`, iPhone default):**
+  - On iPhone, Live TV defaults to a crisp, scannable **Channel Guide List** showing ~8 channels per screen so large playlists (1,000–2,500+ channels) are effortless to browse.
+  - Left: 64×40 dark-glass rounded tile (`cornerRadius: 8`) with generously padded logo (with inner rounded corners on opaque/white logos) or monogram fallback.
+  - Middle: channel name (1 line, bold), live EPG show title (`now.title`) or category subtitle, and a slim `DS.Color.accent` progress bar when EPG is active.
+  - Right: subtle live red dot + one-tap favorite heart button (long press also opens the context menu).
+  - A **List / Grid toggle** button in the iPhone navigation bar switches between the compact Guide List and the 2-column 16:9 `ChannelCard` grid anytime (persisted per device).
 - **Live TV Guide (`LiveTVView`):**
-  - **Favorites shelf** at the top (`Shelf(title: "Favorites")`) when any channels are favorited, for 1-click couch zapping.
-  - **Group filter pills** (`All`, `Favorites`, plus M3U `group-title` categories) using `PillButtonStyle` inside a horizontal `ScrollView` with `.wideFocusRow()` / `.tvFocusSection()`.
-  - **Channel grid** using `CardGrid(width: DS.landscape)` (focus-sectioned 4-column rows on tvOS; 2-column flexible grid on iPhone) for smooth multi-row browsing.
+  - **Favorites shelf** at the top (`Shelf(title: "Favorites")`) when any channels are favorited (hidden while an inline search query is active), for 1-click zapping.
+  - **Source + Clean Category filtering** powered by `GET /api/iptv/filters?source_id=` (falling back to `/api/iptv/groups` on older servers):
+    - When multiple enabled sources exist, a **Source** selector (`All Sources` + each source name with channel count — a compact menu pill on iPhone, a focusable pill row on tvOS) scopes the Category pills and channel list dynamically.
+    - Clean, deduplicated horizontal **Category** pills (`All`, `Favorites`, plus split categories sorted by popularity DESC — no `"Culture;Documentary"` clutter) using `PillButtonStyle` inside a horizontal `ScrollView` with `.wideFocusRow()` / `.tvFocusSection()`.
+  - **Inline quick filter / search (iPhone):** `.searchable(placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Filter channels")` queries `/api/iptv/channels?q=...` (debounced ~250 ms) so viewers can jump straight to a channel without leaving Live TV.
+  - **Paged loading:** fetches pages of 80 channels via `limit` & `offset` reading `X-Total-Count`, displays accurate total counts in the section header, and auto-loads / shows a `"Load More"` footer when `channels.count < totalChannels`.
   - **Calm states:** inline syncing banner (`"Updating channels…"` with a subtle spinner) when a source was recently added and is still indexing; clean `EmptyState` with an owner shortcut to **Manage Sources** when no channels are loaded; clear `ErrorState` with retry on failure.
 - **IPTV Sources Management (`IPTVSourcesView`):**
   - iPhone-first, polished on both iOS and tvOS, reached from Profile → `LIVE TV` → **IPTV Sources** (owner only).
@@ -164,7 +173,7 @@ Live TV is designed to feel native to the Apple TV app and Channels DVR—quiet 
 | `Backdrop` | Art.swift | Full-bleed frame with left and bottom scrims. `blurred` for covers. |
 | `ImageCache` / `RemoteImage` | Art.swift | Shared decode cache. Remembers misses. |
 | `LandscapeCard` | Components.swift | 16:9, eyebrow, title, subtitle, progress, watched check. |
-| `ChannelCard` | LiveTVView.swift | 16:9 dark-glass live channel tile: padded logo or monogram, LIVE pill, favorite heart, EPG progress bar, now/next caption. |
+| `ChannelCard` / `ChannelRow` | LiveTVView.swift | 16:9 dark-glass live channel tile (tvOS & iOS Grid) and 64×40 compact guide row (iPhone default): padded rounded-corner logo or monogram, LIVE indicator, favorite heart, EPG progress bar, now/next caption. |
 | `PosterCard` | Components.swift | 2:3, for real posters and future metadata. |
 | `SquareCard` / `CircleCard` | Components.swift | Albums and artists. |
 | `PosterInset` | Components.swift | A real poster beside a detail title, only when one exists. |
@@ -183,7 +192,7 @@ Live TV is designed to feel native to the Apple TV app and Channels DVR—quiet 
 - Bottom tab bar with up to five tabs (**Home**, **Movies & Shows**, **Live TV**, **Music**, **Search**), so iPhone never collapses tabs into a "More" list. **Profile** opens from the viewer's circular avatar button in the top-right corner of every root tab (matching the Apple TV app on iPhone).
 - Large titles on root pages; the Home hero runs under the status bar (navigation bar hidden).
 - Detail and show pages use a 520 or 420 pt hero with a transparent navigation bar.
-- The mini player floats above the tab bar (`NowPlayingCard`, thick material) and opens the Now Playing sheet over the blurred cover.
+- **Smart Music mini-player (`NowPlayingCard`):** floats above the tab bar (thick material) and opens the Now Playing sheet over the blurred cover. On **Home**, **Movies & Shows**, and **Live TV**, it appears only while music is actively playing (`audio.isPlaying`) and hides automatically when paused so it never crowds video or Live TV content. On **Music** and **Search**, it stays visible whenever a track is loaded (`audio.current != nil`) and displays a compact dismiss (`×`) button when paused to clear playback. `.miniPlayerClearance()` reserves bottom scroll padding only when the mini-player is actually visible on the active tab.
 
 ## Server and test data changes in this PR
 - `GET /api/items/{id}/image`:
