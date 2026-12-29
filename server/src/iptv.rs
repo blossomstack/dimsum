@@ -70,6 +70,106 @@ pub fn is_direct_hls(url: &str, user_agent: Option<&str>, referrer: Option<&str>
     q.contains(".m3u8") || q.contains("format=m3u8") || q.contains("output=m3u8") || q.contains("type=m3u8")
 }
 
+/// Split a raw M3U `group-title` value on `;` and `|`, trimming whitespace,
+/// skipping empty segments, and deduplicating case-insensitively while
+/// preserving the first seen capitalization.
+pub fn parse_groups(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for seg in raw.split([';', '|']) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Clean noisy trailing stream quality/status tags such as `(720p)`, `(1080p)`,
+/// `(576p)`, `[Not 24/7]`, or `[Geo-blocked]` from a channel display name.
+/// Falls back to the trimmed original if stripping would leave an empty string.
+pub fn clean_channel_name(raw: &str) -> String {
+    let original = raw.trim();
+    if original.is_empty() {
+        return String::new();
+    }
+    let mut s = original;
+    loop {
+        let trimmed = s.trim_end();
+        if let Some(rest) = strip_trailing_quality_paren(trimmed) {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = strip_trailing_status_bracket(trimmed) {
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    let cleaned = s.trim();
+    if cleaned.is_empty() {
+        original.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn strip_trailing_quality_paren(s: &str) -> Option<&str> {
+    let inner_end = s.strip_suffix(')')?;
+    let open = inner_end.rfind('(')?;
+    let inner = inner_end[open + 1..].trim();
+    if is_quality_tag(inner) {
+        Some(&s[..open])
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_status_bracket(s: &str) -> Option<&str> {
+    let inner_end = s.strip_suffix(']')?;
+    let open = inner_end.rfind('[')?;
+    let inner = inner_end[open + 1..].trim();
+    if is_status_tag(inner) || is_quality_tag(inner) {
+        Some(&s[..open])
+    } else {
+        None
+    }
+}
+
+fn is_quality_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(lower.as_str(), "4k" | "8k" | "uhd" | "fhd" | "hd" | "sd") {
+        return true;
+    }
+    // Match resolutions like 1080p, 720p, 576p, 480i, 1080p50, 720p60, or "720p 60fps".
+    let first = lower.split_whitespace().next().unwrap_or("");
+    let digits = first.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(3..=4).contains(&digits) {
+        return false;
+    }
+    let rest = &first[digits..];
+    match rest.as_bytes().first() {
+        Some(b'p' | b'i') => rest[1..].bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+fn is_status_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "not 24/7" | "geo-blocked" | "geo blocked" | "geoblocked" | "offline" | "ipv6" | "ipv4"
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedPlaylist {
     pub epg_url: Option<String>,
@@ -180,17 +280,19 @@ pub fn parse_m3u(input: &str) -> ParsedPlaylist {
         let Some(p) = p else {
             continue;
         };
-        let name = if !p.name.is_empty() {
+        let raw_name = if !p.name.is_empty() {
             p.name
         } else if !p.tvg_name.is_empty() {
             p.tvg_name
         } else {
             url.clone()
         };
+        let name = clean_channel_name(&raw_name);
+        let group_name = parse_groups(&p.group_name).join(";");
         out.channels.push(IptvChannelInput {
             tvg_id: p.tvg_id,
             name,
-            group_name: p.group_name,
+            group_name,
             logo: p.logo,
             url,
             user_agent: p.user_agent,
@@ -775,6 +877,49 @@ mod tests {
     }
 
     #[test]
+    fn parse_groups_splits_trims_and_deduplicates() {
+        assert_eq!(parse_groups("Culture;Documentary"), vec!["Culture", "Documentary"]);
+        assert_eq!(
+            parse_groups("Culture | Lifestyle; Travel | culture ; ; | "),
+            vec!["Culture", "Lifestyle", "Travel"]
+        );
+        assert!(parse_groups(";;; |  ").is_empty());
+        assert_eq!(parse_groups("UK, General"), vec!["UK, General"]);
+    }
+
+    #[test]
+    fn clean_channel_name_strips_quality_and_status_tags() {
+        assert_eq!(clean_channel_name("CCTV-8 (720p)"), "CCTV-8");
+        assert_eq!(clean_channel_name("CCTV-1 (1080p) [Not 24/7]"), "CCTV-1");
+        assert_eq!(clean_channel_name("Hakka TV [Not 24/7]"), "Hakka TV");
+        assert_eq!(clean_channel_name("BBC News (576p) [Geo-blocked]"), "BBC News");
+        assert_eq!(clean_channel_name("Channel X [Geo-blocked] (720p)"), "Channel X");
+        assert_eq!(clean_channel_name("Channel Y (HD)"), "Channel Y");
+        // Legitimate parenthetical suffixes are preserved.
+        assert_eq!(clean_channel_name("BBC One (London)"), "BBC One (London)");
+        assert_eq!(clean_channel_name("HBO (East)"), "HBO (East)");
+        // Fallback to original if stripping would leave an empty string.
+        assert_eq!(clean_channel_name("(720p)"), "(720p)");
+        assert_eq!(clean_channel_name("[Not 24/7]"), "[Not 24/7]");
+    }
+
+    #[test]
+    fn parse_m3u_cleans_names_and_normalizes_groups() {
+        let playlist = "\
+            #EXTM3U\n\
+            #EXTINF:-1 tvg-id=\"cctv8\" group-title=\"Culture;Documentary;culture\",CCTV-8 (720p) [Not 24/7]\n\
+            https://stream.example.com/cctv8.m3u8\n\
+            #EXTINF:-1 tvg-id=\"hakka\" group-title=\"Culture | Lifestyle; Travel\",Hakka TV [Geo-blocked]\n\
+            https://stream.example.com/hakka.m3u8\n";
+        let parsed = parse_m3u(playlist);
+        assert_eq!(parsed.channels.len(), 2);
+        assert_eq!(parsed.channels[0].name, "CCTV-8");
+        assert_eq!(parsed.channels[0].group_name, "Culture;Documentary");
+        assert_eq!(parsed.channels[1].name, "Hakka TV");
+        assert_eq!(parsed.channels[1].group_name, "Culture;Lifestyle;Travel");
+    }
+
+    #[test]
     fn parse_xmltv_timestamps_and_window_and_gzip() {
         // 2026-12-28 12:00:00 UTC
         let now = parse_xmltv_time("20261228120000 +0000").unwrap();
@@ -885,7 +1030,8 @@ mod tests {
         assert_eq!(s1.channel_count, 1);
         assert!(s1.last_refreshed.is_some());
         assert_eq!(s1.last_error, None);
-        let chs = db.iptv_channels(0, None, None, None, false).unwrap();
+        let (chs, total) = db.iptv_channels(0, &crate::db::IptvChannelFilter::default()).unwrap();
+        assert_eq!(total, 1);
         assert_eq!(chs[0].name, "Channel One");
         let epg = db.iptv_epg_now_next(now).unwrap();
         assert_eq!(epg.get(&(src.id, "ch1".into())).unwrap().0.as_ref().unwrap().title, "Live News");

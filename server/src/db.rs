@@ -915,28 +915,78 @@ impl Db {
         Ok(programs.len())
     }
 
-    pub fn iptv_groups(&self) -> Result<Vec<IptvGroup>> {
+    /// Viewer-safe summaries of enabled IPTV sources that have channels.
+    pub fn iptv_source_summaries(&self) -> Result<Vec<IptvSourceSummary>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT c.group_name, count(*)
+            "SELECT s.id, s.name, count(c.id) AS channel_count
+             FROM iptv_sources s
+             JOIN iptv_channels c ON c.source_id = s.id
+             WHERE s.enabled = 1
+             GROUP BY s.id
+             HAVING channel_count > 0
+             ORDER BY s.id ASC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(IptvSourceSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                channel_count: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn iptv_groups(&self, source_id: Option<i64>) -> Result<Vec<IptvGroup>> {
+        let conn = self.conn();
+        let mut sql = String::from(
+            "SELECT c.group_name
              FROM iptv_channels c
              JOIN iptv_sources s ON s.id = c.source_id
-             WHERE s.enabled = 1 AND c.group_name != ''
-             GROUP BY c.group_name
-             ORDER BY c.group_name COLLATE NOCASE ASC",
-        )?;
-        let rows = st.query_map([], |r| Ok(IptvGroup { name: r.get(0)?, count: r.get(1)? }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+             WHERE s.enabled = 1 AND c.group_name != ''",
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(sid) = source_id {
+            args.push(sid.into());
+            sql.push_str(&format!(" AND c.source_id = ?{}", args.len()));
+        }
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?;
+
+        let mut counts: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
+        for row in rows {
+            let raw = row?;
+            for tag in crate::iptv::parse_groups(&raw) {
+                let key = tag.to_lowercase();
+                counts
+                    .entry(key)
+                    .and_modify(|(canonical, count)| {
+                        *count += 1;
+                        if !canonical.chars().any(char::is_uppercase) && tag.chars().any(char::is_uppercase) {
+                            *canonical = tag.clone();
+                        }
+                    })
+                    .or_insert((tag, 1));
+            }
+        }
+        let mut groups: Vec<IptvGroup> = counts
+            .into_values()
+            .map(|(name, count)| IptvGroup { name, count })
+            .collect();
+        groups.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(groups)
     }
 
     pub fn iptv_channels(
         &self,
         viewer: i64,
-        group: Option<&str>,
-        q: Option<&str>,
-        source_id: Option<i64>,
-        favorites_only: bool,
-    ) -> Result<Vec<IptvChannel>> {
+        filter: &IptvChannelFilter<'_>,
+    ) -> Result<(Vec<IptvChannel>, usize)> {
         let conn = self.conn();
         let mut sql = String::from(
             "SELECT c.id, c.source_id, c.tvg_id, c.name, c.group_name, c.logo, c.url,
@@ -948,18 +998,14 @@ impl Db {
              WHERE s.enabled = 1",
         );
         let mut args: Vec<rusqlite::types::Value> = vec![viewer.into()];
-        if let Some(g) = group.map(str::trim).filter(|g| !g.is_empty()) {
-            args.push(g.to_string().into());
-            sql.push_str(&format!(" AND c.group_name = ?{}", args.len()));
-        }
-        if let Some(sid) = source_id {
+        if let Some(sid) = filter.source_id {
             args.push(sid.into());
             sql.push_str(&format!(" AND c.source_id = ?{}", args.len()));
         }
-        if favorites_only {
+        if filter.favorites_only {
             sql.push_str(" AND f.channel_id IS NOT NULL");
         }
-        if let Some(query) = q.map(str::trim).filter(|q| !q.is_empty()) {
+        if let Some(query) = filter.q.map(str::trim).filter(|q| !q.is_empty()) {
             let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
             args.push(pattern.into());
             let idx = args.len();
@@ -969,7 +1015,25 @@ impl Db {
 
         let mut st = conn.prepare(&sql)?;
         let rows = st.query_map(rusqlite::params_from_iter(args.iter()), iptv_channel_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut channels: Vec<IptvChannel> = rows.collect::<rusqlite::Result<_>>()?;
+
+        if let Some(g) = filter.group.map(str::trim).filter(|g| !g.is_empty()) {
+            let target = g.to_lowercase();
+            channels.retain(|ch| {
+                crate::iptv::parse_groups(&ch.group_name)
+                    .iter()
+                    .any(|tag| tag.to_lowercase() == target)
+            });
+        }
+
+        let total = channels.len();
+        let start = filter.offset.unwrap_or(0).min(total);
+        let end = match filter.limit {
+            Some(lim) => start.saturating_add(lim).min(total),
+            None => total,
+        };
+        let page = channels.into_iter().skip(start).take(end - start).collect();
+        Ok((page, total))
     }
 
     /// Load a single channel from an enabled source.
@@ -1123,6 +1187,23 @@ pub struct IptvEpgProgram {
     pub stop: i64,
     pub title: String,
     pub description: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IptvChannelFilter<'a> {
+    pub group: Option<&'a str>,
+    pub q: Option<&'a str>,
+    pub source_id: Option<i64>,
+    pub favorites_only: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct IptvSourceSummary {
+    pub id: i64,
+    pub name: String,
+    pub channel_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1438,7 +1519,8 @@ mod tests {
             },
         ];
         db.iptv_replace_channels(src.id, &initial, 1000).unwrap();
-        let chs = db.iptv_channels(v1, None, None, None, false).unwrap();
+        let (chs, total) = db.iptv_channels(v1, &IptvChannelFilter::default()).unwrap();
+        assert_eq!(total, 3);
         assert_eq!(chs.len(), 3);
         let bbc_id = chs[0].id;
         let cam_id = chs[1].id;
@@ -1482,7 +1564,8 @@ mod tests {
         ];
         db.iptv_replace_channels(src.id, &updated, 2000).unwrap();
 
-        let after = db.iptv_channels(v1, None, None, None, false).unwrap();
+        let (after, total) = db.iptv_channels(v1, &IptvChannelFilter::default()).unwrap();
+        assert_eq!(total, 3);
         assert_eq!(after.len(), 3);
         assert_eq!(after[0].id, bbc_id, "matched by tvg_id kept ID");
         assert_eq!(after[0].name, "BBC One HD");
@@ -1512,7 +1595,7 @@ mod tests {
 
         // Deleting source cascades channels, EPG, and favorites.
         assert!(db.delete_iptv_source(src.id).unwrap());
-        assert!(db.iptv_channels(v1, None, None, None, false).unwrap().is_empty());
+        assert!(db.iptv_channels(v1, &IptvChannelFilter::default()).unwrap().0.is_empty());
         assert!(db.iptv_epg_now_next(1000).unwrap().is_empty());
     }
 }

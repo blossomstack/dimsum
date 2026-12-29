@@ -110,8 +110,9 @@ Everything below needs a signed-in viewer and only shows what they may see.
 | `GET /api/iptv/sources`, `POST /api/iptv/sources` | owner only: list or add M3U/M3U8 IPTV sources (`{name, url, epg_url?, refresh_secs?}`) |
 | `PUT /api/iptv/sources/{id}`, `DELETE /api/iptv/sources/{id}` | owner only: update or remove an IPTV source (cascades channels, EPG and favorites) |
 | `POST /api/iptv/sources/{id}/refresh` | owner only: trigger an immediate background refresh (`202 Accepted`) |
-| `GET /api/iptv/groups` | distinct IPTV channel groups across enabled sources: `[{name, count}]` |
-| `GET /api/iptv/channels?group=&q=&source_id=&favorites_only=` | IPTV channels from enabled sources with `favorite`, `now`, and `next` EPG entries |
+| `GET /api/iptv/filters?source_id=` | viewer-accessible IPTV filter summary: `{sources: [{id, name, channel_count}], groups: [{name, count}], total_channels}` |
+| `GET /api/iptv/groups?source_id=` | clean individual IPTV channel categories across enabled sources (or one source), sorted by `count` descending: `[{name, count}]` |
+| `GET /api/iptv/channels?group=&q=&source_id=&favorites_only=&limit=&offset=` | IPTV channels from enabled sources with clean `group`, `groups`, `favorite`, `now`, and `next` EPG entries. Optional paging (`X-Total-Count` carries the total matching channels) |
 | `PUT /api/iptv/channels/{id}/favorite`, `DELETE /api/iptv/channels/{id}/favorite` | per-viewer IPTV channel favorites |
 | `GET /api/iptv/channels/{id}/play` | `{mode, url}`: direct HLS URL or on-demand live `ffmpeg` HLS repackaging |
 

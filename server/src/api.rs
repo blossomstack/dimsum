@@ -18,7 +18,7 @@ use crate::art;
 use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
 use crate::covers::Covers;
-use crate::db::{Db, Favorite, IptvGroup, IptvNext, IptvNow, IptvSource, Item, Recent, Sort};
+use crate::db::{Db, Favorite, IptvChannelFilter, IptvGroup, IptvNext, IptvNow, IptvSource, IptvSourceSummary, Item, Recent, Sort};
 use crate::hls::{self, Hls};
 use crate::iptv::{self, Iptv};
 use crate::playback::{self, Plan, VideoMode};
@@ -68,6 +68,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/iptv/sources", get(iptv_sources).post(create_iptv_source))
         .route("/api/iptv/sources/{id}", put(update_iptv_source).delete(delete_iptv_source))
         .route("/api/iptv/sources/{id}/refresh", post(refresh_iptv_source))
+        .route("/api/iptv/filters", get(iptv_filters))
         .route("/api/iptv/groups", get(iptv_groups))
         .route("/api/iptv/channels", get(iptv_channels))
         .route("/api/iptv/channels/{id}/favorite", put(add_iptv_favorite).delete(remove_iptv_favorite))
@@ -912,8 +913,38 @@ async fn refresh_iptv_source(_: Owner, State(app): Shared, Path(id): Path<i64>) 
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn iptv_groups(_: Access, State(app): Shared) -> Result<Json<Vec<IptvGroup>>> {
-    Ok(Json(app.db.iptv_groups()?))
+#[derive(Deserialize)]
+struct IptvGroupsQuery {
+    source_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct IptvFiltersOut {
+    sources: Vec<IptvSourceSummary>,
+    groups: Vec<IptvGroup>,
+    total_channels: usize,
+}
+
+async fn iptv_filters(
+    _: Access,
+    State(app): Shared,
+    Query(query): Query<IptvGroupsQuery>,
+) -> Result<Json<IptvFiltersOut>> {
+    let sources = app.db.iptv_source_summaries()?;
+    let groups = app.db.iptv_groups(query.source_id)?;
+    let total_channels = match query.source_id {
+        Some(sid) => sources.iter().find(|s| s.id == sid).map_or(0, |s| s.channel_count as usize),
+        None => sources.iter().map(|s| s.channel_count as usize).sum(),
+    };
+    Ok(Json(IptvFiltersOut { sources, groups, total_channels }))
+}
+
+async fn iptv_groups(
+    _: Access,
+    State(app): Shared,
+    Query(query): Query<IptvGroupsQuery>,
+) -> Result<Json<Vec<IptvGroup>>> {
+    Ok(Json(app.db.iptv_groups(query.source_id)?))
 }
 
 #[derive(Deserialize)]
@@ -923,6 +954,8 @@ struct IptvChannelsQuery {
     source_id: Option<i64>,
     #[serde(default)]
     favorites_only: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -931,6 +964,7 @@ struct IptvChannelOut {
     source_id: i64,
     name: String,
     group: String,
+    groups: Vec<String>,
     logo: String,
     tvg_id: String,
     favorite: bool,
@@ -944,16 +978,20 @@ async fn iptv_channels(
     access: Access,
     State(app): Shared,
     Query(query): Query<IptvChannelsQuery>,
-) -> Result<Json<Vec<IptvChannelOut>>> {
-    let channels = app.db.iptv_channels(
+) -> Result<Response> {
+    let (channels, total) = app.db.iptv_channels(
         access.viewer,
-        query.group.as_deref(),
-        query.q.as_deref(),
-        query.source_id,
-        query.favorites_only,
+        &IptvChannelFilter {
+            group: query.group.as_deref(),
+            q: query.q.as_deref(),
+            source_id: query.source_id,
+            favorites_only: query.favorites_only,
+            limit: query.limit,
+            offset: query.offset,
+        },
     )?;
     let epg = app.db.iptv_epg_now_next(iptv::now_unix())?;
-    let out = channels
+    let out: Vec<IptvChannelOut> = channels
         .into_iter()
         .map(|ch| {
             let (now, next) = if ch.tvg_id.is_empty() {
@@ -961,11 +999,14 @@ async fn iptv_channels(
             } else {
                 epg.get(&(ch.source_id, ch.tvg_id.clone())).cloned().unwrap_or((None, None))
             };
+            let groups = iptv::parse_groups(&ch.group_name);
+            let group = groups.first().cloned().unwrap_or_default();
             IptvChannelOut {
                 id: ch.id,
                 source_id: ch.source_id,
                 name: ch.name,
-                group: ch.group_name,
+                group,
+                groups,
                 logo: ch.logo,
                 tvg_id: ch.tvg_id,
                 favorite: ch.favorite,
@@ -974,7 +1015,7 @@ async fn iptv_channels(
             }
         })
         .collect();
-    Ok(Json(out))
+    Ok(([("x-total-count", total.to_string())], Json(out)).into_response())
 }
 
 async fn add_iptv_favorite(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result<StatusCode> {
@@ -1932,5 +1973,216 @@ mod tests {
         // Deleting a source returns 204 and cascades.
         assert_eq!(s.call("DELETE", &format!("/api/iptv/sources/{sid}"), o, null.clone()).await.0, StatusCode::NO_CONTENT);
         assert_eq!(s.call("DELETE", &format!("/api/iptv/sources/{sid}"), o, null.clone()).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn iptv_clean_categories_filters_and_paging() {
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (owner_token, _kid_id, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let o = Some(owner_token.as_str());
+        let k = Some(kid_token.as_str());
+        let now = crate::iptv::now_unix();
+
+        // Create three sources: two active with channels, one active empty, one disabled.
+        let (_, src_a) = s
+            .call("POST", "/api/iptv/sources", o, json!({"name": "China (Free-TV)", "url": "https://secret.example.com/china.m3u"}))
+            .await;
+        let sid_a = src_a["id"].as_i64().unwrap();
+        let (_, src_b) = s
+            .call("POST", "/api/iptv/sources", o, json!({"name": "World News", "url": "https://secret.example.com/news.m3u"}))
+            .await;
+        let sid_b = src_b["id"].as_i64().unwrap();
+        let (_, src_empty) = s
+            .call("POST", "/api/iptv/sources", o, json!({"name": "Empty", "url": "https://secret.example.com/empty.m3u"}))
+            .await;
+        let _sid_empty = src_empty["id"].as_i64().unwrap();
+        let (_, src_dis) = s
+            .call("POST", "/api/iptv/sources", o, json!({"name": "Disabled", "url": "https://secret.example.com/dis.m3u"}))
+            .await;
+        let sid_dis = src_dis["id"].as_i64().unwrap();
+        s.app.db.iptv_record_error(sid_a, "transient secret error").unwrap();
+
+        s.app
+            .db
+            .iptv_replace_channels(
+                sid_a,
+                &[
+                    crate::db::IptvChannelInput {
+                        tvg_id: "c1".into(),
+                        name: "CCTV-9".into(),
+                        group_name: "Culture;Documentary".into(),
+                        logo: "".into(),
+                        url: "https://cdn.example.com/c1.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                    crate::db::IptvChannelInput {
+                        tvg_id: "c2".into(),
+                        name: "CCTV-13".into(),
+                        group_name: "Documentary;News".into(),
+                        logo: "".into(),
+                        url: "https://cdn.example.com/c2.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                    crate::db::IptvChannelInput {
+                        tvg_id: "c3".into(),
+                        name: "Travel China".into(),
+                        group_name: "Culture | Lifestyle; Travel | culture".into(),
+                        logo: "".into(),
+                        url: "https://cdn.example.com/c3.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+        s.app
+            .db
+            .iptv_replace_channels(
+                sid_b,
+                &[
+                    crate::db::IptvChannelInput {
+                        tvg_id: "n1".into(),
+                        name: "BBC News".into(),
+                        group_name: "News;Documentary".into(),
+                        logo: "".into(),
+                        url: "https://cdn.example.com/n1.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                    crate::db::IptvChannelInput {
+                        tvg_id: "n2".into(),
+                        name: "Al Jazeera".into(),
+                        group_name: "news".into(),
+                        logo: "".into(),
+                        url: "https://cdn.example.com/n2.m3u8".into(),
+                        user_agent: None,
+                        referrer: None,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+        s.app
+            .db
+            .iptv_replace_channels(
+                sid_dis,
+                &[crate::db::IptvChannelInput {
+                    tvg_id: "d1".into(),
+                    name: "Hidden".into(),
+                    group_name: "Hidden".into(),
+                    logo: "".into(),
+                    url: "https://cdn.example.com/d1.m3u8".into(),
+                    user_agent: None,
+                    referrer: None,
+                }],
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            s.call("PUT", &format!("/api/iptv/sources/{sid_dis}"), o, json!({"enabled": false})).await.0,
+            StatusCode::OK
+        );
+
+        // GET /api/iptv/groups returns clean individual categories sorted by count DESC, name ASC.
+        // Counts: Documentary=3, News=3, Culture=2, Lifestyle=1, Travel=1.
+        let (status, groups) = s.call("GET", "/api/iptv/groups", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            groups,
+            json!([
+                {"name": "Documentary", "count": 3},
+                {"name": "News", "count": 3},
+                {"name": "Culture", "count": 2},
+                {"name": "Lifestyle", "count": 1},
+                {"name": "Travel", "count": 1},
+            ])
+        );
+
+        // GET /api/iptv/groups?source_id= scopes categories to that source.
+        let (status, groups_b) = s.call("GET", &format!("/api/iptv/groups?source_id={sid_b}"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            groups_b,
+            json!([
+                {"name": "News", "count": 2},
+                {"name": "Documentary", "count": 1},
+            ])
+        );
+
+        // GET /api/iptv/filters requires auth, is viewer-accessible, and does not leak URLs or errors.
+        assert_eq!(s.call("GET", "/api/iptv/filters", None, null.clone()).await.0, StatusCode::UNAUTHORIZED);
+        let (status, filters) = s.call("GET", "/api/iptv/filters", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(filters["total_channels"], 5);
+        assert_eq!(
+            filters["sources"],
+            json!([
+                {"id": sid_a, "name": "China (Free-TV)", "channel_count": 3},
+                {"id": sid_b, "name": "World News", "channel_count": 2},
+            ])
+        );
+        assert_eq!(filters["groups"], groups);
+        let filters_str = filters.to_string();
+        assert!(!filters_str.contains("secret.example.com"), "must not leak source URLs");
+        assert!(!filters_str.contains("last_error"), "must not leak source errors");
+        assert!(!filters_str.contains("transient secret error"), "must not leak error messages");
+
+        // GET /api/iptv/filters?source_id= scopes groups and total_channels while keeping sources list.
+        let (status, filters_b) = s.call("GET", &format!("/api/iptv/filters?source_id={sid_b}"), k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(filters_b["total_channels"], 2);
+        assert_eq!(filters_b["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(filters_b["groups"], groups_b);
+
+        // Multi-tag group matching (case-insensitive) + clean primary `group` and `groups` array.
+        let (status, headers, docs) = s.call_full("GET", "/api/iptv/channels?group=documentary", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap(), "3");
+        let doc_arr = docs.as_array().unwrap();
+        assert_eq!(doc_arr.len(), 3);
+        assert_eq!(doc_arr[0]["name"], "CCTV-9");
+        assert_eq!(doc_arr[0]["group"], "Culture");
+        assert_eq!(doc_arr[0]["groups"], json!(["Culture", "Documentary"]));
+        assert_eq!(doc_arr[1]["name"], "CCTV-13");
+        assert_eq!(doc_arr[1]["group"], "Documentary");
+        assert_eq!(doc_arr[1]["groups"], json!(["Documentary", "News"]));
+        assert_eq!(doc_arr[2]["name"], "BBC News");
+        assert_eq!(doc_arr[2]["group"], "News");
+        assert_eq!(doc_arr[2]["groups"], json!(["News", "Documentary"]));
+
+        // Paging with limit/offset + X-Total-Count header.
+        let (status, headers, all) = s.call_full("GET", "/api/iptv/channels", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap(), "5");
+        assert_eq!(all.as_array().unwrap().len(), 5);
+
+        let (status, headers, page1) = s.call_full("GET", "/api/iptv/channels?limit=2&offset=0", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap(), "5");
+        let p1: Vec<&str> = page1.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(p1, vec!["CCTV-9", "CCTV-13"]);
+
+        let (status, headers, page2) = s.call_full("GET", "/api/iptv/channels?limit=2&offset=2", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap(), "5");
+        let p2: Vec<&str> = page2.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(p2, vec!["Travel China", "BBC News"]);
+
+        let (status, headers, page_oob) = s.call_full("GET", "/api/iptv/channels?limit=2&offset=99", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap(), "5");
+        assert!(page_oob.as_array().unwrap().is_empty());
+
+        // Paging composes with group filter.
+        let (status, headers, doc_page) =
+            s.call_full("GET", "/api/iptv/channels?group=Documentary&limit=1&offset=1", k, null.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("x-total-count").unwrap(), "3");
+        assert_eq!(doc_page.as_array().unwrap().len(), 1);
+        assert_eq!(doc_page[0]["name"], "CCTV-13");
     }
 }
