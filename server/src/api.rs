@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -77,7 +77,74 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/iptv/channels/{id}/proxy", get(iptv_proxy))
         .route("/api/iptv/channels/{id}/logo", get(iptv_logo))
         .route("/api/hls/{session}/{file}", get(hls_file))
+        .route("/api/diagnostics/playback", post(playback_diagnostics).layer(DefaultBodyLimit::max(DIAG_MAX_BODY)))
         .with_state(app)
+}
+
+/// Largest diagnostics upload, in bytes, and most events in one.
+const DIAG_MAX_BODY: usize = 64 * 1024;
+const DIAG_MAX_EVENTS: usize = 200;
+
+#[derive(Deserialize)]
+struct ClientEvent {
+    /// Client clock, seconds since the Unix epoch.
+    ts: Option<f64>,
+    item: Option<i64>,
+    /// Playback position in seconds.
+    pos: Option<f64>,
+    event: String,
+    detail: Option<String>,
+}
+
+/// Cuts a client string to `max` chars, drops control characters (no forged log lines)
+/// and blanks anything that looks like a token: `t=`/`token=` values and `Bearer …`.
+fn scrub(s: &str, max: usize) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).take(max).collect();
+    let is_end = |c: char| matches!(c, '&' | ' ' | '"' | '\'' | ',' | ';' | ')' | '#');
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    let mut at_key_start = true; // start of text, or just after `?`, `&` or a space
+    while let Some(c) = rest.chars().next() {
+        let starts = |k: &str| rest.get(..k.len()).is_some_and(|h| h.eq_ignore_ascii_case(k));
+        let key = if at_key_start { ["token=", "t="].into_iter().find(|k| starts(k)) } else { None };
+        if let Some(k) = key {
+            out.push_str(&rest[..k.len()]);
+            out.push_str("<redacted>");
+            rest = &rest[k.len()..];
+            rest = rest.find(is_end).map_or("", |i| &rest[i..]);
+            at_key_start = false;
+        } else if starts("bearer ") {
+            out.push_str(&rest[..7]);
+            out.push_str("<redacted>");
+            rest = &rest[7..];
+            rest = rest.find(is_end).map_or("", |i| &rest[i..]);
+            at_key_start = false;
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            at_key_start = matches!(c, '?' | '&' | ' ');
+        }
+    }
+    out
+}
+
+/// Playback traces from the players, one `dimsum::client` log line per event.
+async fn playback_diagnostics(access: Access, Json(events): Json<Vec<ClientEvent>>) -> Result<StatusCode> {
+    if events.len() > DIAG_MAX_EVENTS {
+        return Err(Error(StatusCode::PAYLOAD_TOO_LARGE, format!("at most {DIAG_MAX_EVENTS} events per request")));
+    }
+    for e in events {
+        tracing::info!(
+            target: "dimsum::client",
+            viewer = access.viewer,
+            item = e.item,
+            ts = e.ts,
+            pos = e.pos,
+            event = %scrub(&e.event, 64),
+            detail = %scrub(e.detail.as_deref().unwrap_or(""), 1024),
+        );
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub struct Error(pub StatusCode, pub String);
@@ -1462,6 +1529,34 @@ mod tests {
         }
         // The owner sees it.
         assert_eq!(s.call("GET", &format!("/api/items/{thriller}"), Some(&owner_token), null.clone()).await.0, StatusCode::OK);
+    }
+
+    #[test]
+    fn scrub_blanks_tokens_and_control_characters() {
+        assert_eq!(scrub("GET /api/items/3/file?t=abc123&x=1 done", 1024), "GET /api/items/3/file?t=<redacted>&x=1 done");
+        assert_eq!(scrub("https://h/f?x=1&token=Secret", 1024), "https://h/f?x=1&token=<redacted>");
+        assert_eq!(scrub("Authorization: Bearer abc.def end", 1024), "Authorization: Bearer <redacted> end");
+        assert_eq!(scrub("t=zzz", 1024), "t=<redacted>");
+        assert_eq!(scrub("next=1 set=2 rate=0", 1024), "next=1 set=2 rate=0", "other keys survive");
+        assert_eq!(scrub("a\nb\r\x1b[0mc", 1024), "ab[0mc");
+        assert_eq!(scrub("héllo wörld", 4), "héll");
+    }
+
+    #[tokio::test]
+    async fn playback_diagnostics_take_events_from_any_viewer() {
+        let s = Server::new();
+        let (_, _, kid_token) = owner_and_viewer(&s, &["Kids"]).await;
+        let k = Some(kid_token.as_str());
+        let one = json!([{"ts": 1.5, "item": 3, "pos": 12.25, "event": "audio_flow_stopped", "detail": "uri=http://h/f?t=SECRET"}]);
+        assert_eq!(s.call("POST", "/api/diagnostics/playback", None, one.clone()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(s.call("POST", "/api/diagnostics/playback", k, one).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(s.call("POST", "/api/diagnostics/playback", k, json!([])).await.0, StatusCode::NO_CONTENT);
+        assert!(s.call("POST", "/api/diagnostics/playback", k, json!({"event": "x"})).await.0.is_client_error(), "not an array");
+
+        let many: Vec<_> = (0..=DIAG_MAX_EVENTS).map(|i| json!({"event": format!("e{i}")})).collect();
+        assert_eq!(s.call("POST", "/api/diagnostics/playback", k, json!(many)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        let fat = json!([{"event": "big", "detail": "x".repeat(DIAG_MAX_BODY)}]);
+        assert_eq!(s.call("POST", "/api/diagnostics/playback", k, fat).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

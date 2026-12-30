@@ -34,6 +34,9 @@ final class AudioPlayer {
     /// The queue in the order it was given, to undo shuffling.
     @ObservationIgnored private var original: [Item] = []
 
+    /// True while the video player owns the shared audio session: music must not change its
+    /// category or mode then (`VideoPlayerView` sets it, and clears it with `releaseSession`).
+    @ObservationIgnored private(set) var sessionLocked = false
     @ObservationIgnored private let player = AVPlayer()
     @ObservationIgnored private var api: API?
     @ObservationIgnored private var timeObserver: Any?
@@ -142,7 +145,7 @@ final class AudioPlayer {
 
     func resume() {
         guard current != nil else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
+        if !sessionLocked { try? AVAudioSession.sharedInstance().setActive(true) }
         player.play()
         isPlaying = true
         updateNowPlaying()
@@ -200,13 +203,27 @@ final class AudioPlayer {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
-    private func load() {
-        guard let api, let item = current else { return }
+    /// The video player takes the audio session; until `releaseSession`, music leaves it alone.
+    func lockSession() { sessionLocked = true }
+
+    /// The video player is done: music takes its own category and mode back.
+    func releaseSession() {
+        sessionLocked = false
+        if current != nil { applySession() }
+    }
+
+    private func applySession() {
+        guard !sessionLocked else { return }
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         #else
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         #endif
+    }
+
+    private func load() {
+        guard let api, let item = current else { return }
+        applySession()
         elapsed = 0
         artwork = nil
         Task { @MainActor in

@@ -562,6 +562,15 @@ struct API {
         try await send("PUT", "/api/items/\(item.id)/progress", ["position": position])
     }
 
+    /// Playback trace for the server's log; see `PlaybackDiagnostics`.
+    func postPlaybackDiagnostics(_ events: [DiagEvent]) async throws {
+        var request = URLRequest(url: url("/api/diagnostics/playback"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(events)
+        _ = try await send(request)
+    }
+
     @discardableResult
     func setWatched(_ item: Item, _ watched: Bool) async throws -> Item {
         try await send("PUT", "/api/items/\(item.id)/progress", ["watched": watched])
