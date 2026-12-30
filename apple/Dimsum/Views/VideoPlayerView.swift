@@ -122,7 +122,7 @@ struct VideoPlayerView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        context.coordinator.activateSession()
         let vc = AVPlayerViewController()
         #if os(tvOS)
         vc.appliesPreferredDisplayCriteriaAutomatically = true
@@ -168,9 +168,22 @@ final class PlaybackSession: NSObject {
     private var endObserver: NSObjectProtocol?
     private var tasks: [Task<Void, Never>] = []
     private var diagnostics: PlaybackDiagnostics?
+    /// What setting up the audio session came to, for the diagnostics trace.
+    private var sessionSetup = "not run"
 
     init(model: AppModel) {
         self.model = model
+    }
+
+    /// Takes the shared audio session for video: category and mode, then active before playback
+    /// starts, and keeps the music player from changing either until `finish`.
+    func activateSession() {
+        model.audio.lockSession()
+        let session = AVAudioSession.sharedInstance()
+        var problems: [String] = []
+        do { try session.setCategory(.playback, mode: .moviePlayback) } catch { problems.append("setCategory: \(error)") }
+        do { try session.setActive(true) } catch { problems.append("setActive: \(error)") }
+        sessionSetup = problems.isEmpty ? "ok" : problems.joined(separator: "; ")
     }
 
     func attach(to vc: AVPlayerViewController, video: ReadyVideo) {
@@ -203,7 +216,7 @@ final class PlaybackSession: NSObject {
             let music = model.audio
             return "queue=\(music.queue.count) current=\(music.current.map { String($0.id) } ?? "none") playing=\(music.isPlaying)"
         }
-        diagnostics.begin()
+        diagnostics.begin(sessionSetup: sessionSetup)
         self.diagnostics = diagnostics
         start(video.request.item, url: video.url, at: video.request.start, audio: video.request.audio, subtitle: video.request.subtitle)
     }
@@ -399,6 +412,7 @@ final class PlaybackSession: NSObject {
         player.pause()
         diagnostics?.end()
         diagnostics = nil
+        model.audio.releaseSession()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         timeObserver = nil

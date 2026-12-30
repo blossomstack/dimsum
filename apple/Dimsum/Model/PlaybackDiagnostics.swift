@@ -54,7 +54,7 @@ final class PlaybackDiagnostics {
     // MARK: Lifecycle
 
     /// Starts watching the player and the audio session. Call once, before the first `bind`.
-    func begin() {
+    func begin(sessionSetup: String) {
         playerObservations = [
             player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
                 let status = p.timeControlStatus, reason = p.reasonForWaitingToPlay, rate = p.rate
@@ -117,6 +117,7 @@ final class PlaybackDiagnostics {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sample() }
         }
+        log("session_setup", sessionSetup)
         log("diag_started", "\(Self.sessionSnapshot()) music[\(musicState())]")
     }
 
