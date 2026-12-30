@@ -759,7 +759,8 @@ mod tests {
         // Throttling stops the run and drops segments behind the player; asking again restarts.
         let first = hls.file(&s, Some(0)).await.unwrap();
         hls.file(&s, Some(last)).await.unwrap();
-        hls.throttle_to(0.0, 0.0).await;
+        // Any run counts as too far ahead, however far it has got.
+        hls.throttle_to(f64::NEG_INFINITY, 0.0).await;
         assert!(s.run.lock().await.is_none());
         assert!(!first.exists(), "segment 0 is pruned");
         assert!(hls.file(&s, Some(0)).await.unwrap().exists());
