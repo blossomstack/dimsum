@@ -70,6 +70,8 @@ pub struct Session {
     plan: HlsPlan,
     video_index: Option<u32>,
     audio_codec: Option<String>,
+    /// Bits per sample of the source audio, when it has a fixed depth (lossless).
+    audio_bits: Option<u32>,
     /// Start of each segment, then the end of the last one.
     bounds: Vec<f64>,
     /// `Keyframes::delay` of a copied video: where a segment's audio starts, before its video.
@@ -160,13 +162,16 @@ impl Hls {
         let dir = self.root.join(format!("{id}.{}", self.made.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir)?;
         let audio_lead = keyframes.and_then(|k| k.delay).filter(|_| matches!(plan.video, Some(VideoMode::Copy { .. }))).unwrap_or(0.0);
-        let audio_codec = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i)).map(|a| a.codec.clone());
+        let source_audio = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i));
+        let audio_codec = source_audio.map(|a| a.codec.clone());
+        let audio_bits = source_audio.and_then(|a| a.bit_depth);
         let session = Arc::new(Session {
             id: id.clone(),
             path: PathBuf::from(&item.path),
             plan,
             video_index: video.map(|v| v.index),
             audio_codec,
+            audio_bits,
             bounds,
             audio_lead,
             video_range,
@@ -662,8 +667,15 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
         Some(AudioMode::Aac) => a.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"].map(String::from)),
         Some(AudioMode::Aac51) => a.extend(["-c:a", "aac", "-b:a", "384k", "-ac", "6"].map(String::from)),
         Some(AudioMode::Eac3) => a.extend(["-c:a", "eac3", "-b:a", "640k", "-ac", "6"].map(String::from)),
-        // Every channel, and 24 bits when the source has them.
-        Some(AudioMode::Flac) => a.extend(["-c:a", "flac", "-compression_level", "5"].map(String::from)),
+        // Every channel, at the source's depth: 16 bits, or 24 for deeper and for decoded DTS
+        // (float). Never 32: Apple TV can't decode 32-bit FLAC.
+        Some(AudioMode::Flac) => {
+            a.extend(["-c:a", "flac", "-compression_level", "5"].map(String::from));
+            match s.audio_bits {
+                Some(b) if b <= 16 => a.extend(["-sample_fmt:a", "s16"].map(String::from)),
+                _ => a.extend(["-sample_fmt:a", "s32", "-bits_per_raw_sample:a", "24"].map(String::from)),
+            }
+        }
         None => {}
     }
     if trim_audio {
@@ -973,7 +985,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = surround_fixture(dir.path(), "dts.mkv", "5.1", &["-c:a", "dca"]);
         let p = play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Flac).await;
-        assert_eq!((p.codec.as_str(), p.channels), ("flac", 6));
+        assert_eq!((p.codec.as_str(), p.channels, p.bits), ("flac", 6, 24), "decoded DTS is float: 24-bit, not 32");
         let p = play_through(dir.path(), &src, Some("eac3"), AudioMode::Eac3).await;
         assert_eq!((p.codec.as_str(), p.channels), ("eac3", 6));
         // Devices that say nothing keep getting 5.1 AAC.
