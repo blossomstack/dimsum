@@ -10,7 +10,7 @@ port=${2:-18096}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cache=${DIMSUM_CACHE:-$HOME/Library/Caches/dimsum}
 # Bump the version whenever the media below changes, so every checkout makes the new set.
-media=$cache/media-v3
+media=$cache/media-v4
 base=http://localhost:$port
 
 # lock <dir>: waits for a mkdir lock, taking over one whose holder has died.
@@ -45,6 +45,11 @@ if [ ! -f "$media/.videos" ]; then
     video 240 "$media/Movies/Paper Boats (2021).mp4" paper-boats
     printf '1\n00:00:01,000 --> 00:00:08,000\nHello from the subtitles.\n' > "$media/Movies/Paper Boats (2021).en.srt"
     video 180 "$media/Movies/The Long Tide (2019).mkv" long-tide
+    # Surround no Apple device decodes (#Dimsum/41): English DTS 5.1, French TrueHD 5.1.
+    tide="$media/Movies/The Long Tide (2019).mkv"
+    ffmpeg -v error -i "$tide" -map 0:v -map 0:a -map 0:a -c:v copy \
+        -filter:a "pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0" -c:a:0 dca -c:a:1 truehd -strict -2 \
+        -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -y "$media/tide.mkv" && mv "$media/tide.mkv" "$tide"
     sips -s format jpeg "$art/long-tide-poster.png" --out "$media/Movies/The Long Tide (2019)-poster.jpg" > /dev/null
     video 120 "$media/Movies/Northbound (2022).mp4" northbound
     sips -s format jpeg "$art/northbound-poster.png" --out "$media/Movies/Northbound (2022)-poster.jpg" > /dev/null

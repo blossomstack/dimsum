@@ -6,6 +6,7 @@ struct ItemDetailView: View {
     @Environment(AppModel.self) private var model
     @State var item: Item
     @State private var audioTracks: [AudioTrack] = []
+    @State private var resolution: String?
     @State private var subtitles: [Subtitle] = []
     @State private var audio: Int?
     @State private var subtitle: Subtitle?
@@ -67,17 +68,20 @@ struct ItemDetailView: View {
         return item.library
     }
 
+    /// `2021 · 2h 4m · 4K · DTS-HD MA 7.1`: the sound is the chosen track's, as it is in the file.
     private var facts: [String] {
-        [item.kind == "episode" ? nil : item.year.map(String.init), Item.length(item.duration), item.watched ? "Watched" : nil]
+        [item.kind == "episode" ? nil : item.year.map(String.init), Item.length(item.duration), resolution,
+         selectedAudio?.formatName, item.watched ? "Watched" : nil]
             .compactMap { $0 }
     }
 
-    /// What the file has, as badges: surround sound, subtitles.
+    private var selectedAudio: AudioTrack? {
+        audioTracks.first { $0.index == audio } ?? audioTracks.first
+    }
+
+    /// What the file has, as badges: subtitles.
     private var badges: [String] {
-        var b: [String] = []
-        if let most = audioTracks.map(\.channels).max(), most >= 6 { b.append(most >= 8 ? "7.1" : "5.1") }
-        if !subtitles.isEmpty { b.append("CC") }
-        return b
+        subtitles.isEmpty ? [] : ["CC"]
     }
 
     @ViewBuilder private var actions: some View {
@@ -176,6 +180,7 @@ struct ItemDetailView: View {
         if let (_, media) = try? await api.detail(item.id) {
             audioTracks = media.audio
             audio = media.audio.first?.index
+            resolution = media.video?.resolution
         }
         subtitles = (try? await api.subtitles(item)) ?? []
         if let lang = model.subtitleLanguage {

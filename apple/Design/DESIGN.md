@@ -48,9 +48,9 @@ Issue #Dimsum/23. This spec builds on [RESEARCH.md](RESEARCH.md). The design sys
 - Bottom-left:
   - eyebrow (folder, or `Show · S1 E2`);
   - title;
-  - `2021 · 4 min` and badges (`CC`, `5.1`/`7.1`);
+  - `2021 · 2h 4m · 4K · DTS-HD MA 7.1` (year, length, resolution, the chosen audio track's source format) and a `CC` badge;
   - progress and time left;
-  - buttons: **Resume**, **From Start**, then round icon buttons for **Audio** (menu, when there is more than one track), **Subtitles** (menu), and **Mark as Watched**.
+  - buttons: **Resume**, **From Start**, then round icon buttons for **Audio** (menu, when there is more than one track; rows read `English · TrueHD 7.1 Atmos`), **Subtitles** (menu), and **Mark as Watched**.
 - When the folder has a poster, the 2:3 poster sits at bottom-right.
 - Below the fold: **More Episodes** (for episodes), then the **Information** card (length, year, folder, audio tracks, subtitles).
 

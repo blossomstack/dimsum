@@ -515,15 +515,7 @@ final class PlaybackSession: NSObject {
         var parts: [String] = []
         if let year = item.year { parts.append(String(year)) }
         if item.duration > 0 { parts.append(Item.length(item.duration)) }
-        if let maxCh = audio.map(\.channels).max() {
-            switch maxCh {
-            case 8...: parts.append("7.1")
-            case 6...: parts.append("5.1")
-            case 2: parts.append("Stereo")
-            case 1: parts.append("Mono")
-            default: break
-            }
-        }
+        if let track = audio.first(where: { $0.index == activeAudio }) ?? audio.first { parts.append(track.formatName) }
         if !subtitles.isEmpty { parts.append("CC") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

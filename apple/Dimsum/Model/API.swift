@@ -158,11 +158,19 @@ struct AudioTrack: Decodable, Hashable, Identifiable {
     let codec: String
     let channels: Int
     let language: String?
+    /// The source format as people know it: "DTS-HD MA 7.1", "TrueHD 7.1 Atmos" (newer servers).
+    var format: String?
     var id: Int { index }
+}
+
+struct VideoTrack: Decodable, Hashable {
+    let width: Int
+    let height: Int
 }
 
 struct Media: Decodable {
     let audio: [AudioTrack]
+    var video: VideoTrack?
 }
 
 private struct WithMedia: Decodable {
@@ -531,11 +539,20 @@ struct API {
         return url(info.url) // already carries the token
     }
 
+    /// Audio this device takes beyond AAC, for DTS and TrueHD, which no Apple device decodes
+    /// (#Dimsum/41). Apple TV: lossless FLAC with every channel, which it sends to the receiver as
+    /// multichannel PCM. iPhone and iPad: Dolby Digital Plus 5.1, which AirPods render spatially.
+    #if os(tvOS)
+    static let audioCaps = "flac,eac3"
+    #else
+    static let audioCaps = "eac3"
+    #endif
+
     /// Where to load a video from. Always HLS: Apple TV audio over AirPlay (buffered mode) runs dry
     /// with a progressive file after seeks and never recovers (#Dimsum/40). The server copies what it
     /// can and re-encodes only what HLS can't carry. `audio`: ffprobe index of the audio track.
     func playVideo(_ item: Item, audio: Int? = nil) async throws -> URL {
-        let query = ["mode=hls"] + (audio.map { ["audio=\($0)"] } ?? [])
+        let query = ["mode=hls", "audio_caps=\(Self.audioCaps)"] + (audio.map { ["audio=\($0)"] } ?? [])
         // The first play of a file the server hasn't indexed yet reads all of it to find the keyframes.
         let data = try await sendWithResponse(URLRequest(url: url("/api/items/\(item.id)/play?" + query.joined(separator: "&"))), timeout: 300).0
         let info = try JSONDecoder().decode(PlayInfo.self, from: data)
@@ -793,7 +810,14 @@ private func languageName(_ code: String?) -> String? {
 }
 
 extension AudioTrack {
+    /// "English · DTS-HD MA 7.1".
     var label: String {
+        [languageName(language) ?? "Audio \(index)", formatName].joined(separator: " · ")
+    }
+
+    /// "DTS-HD MA 7.1"; older servers send no format, so "DTS 7.1" from the codec.
+    var formatName: String {
+        if let format, !format.isEmpty { return format }
         let layout = switch channels {
         case 1: "Mono"
         case 2: "Stereo"
@@ -801,7 +825,19 @@ extension AudioTrack {
         case 8: "7.1"
         default: "\(channels) ch"
         }
-        return [languageName(language) ?? "Audio \(index)", layout, codec.uppercased()].joined(separator: " · ")
+        return "\(codec.uppercased()) \(layout)"
+    }
+}
+
+extension VideoTrack {
+    /// "4K", "1080p", "720p", "SD", by the frame's larger side so scope films still count.
+    var resolution: String {
+        switch (width, height) {
+        case let (w, h) where w >= 3200 || h >= 1800: "4K"
+        case let (w, h) where w >= 1700 || h >= 1000: "1080p"
+        case let (w, h) where w >= 1200 || h >= 700: "720p"
+        default: "SD"
+        }
     }
 }
 
