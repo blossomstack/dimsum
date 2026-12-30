@@ -43,8 +43,11 @@ pub enum VideoMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AudioMode {
     Copy,
+    /// Stereo AAC.
     Aac,
-    Eac3,
+    /// 5.1 AAC, for surround that can't be copied (DTS, TrueHD, multichannel FLAC/PCM).
+    /// Not E-AC-3: ffmpeg can't write an fMP4 init segment for audio it is encoding to (E-)AC-3.
+    Aac51,
 }
 
 impl HlsPlan {
@@ -116,7 +119,7 @@ pub fn plan(info: &MediaInfo, req: &Request) -> Plan {
         let mode = if HLS_AUDIO.contains(&a.codec.as_str()) {
             AudioMode::Copy
         } else if a.channels > 2 {
-            AudioMode::Eac3
+            AudioMode::Aac51
         } else {
             AudioMode::Aac
         };
@@ -172,9 +175,9 @@ mod tests {
     }
 
     #[test]
-    fn mkv_truehd_copies_video_and_converts_audio_to_eac3() {
+    fn mkv_truehd_copies_video_and_converts_audio_to_aac51() {
         let p = plan(&video("matroska,webm", "hevc", "", "truehd"), &Request::default());
-        assert_eq!(p, Plan::Hls(HlsPlan { video: Some(VideoMode::Copy { tag: Some("hvc1") }), audio: Some((1, AudioMode::Eac3)) }));
+        assert_eq!(p, Plan::Hls(HlsPlan { video: Some(VideoMode::Copy { tag: Some("hvc1") }), audio: Some((1, AudioMode::Aac51)) }));
     }
 
     #[test]
@@ -188,6 +191,28 @@ mod tests {
         assert_eq!(plan(&flac, &req), Plan::Direct);
         let other = Request { mode: Some("x".into()), ..Default::default() };
         assert_eq!(plan(&video("mov,mp4,m4a", "hevc", "hvc1", "eac3"), &other), Plan::Direct);
+    }
+
+    /// What every video gets now that the app always asks for HLS: copy what fMP4 HLS carries,
+    /// encode only the rest.
+    #[test]
+    fn mode_hls_copies_what_it_can() {
+        let req = Request { mode: Some("hls".into()), ..Default::default() };
+        let hls = |container: &str, codec: &str, tag: &str, audio: &str, channels: u32| {
+            let mut info = video(container, codec, tag, audio);
+            info.audio[0].channels = channels;
+            let Plan::Hls(p) = plan(&info, &req) else { panic!("expected HLS") };
+            (p.video.unwrap(), p.audio.unwrap().1)
+        };
+        let hvc1 = VideoMode::Copy { tag: Some("hvc1") };
+        assert_eq!(hls("mov,mp4,m4a", "h264", "avc1", "aac", 2), (VideoMode::Copy { tag: None }, AudioMode::Copy));
+        assert_eq!(hls("matroska,webm", "hevc", "", "ac3", 6), (hvc1.clone(), AudioMode::Copy));
+        assert_eq!(hls("matroska,webm", "hevc", "", "eac3", 6), (hvc1.clone(), AudioMode::Copy));
+        assert_eq!(hls("matroska,webm", "hevc", "", "dts", 6), (hvc1.clone(), AudioMode::Aac51));
+        assert_eq!(hls("matroska,webm", "hevc", "", "truehd", 8), (hvc1.clone(), AudioMode::Aac51));
+        assert_eq!(hls("matroska,webm", "hevc", "", "flac", 2), (hvc1.clone(), AudioMode::Aac));
+        assert_eq!(hls("mov,mp4,m4a", "h264", "avc1", "mp3", 2), (VideoMode::Copy { tag: None }, AudioMode::Aac));
+        assert!(matches!(hls("avi", "mpeg4", "XVID", "mp3", 2).0, VideoMode::Encode { .. }));
     }
 
     #[test]

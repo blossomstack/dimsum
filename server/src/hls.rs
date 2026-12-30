@@ -127,7 +127,7 @@ impl Hls {
         let audio_bps = match plan.audio {
             Some((i, AudioMode::Copy)) => info.audio.iter().find(|a| a.index == i).and_then(|a| a.bit_rate).unwrap_or(640_000),
             Some((_, AudioMode::Aac)) => 192_000,
-            Some((_, AudioMode::Eac3)) => 640_000,
+            Some((_, AudioMode::Aac51)) => 384_000,
             None => 0,
         };
         // BANDWIDTH is the peak segment bitrate; players flag segments above it.
@@ -611,8 +611,7 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
             }
         }
         Some(AudioMode::Aac) => a.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"].map(String::from)),
-        // E-AC-3 tops out at 5.1.
-        Some(AudioMode::Eac3) => a.extend(["-c:a", "eac3", "-b:a", "640k", "-ac", "6"].map(String::from)),
+        Some(AudioMode::Aac51) => a.extend(["-c:a", "aac", "-b:a", "384k", "-ac", "6"].map(String::from)),
         None => {}
     }
     let hls_time = if encoding { GOP.to_string() } else { "0.001".into() };
@@ -765,6 +764,43 @@ mod tests {
         assert!(!first.exists(), "segment 0 is pruned");
         assert!(hls.file(&s, Some(0)).await.unwrap().exists());
         hls.file(&s, Some(1)).await.unwrap();
+    }
+
+    /// HEVC in Matroska with DTS 5.1: the video is copied (tagged hvc1), the audio becomes 5.1 AAC.
+    #[tokio::test]
+    async fn copies_mkv_hevc_and_encodes_dts() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=12", "-f", "lavfi", "-i", "sine=d=12",
+                   "-filter_complex", "[1:a]pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0[a]", "-map", "0:v", "-map", "[a]",
+                   "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "keyint=48:log-level=error",
+                   "-c:a", "dca", "-strict", "-2"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let info = crate::probe::probe("ffprobe", &src).await.unwrap();
+        let keyframes = crate::probe::keyframes("ffprobe", &src).await.unwrap();
+        let item = Item { id: 2, path: src.to_string_lossy().into(), duration: info.duration, info: info.clone(), ..Default::default() };
+        let req = crate::playback::Request { mode: Some("hls".into()), ..Default::default() };
+        let crate::playback::Plan::Hls(plan) = crate::playback::plan(&info, &req) else { panic!("expected HLS") };
+        assert_eq!(plan.video, Some(VideoMode::Copy { tag: Some("hvc1") }));
+        assert_eq!(plan.audio.map(|(_, m)| m), Some(AudioMode::Aac51));
+
+        let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
+        let s = hls.session(&item, plan, Some(&keyframes)).unwrap();
+        let seg = hls.file(&s, Some(1)).await.unwrap();
+        let init = hls.file(&s, None).await.unwrap();
+        let joined = dir.path().join("joined.mp4");
+        std::fs::write(&joined, [std::fs::read(init).unwrap(), std::fs::read(seg).unwrap()].concat()).unwrap();
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_name,codec_tag_string", "-of", "csv=p=0"])
+            .arg(&joined)
+            .output()
+            .unwrap();
+        let streams = String::from_utf8_lossy(&out.stdout);
+        assert!(streams.contains("hevc,hvc1") && streams.contains("aac"), "{streams}");
     }
 
     #[test]
