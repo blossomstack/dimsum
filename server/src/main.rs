@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
         config.iptv_proxy.as_deref(),
         config.data_dir.join("cache").join("iptv-logos"),
     )?);
-    let app = Arc::new(api::App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
+    let app = Arc::new(api::App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), keyframe_index: Default::default(), throttle: Default::default() });
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.
     const CATALOG: i64 = 3;

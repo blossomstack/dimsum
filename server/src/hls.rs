@@ -43,6 +43,8 @@ pub struct Hls {
     ffmpeg: String,
     encoder: Encoder,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Sessions made so far, to name their folders.
+    made: AtomicUsize,
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
 }
 
@@ -97,17 +99,20 @@ impl Hls {
             std::fs::remove_dir_all(&root).with_context(|| format!("clearing {}", root.display()))?;
         }
         std::fs::create_dir_all(&root)?;
-        Ok(Self { root, ffmpeg, encoder, sessions: Mutex::default(), live: Mutex::default() })
+        Ok(Self { root, ffmpeg, encoder, sessions: Mutex::default(), made: AtomicUsize::new(0), live: Mutex::default() })
     }
 
     pub fn encoder(&self) -> &Encoder {
         &self.encoder
     }
 
-    /// The session for this item and output, creating it on first use.
+    /// The session for this item, output and `device`, creating it on first use.
     /// `keyframes` is only consulted for a stream-copied video.
-    pub fn session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>) -> Result<Arc<Session>> {
-        let id = format!("{}-{}", item.id, plan.key());
+    ///
+    /// A session follows one player, so each device gets its own: two people watching
+    /// the same film at different points would otherwise keep restarting each other's ffmpeg.
+    pub fn session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>, device: &str) -> Result<Arc<Session>> {
+        let id = session_id(item.id, &plan, device);
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(s) = sessions.get(&id) {
             return Ok(s.clone());
@@ -119,9 +124,11 @@ impl Hls {
             _ => fixed_bounds(info.duration, GOP as f64),
         };
         let video = info.video.as_ref();
-        let video_range = match (&plan.video, video.map(|v| v.color_transfer.as_str())) {
-            (Some(VideoMode::Copy { .. }), Some("smpte2084")) => "PQ",
-            (Some(VideoMode::Copy { .. }), Some("arib-std-b67")) => "HLG",
+        let video_range = match (&plan.video, video.map(|v| (v.color_transfer.as_str(), v.dv_profile))) {
+            (Some(VideoMode::Copy { .. }), Some(("smpte2084", _))) => "PQ",
+            (Some(VideoMode::Copy { .. }), Some(("arib-std-b67", _))) => "HLG",
+            // Profile 5 is PQ but its VUI says nothing (IPTPQc2), so ffprobe reports no transfer.
+            (Some(VideoMode::Copy { tag: Some("dvh1") }), Some((_, Some(5)))) => "PQ",
             _ => "SDR",
         };
         let audio_bps = match plan.audio {
@@ -143,7 +150,8 @@ impl Hls {
                 (average * 2, average)
             }
         };
-        let dir = self.root.join(&id);
+        // Its own folder even if a reaped session of the same id is still being deleted.
+        let dir = self.root.join(format!("{id}.{}", self.made.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir)?;
         let audio_codec = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i)).map(|a| a.codec.clone());
         let session = Arc::new(Session {
@@ -194,18 +202,21 @@ impl Hls {
                     }
                 }
             }
-            for path in s.prune(wanted, behind) {
-                let _ = tokio::fs::remove_file(path).await;
-            }
+            s.prune(wanted, behind);
         }
     }
 
-    /// Stop and delete sessions nobody has asked for in a while.
+    /// Stop and delete sessions nobody has asked for in a while. A player that comes back
+    /// later gets its session made again (`api::reopen_session`).
     pub async fn reap(&self) {
+        self.reap_idle(IDLE).await;
+    }
+
+    pub(crate) async fn reap_idle(&self, after: Duration) {
         let idle: Vec<Arc<Session>> = {
             let mut sessions = self.sessions.lock().unwrap();
             let ids: Vec<String> = sessions.iter()
-                .filter(|(_, s)| s.last_used.lock().unwrap().elapsed() > IDLE)
+                .filter(|(_, s)| s.last_used.lock().unwrap().elapsed() >= after)
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.iter().filter_map(|id| sessions.remove(id)).collect()
@@ -462,14 +473,19 @@ impl Session {
         let Ok(text) = std::fs::read_to_string(run_dir.join("ffmpeg.m3u8")) else { return };
         let mut done = self.done.lock().unwrap();
         for name in text.lines().filter(|l| l.ends_with(".m4s")) {
-            if let Ok(n) = name.trim_end_matches(".m4s").parse::<usize>()
-                && !done.contains_key(&n)
-            {
+            let Ok(n) = name.trim_end_matches(".m4s").parse::<usize>() else { continue };
+            let path = run_dir.join(name);
+            match done.get(&n) {
                 // Not if `prune` already deleted it.
-                let path = run_dir.join(name);
-                if path.exists() {
+                None if path.exists() => {
                     done.insert(n, path);
                 }
+                // A run that went over segments another run had made: nothing will ask
+                // for its copy, and `prune` only deletes what is recorded.
+                Some(have) if *have != path && path.exists() => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                _ => {}
             }
         }
         if !done.is_empty() {
@@ -487,13 +503,15 @@ impl Session {
         self.bounds[next.min(self.segments())] - self.bounds[wanted]
     }
 
-    /// Forgets finished segments that end more than `behind` seconds before segment `wanted`;
-    /// returns their files to delete.
-    fn prune(&self, wanted: usize, behind: f64) -> Vec<PathBuf> {
+    /// Forgets and deletes finished segments that end more than `behind` seconds before segment
+    /// `wanted`. Deleted while `done` is locked, so `refresh` can't record one again in between.
+    fn prune(&self, wanted: usize, behind: f64) {
         let floor = self.bounds[wanted] - behind;
         let mut done = self.done.lock().unwrap();
         let old: Vec<usize> = done.keys().copied().take_while(|&k| self.bounds[k + 1] < floor).collect();
-        old.iter().filter_map(|k| done.remove(k)).collect()
+        for path in old.iter().filter_map(|k| done.remove(k)) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// True when segment `n` is behind this run's start or too far ahead of its progress.
@@ -533,6 +551,12 @@ impl Session {
         out.push_str("#EXT-X-ENDLIST\n");
         out
     }
+}
+
+/// `device` tells apart players of the same output (see `Hls::session`). The id starts with
+/// the item id, which the API checks access against.
+pub fn session_id(item: i64, plan: &HlsPlan, device: &str) -> String {
+    format!("{item}-{}-{device}", plan.key())
 }
 
 /// Copy mode: ffmpeg is told to cut at every keyframe (`-hls_time` ~0), so the
@@ -750,7 +774,7 @@ mod tests {
         assert_eq!(plan.audio.map(|(_, m)| m), Some(AudioMode::Copy));
 
         let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
-        let s = hls.session(&item, plan, Some(&keyframes)).unwrap();
+        let s = hls.session(&item, plan, Some(&keyframes), "d").unwrap();
         assert!(s.master_playlist("").contains("AVERAGE-BANDWIDTH="));
         let last = s.segments() - 2;
         hls.file(&s, Some(last)).await.unwrap();
@@ -765,6 +789,43 @@ mod tests {
         assert!(!first.exists(), "segment 0 is pruned");
         assert!(hls.file(&s, Some(0)).await.unwrap().exists());
         hls.file(&s, Some(1)).await.unwrap();
+    }
+
+    /// A run that goes over segments another run made: its copies are deleted, not leaked,
+    /// and a pruned segment isn't recorded again.
+    #[test]
+    fn overlapping_runs_and_pruning_leave_one_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
+        let info = crate::probe::MediaInfo { duration: 60.0, ..Default::default() };
+        let item = Item { id: 3, path: "/x.avi".into(), info, ..Default::default() };
+        let plan = HlsPlan { video: Some(VideoMode::Encode { height: 480, bitrate: 1_000_000 }), audio: None };
+        let s = hls.session(&item, plan.clone(), None, "d").unwrap();
+        assert_ne!(s.id, hls.session(&item, plan, None, "e").unwrap().id, "a session per device");
+        let run = |name: &str, segments: std::ops::Range<usize>| {
+            let run = s.dir.join(name);
+            std::fs::create_dir_all(&run).unwrap();
+            let mut list = String::new();
+            for n in segments {
+                std::fs::write(run.join(format!("{n}.m4s")), b"x").unwrap();
+                list.push_str(&format!("#EXTINF:6,\n{n}.m4s\n"));
+            }
+            std::fs::write(run.join("ffmpeg.m3u8"), list).unwrap();
+            run
+        };
+        let a = run("run0", 0..4);
+        s.refresh(&a);
+        let b = run("run1", 2..6);
+        s.refresh(&b);
+        assert!(s.done.lock().unwrap().get(&2) == Some(&a.join("2.m4s")));
+        assert!(!b.join("2.m4s").exists() && !b.join("3.m4s").exists(), "run1's copies of 2 and 3 are deleted");
+        assert!(s.done.lock().unwrap().get(&4) == Some(&b.join("4.m4s")));
+
+        // The player is at segment 5 (30 s): with 10 s kept behind, 0..=2 go.
+        s.prune(5, 10.0);
+        assert!(!a.join("0.m4s").exists() && !a.join("2.m4s").exists() && a.join("3.m4s").exists());
+        s.refresh(&a);
+        assert_eq!(s.done.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![3, 4, 5]);
     }
 
     /// HEVC in Matroska with DTS 5.1: the video is copied (tagged hvc1), the audio becomes 5.1 AAC.
@@ -790,7 +851,7 @@ mod tests {
         assert_eq!(plan.audio.map(|(_, m)| m), Some(AudioMode::Aac51));
 
         let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
-        let s = hls.session(&item, plan, Some(&keyframes)).unwrap();
+        let s = hls.session(&item, plan, Some(&keyframes), "d").unwrap();
         let seg = hls.file(&s, Some(1)).await.unwrap();
         let init = hls.file(&s, None).await.unwrap();
         let joined = dir.path().join("joined.mp4");

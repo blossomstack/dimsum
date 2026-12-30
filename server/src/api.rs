@@ -33,6 +33,9 @@ pub struct App {
     pub iptv: Arc<Iptv>,
     pub thumbs: art::Thumbs,
     pub scanning: tokio::sync::Mutex<()>,
+    /// Held while keyframes are read in the background; the items that failed, so a broken
+    /// file isn't read whole again after every scan.
+    pub keyframe_index: tokio::sync::Mutex<std::collections::HashSet<i64>>,
     pub throttle: Throttle,
 }
 
@@ -367,8 +370,8 @@ async fn delete_viewer(_: Owner, State(app): Shared, Path(id): Path<i64>) -> Res
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn rescan(app: &App, log_unchanged: bool) {
-    let _guard = app.scanning.lock().await;
+pub async fn rescan(app: &Arc<App>, log_unchanged: bool) {
+    let guard = app.scanning.lock().await;
     for lib in &app.config.libraries {
         match crate::scan::scan(&app.db, &app.config.ffmpeg.ffprobe, lib).await {
             Ok(s) => {
@@ -383,12 +386,17 @@ pub async fn rescan(app: &App, log_unchanged: bool) {
         }
     }
     enqueue_missing_covers(app);
-    index_keyframes(app).await;
+    drop(guard);
+    // Hours for a new library: not under the scan lock, nor in the way of the next scan.
+    let app = app.clone();
+    tokio::spawn(async move { index_keyframes(&app).await });
 }
 
 /// Reads keyframes ahead of time for videos HLS will stream-copy: it means reading the whole
 /// file, which a first play shouldn't wait for. Runs after each scan; only new files take time.
 async fn index_keyframes(app: &App) {
+    // One at a time; the one running picks up what a later scan adds, or the next scan does.
+    let Ok(mut failed) = app.keyframe_index.try_lock() else { return };
     let missing = match app.db.ids_without_keyframes() {
         Ok(ids) => ids,
         Err(e) => return tracing::warn!("listing items without keyframes failed: {e:#}"),
@@ -400,14 +408,20 @@ async fn index_keyframes(app: &App) {
     let (mut read, started) = (0, std::time::Instant::now());
     for lib in &app.config.libraries {
         let Ok(items) = app.db.items(0, &lib.name) else { continue };
-        for it in items.iter().filter(|it| missing.contains(&it.id)) {
+        for it in &items {
+            if !missing.contains(&it.id) || failed.contains(&it.id) {
+                continue;
+            }
             let Plan::Hls(plan) = playback::plan(&it.info, &hls) else { continue };
             if !matches!(plan.video, Some(VideoMode::Copy { .. })) {
                 continue;
             }
             match keyframes(app, it).await {
                 Ok(_) => read += 1,
-                Err(Error(_, e)) => tracing::warn!(id = it.id, "reading keyframes failed: {e}"),
+                Err(Error(_, e)) => {
+                    tracing::warn!(id = it.id, "reading keyframes failed: {e}");
+                    failed.insert(it.id);
+                }
             }
         }
     }
@@ -683,23 +697,56 @@ async fn play(access: Access, State(app): Shared, Path(id): Path<i64>, Query(req
                 Some(VideoMode::Copy { .. }) => Some(keyframes(&app, &it).await?),
                 _ => None,
             };
-            let session = app.hls.session(&it, plan, keyframes.as_ref())?;
+            let session = app.hls.session(&it, plan, keyframes.as_ref(), &device(&access))?;
             json!({ "mode": "hls", "url": format!("/api/hls/{}/master.m3u8{q}", session.id) })
         }
     };
     Ok(Json(out))
 }
 
+/// Tells one signed-in device's HLS sessions from another's, without putting its token in the id.
+fn device(access: &Access) -> String {
+    auth::token_hash(&access.token)[..12].to_string()
+}
+
+/// The HLS session `id` names, made again if it was closed while the player paused for a
+/// while, or lost when the server restarted. Only what `play` hands this device can be made.
+async fn reopen_session(app: &App, access: &Access, it: &Item, id: &str) -> Result<Arc<hls::Session>> {
+    let device = device(access);
+    let tracks = std::iter::once(None).chain(it.info.audio.iter().map(|a| Some(a.index)));
+    for audio in tracks {
+        let req = playback::Request { mode: Some("hls".into()), audio, ..Default::default() };
+        let Plan::Hls(plan) = playback::plan(&it.info, &req) else { continue };
+        if hls::session_id(it.id, &plan, &device) != id {
+            continue;
+        }
+        let keyframes = match plan.video {
+            Some(VideoMode::Copy { .. }) => Some(keyframes(app, it).await?),
+            _ => None,
+        };
+        tracing::info!(session = %id, "reopening session");
+        return Ok(app.hls.session(it, plan, keyframes.as_ref(), &device)?);
+    }
+    Err(not_found("session"))
+}
+
 async fn keyframes(app: &App, it: &Item) -> Result<probe::Keyframes> {
     if let Some(k) = app.db.keyframes(it.id)? {
         return Ok(k);
     }
-    let started = std::time::Instant::now();
-    let mut k = probe::keyframes(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path)).await?;
-    k.times.iter_mut().for_each(|t| *t -= it.info.start_time);
-    tracing::info!(id = it.id, count = k.times.len(), secs = started.elapsed().as_secs_f32(), "read keyframes");
-    app.db.set_keyframes(it.id, &k)?;
-    Ok(k)
+    // Reading a big file can outlast the client's request: finish and keep it anyway,
+    // so asking again plays.
+    let (ffprobe, id, path, start) = (app.config.ffmpeg.ffprobe.clone(), it.id, it.path.clone(), it.info.start_time);
+    let db = app.db.clone();
+    let task = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut k = probe::keyframes(&ffprobe, std::path::Path::new(&path)).await?;
+        k.times.iter_mut().for_each(|t| *t -= start);
+        tracing::info!(id, count = k.times.len(), secs = started.elapsed().as_secs_f32(), "read keyframes");
+        db.set_keyframes(id, &k)?;
+        anyhow::Ok(k)
+    });
+    Ok(task.await.map_err(anyhow::Error::from)??)
 }
 
 #[derive(Deserialize)]
@@ -888,8 +935,11 @@ async fn hls_file(access: Access, State(app): Shared, Path((session, name)): Pat
 
     // Session ids start with the item id; sessions are shared, so check this viewer's access.
     let item_id: i64 = session.split('-').next().and_then(|n| n.parse().ok()).ok_or_else(|| not_found("session"))?;
-    load(&app, &access, item_id)?;
-    let s = app.hls.get(&session).ok_or_else(|| not_found("session"))?;
+    let it = load(&app, &access, item_id)?;
+    let s = match app.hls.get(&session) {
+        Some(s) => s,
+        None => reopen_session(&app, &access, &it, &session).await?,
+    };
     let playlist = |body: String| ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], body).into_response();
     let q = access.query();
     match name.as_str() {
@@ -1387,7 +1437,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
+            let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), keyframe_index: Default::default(), throttle: Default::default() });
             Server { app, _dir: dir }
         }
 
@@ -1509,6 +1559,63 @@ mod tests {
         let id = v["id"].as_i64().unwrap();
         let (_, signed) = s.call("POST", "/api/login", None, json!({"viewer": id})).await;
         (owner_token, id, signed["token"].as_str().unwrap().to_string())
+    }
+
+    /// Each device gets its own HLS session, and one closed while the player was paused (or
+    /// lost to a restart) is made again when the player comes back; only by that device.
+    #[tokio::test]
+    async fn hls_sessions_are_per_device_and_reopen() {
+        use crate::probe::{AudioStream, MediaInfo, VideoStream};
+        let s = Server::new();
+        let null = serde_json::Value::Null;
+        let (_, kid_id, tv) = owner_and_viewer(&s, &["Kids"]).await;
+        let (_, phone) = s.call("POST", "/api/login", None, json!({"viewer": kid_id})).await;
+        let phone = phone["token"].as_str().unwrap().to_string();
+        let cartoon = s.id("Cartoon");
+        let mut it = s.app.db.item(0, cartoon).unwrap().unwrap();
+        it.info = MediaInfo {
+            container: "avi".into(),
+            duration: 60.0,
+            video: Some(VideoStream {
+                index: 0, codec: "mpeg4".into(), tag: "XVID".into(), width: 640, height: 480,
+                pix_fmt: "yuv420p".into(), color_transfer: String::new(), dv_profile: None,
+            }),
+            audio: vec![
+                AudioStream { index: 1, codec: "mp3".into(), channels: 2, ..Default::default() },
+                AudioStream { index: 2, codec: "dts".into(), channels: 6, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        s.app.db.upsert(&it).unwrap();
+
+        let play = |token: String, audio: &'static str| {
+            let s = &s;
+            let null = null.clone();
+            async move {
+                let (status, out) = s.call("GET", &format!("/api/items/{cartoon}/play?mode=hls{audio}"), Some(&token), null).await;
+                assert_eq!(status, StatusCode::OK);
+                out["url"].as_str().unwrap().to_string()
+            }
+        };
+        let on_tv = play(tv.clone(), "&audio=2").await;
+        let on_phone = play(phone.clone(), "&audio=2").await;
+        assert_ne!(on_tv, on_phone);
+        assert!(!on_tv.split('?').next().unwrap().contains(&tv), "no token in the session id");
+        let main = |url: &str| url.replace("master.m3u8", "main.m3u8");
+        assert_eq!(s.call_bytes("GET", &main(&on_tv), None, &[]).await.0, StatusCode::OK);
+
+        // Paused past the idle timeout: the session is closed, then made again on the next request.
+        s.app.hls.reap_idle(std::time::Duration::ZERO).await;
+        let (status, _, body) = s.call_bytes("GET", &main(&on_tv), None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(body).unwrap().contains("#EXT-X-ENDLIST"));
+        assert_eq!(s.call_bytes("GET", &on_phone, None, &[]).await.0, StatusCode::OK, "and the phone's");
+
+        // Another device can't make a session under this device's id.
+        s.app.hls.reap_idle(std::time::Duration::ZERO).await;
+        let path = on_tv.split('?').next().unwrap();
+        assert_eq!(s.call_bytes("GET", &format!("{path}?t={phone}"), None, &[]).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(s.call_bytes("GET", &format!("/api/hls/{cartoon}-enc480-1.none-x/master.m3u8"), Some(&tv), &[]).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2054,7 +2161,7 @@ mod tests {
         )
         .unwrap();
         let iptv = Arc::new(Iptv::new(db.clone(), None, config.data_dir.join("cache").join("iptv-logos")).unwrap());
-        let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), throttle: Default::default() });
+        let app = Arc::new(App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), keyframe_index: Default::default(), throttle: Default::default() });
         let s = Server { app, _dir: dir };
 
         let (owner_token, _, kid_token) = owner_and_viewer(&s, &["Music"]).await;
