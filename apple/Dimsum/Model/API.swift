@@ -401,9 +401,9 @@ struct API {
         return url(path + (path.contains("?") ? "&" : "?") + "t=" + token)
     }
 
-    private func sendWithResponse(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
+    private func sendWithResponse(_ request: URLRequest, timeout: TimeInterval = 30) async throws -> (Data, HTTPURLResponse?) {
         var request = request
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
         let http = response as? HTTPURLResponse
@@ -536,7 +536,9 @@ struct API {
     /// can and re-encodes only what HLS can't carry. `audio`: ffprobe index of the audio track.
     func playVideo(_ item: Item, audio: Int? = nil) async throws -> URL {
         let query = ["mode=hls"] + (audio.map { ["audio=\($0)"] } ?? [])
-        let info: PlayInfo = try await get("/api/items/\(item.id)/play?" + query.joined(separator: "&"))
+        // The first play of a file the server hasn't indexed yet reads all of it to find the keyframes.
+        let data = try await sendWithResponse(URLRequest(url: url("/api/items/\(item.id)/play?" + query.joined(separator: "&"))), timeout: 300).0
+        let info = try JSONDecoder().decode(PlayInfo.self, from: data)
         return url(info.url) // already carries the token
     }
 
