@@ -167,6 +167,7 @@ final class PlaybackSession: NSObject {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var tasks: [Task<Void, Never>] = []
+    private var diagnostics: PlaybackDiagnostics?
 
     init(model: AppModel) {
         self.model = model
@@ -198,6 +199,12 @@ final class PlaybackSession: NSObject {
             }
         }
         following = video.request.following
+        let diagnostics = PlaybackDiagnostics(player: player, api: model.api) { [model] in
+            let music = model.audio
+            return "queue=\(music.queue.count) current=\(music.current.map { String($0.id) } ?? "none") playing=\(music.isPlaying)"
+        }
+        diagnostics.begin()
+        self.diagnostics = diagnostics
         start(video.request.item, url: video.url, at: video.request.start, audio: video.request.audio, subtitle: video.request.subtitle)
     }
 
@@ -255,6 +262,7 @@ final class PlaybackSession: NSObject {
         let playerItem = AVPlayerItem(url: url)
         playerItem.externalMetadata = buildMetadata(for: item, audio: [], subtitles: [], artwork: nil)
         player.replaceCurrentItem(with: playerItem)
+        diagnostics?.bind(playerItem, itemID: item.id, url: url, direct: !Self.isHLS(url))
         if start > 0 {
             let target = CMTime(seconds: start, preferredTimescale: 600)
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -269,6 +277,10 @@ final class PlaybackSession: NSObject {
 
         if let subtitle { loadCaptions(item, subtitle) }
         loadItemExtras(for: item, playerItem: playerItem, hadExplicitSubtitle: subtitle != nil)
+    }
+
+    private static func isHLS(_ url: URL) -> Bool {
+        url.pathExtension == "m3u8" || url.path.contains("/hls/")
     }
 
     private func cancelTasks() {
@@ -385,6 +397,8 @@ final class PlaybackSession: NSObject {
         let now = player.currentTime().seconds
         if !isSeeking, lastSaved.isFinite, now.isFinite, now > 0 { save(now) }
         player.pause()
+        diagnostics?.end()
+        diagnostics = nil
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         timeObserver = nil
@@ -634,6 +648,7 @@ final class PlaybackSession: NSObject {
             }
             self.isSeeking = position.isFinite && position > 0
             self.player.replaceCurrentItem(with: replacement)
+            self.diagnostics?.bind(replacement, itemID: item.id, url: url, direct: !Self.isHLS(url))
             if position.isFinite, position > 0 {
                 let target = CMTime(seconds: position, preferredTimescale: 600)
                 self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
