@@ -152,9 +152,9 @@ final class PlaybackDiagnostics {
             guard let m = manager() else { return "no_window" }
             return "matching_enabled=\(m.isDisplayCriteriaMatchingEnabled) switching=\(m.isDisplayModeSwitchInProgress) criteria=\(m.preferredDisplayCriteria != nil)"
         }
-        for (name, label) in [(Notification.Name("AVDisplayManagerModeSwitchStartNotification"), "start"),
-                              (Notification.Name("AVDisplayManagerModeSwitchEndNotification"), "end"),
-                              (Notification.Name("AVDisplayManagerModeSwitchSettingsChangedNotification"), "settings_changed")] {
+        for (name, label) in [(Notification.Name.AVDisplayManagerModeSwitchStart, "start"),
+                              (.AVDisplayManagerModeSwitchEnd, "end"),
+                              (.AVDisplayManagerModeSwitchSettingsChanged, "settings_changed")] {
             displayTokens.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.log("display_mode_switch", "\(label) \(state())") }
             })

@@ -97,11 +97,13 @@ private func tapProcess(
     numberFramesOut.pointee = 0
     flagsOut.pointee = 0
     guard MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferList, flagsOut, nil, numberFramesOut) == noErr else {
-        // No source audio: hand downstream a full buffer of silence rather than garbage or nothing.
+        // No source audio: hand downstream a full buffer of silence rather than garbage or nothing,
+        // but only if every buffer has memory to hold it (frames with no data behind them would be worse).
+        var allBacked = true
         for buffer in UnsafeMutableAudioBufferListPointer(bufferList) {
-            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) } else { allBacked = false }
         }
-        numberFramesOut.pointee = numberFrames
+        numberFramesOut.pointee = allBacked ? numberFrames : 0
         flagsOut.pointee = 0
         return
     }
