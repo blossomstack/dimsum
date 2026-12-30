@@ -196,11 +196,19 @@ pub fn parse(json: &[u8]) -> Result<MediaInfo> {
 }
 
 /// Presentation times of the video keyframes, read from packets (no decoding).
-pub async fn keyframes(ffprobe: &str, path: &Path) -> Result<Vec<f64>> {
+/// Where a video's keyframes are, and how many bytes of video follow each one (until the next),
+/// so a stream copy can be cut at keyframes and its peak bitrate known up front.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Keyframes {
+    pub times: Vec<f64>,
+    pub sizes: Vec<u64>,
+}
+
+pub async fn keyframes(ffprobe: &str, path: &Path) -> Result<Keyframes> {
     let out = Command::new(ffprobe)
         .args([
             "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0",
+            "-show_entries", "packet=pts_time,size,flags", "-of", "compact=p=0",
         ])
         .arg(path)
         .kill_on_drop(true)
@@ -209,20 +217,47 @@ pub async fn keyframes(ffprobe: &str, path: &Path) -> Result<Vec<f64>> {
     if !out.status.success() {
         bail!("ffprobe keyframes failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let mut times: Vec<f64> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let (t, flags) = l.split_once(',')?;
-            flags.starts_with('K').then(|| t.parse().ok()).flatten()
-        })
-        .collect();
-    times.sort_by(f64::total_cmp);
-    Ok(times)
+    Ok(parse_packets(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Lines like `pts_time=1.001|size=5120|flags=K__`, in decode order.
+fn parse_packets(text: &str) -> Keyframes {
+    let mut groups: Vec<(f64, u64)> = Vec::new();
+    let mut before_first = 0;
+    for line in text.lines() {
+        let (mut time, mut size, mut key) = (None, 0, false);
+        for field in line.split('|') {
+            match field.split_once('=') {
+                Some(("pts_time", t)) => time = t.parse::<f64>().ok(),
+                Some(("size", s)) => size = s.parse().unwrap_or(0),
+                Some(("flags", f)) => key = f.starts_with('K'),
+                _ => {}
+            }
+        }
+        match (key, time) {
+            (true, Some(t)) => groups.push((t, size)),
+            _ => match groups.last_mut() {
+                Some(g) => g.1 += size,
+                None => before_first += size,
+            },
+        }
+    }
+    if let Some(g) = groups.first_mut() {
+        g.1 += before_first;
+    }
+    groups.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Keyframes { times: groups.iter().map(|g| g.0).collect(), sizes: groups.iter().map(|g| g.1).collect() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packets_group_by_keyframe() {
+        let text = "pts_time=0.083|size=10|flags=__\npts_time=0.000|size=100|flags=K__\npts_time=0.042|size=20|flags=___\npts_time=N/A|size=5|flags=__\npts_time=2.000|size=80|flags=K_\npts_time=2.042|size=1|flags=__\n";
+        assert_eq!(parse_packets(text), Keyframes { times: vec![0.0, 2.0], sizes: vec![135, 81] });
+    }
 
     #[test]
     fn parses_hdr_mkv_with_cover_and_tags() {

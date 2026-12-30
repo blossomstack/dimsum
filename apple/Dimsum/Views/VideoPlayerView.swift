@@ -27,7 +27,7 @@ struct VideoLauncher: ViewModifier {
                 model.audio.pause()
                 Task {
                     do {
-                        ready = ReadyVideo(request: request, url: try await api.play(request.item, audio: request.audio, hls: model.streamViaHLS))
+                        ready = ReadyVideo(request: request, url: try await api.playVideo(request.item, audio: request.audio))
                         model.watching = true
                     }
                     catch { self.error = error.localizedDescription }
@@ -125,7 +125,7 @@ struct VideoPlayerView: UIViewControllerRepresentable {
         context.coordinator.activateSession()
         let vc = AVPlayerViewController()
         #if os(tvOS)
-        vc.appliesPreferredDisplayCriteriaAutomatically = model.matchFrameRate
+        vc.appliesPreferredDisplayCriteriaAutomatically = true
         #endif
         switch media {
         case .vod(let video):
@@ -170,10 +170,6 @@ final class PlaybackSession: NSObject {
     private var diagnostics: PlaybackDiagnostics?
     /// What setting up the audio session came to, for the diagnostics trace.
     private var sessionSetup = "not run"
-    /// Diagnostics toggles, read once so one playback (episodes, audio switches) stays on one setup.
-    private lazy var hls = model.streamViaHLS
-    /// The route-sharing policy to put back in `finish` when the diagnostics toggle overrode it.
-    private var replacedPolicy: AVAudioSession.RouteSharingPolicy?
 
     init(model: AppModel) {
         self.model = model
@@ -185,12 +181,7 @@ final class PlaybackSession: NSObject {
         model.audio.lockSession()
         let session = AVAudioSession.sharedInstance()
         var problems: [String] = []
-        if model.defaultRoutePolicy {
-            replacedPolicy = session.routeSharingPolicy
-            do { try session.setCategory(.playback, mode: .moviePlayback, policy: .default) } catch { problems.append("setCategory: \(error)") }
-        } else {
-            do { try session.setCategory(.playback, mode: .moviePlayback) } catch { problems.append("setCategory: \(error)") }
-        }
+        do { try session.setCategory(.playback, mode: .moviePlayback) } catch { problems.append("setCategory: \(error)") }
         do { try session.setActive(true) } catch { problems.append("setActive: \(error)") }
         sessionSetup = problems.isEmpty ? "ok" : problems.joined(separator: "; ")
     }
@@ -221,11 +212,11 @@ final class PlaybackSession: NSObject {
             }
         }
         following = video.request.following
-        let diagnostics = PlaybackDiagnostics(player: player, api: model.api, tapEnabled: model.audioTap) { [model] in
+        let diagnostics = PlaybackDiagnostics(player: player, api: model.api) { [model] in
             let music = model.audio
             return "queue=\(music.queue.count) current=\(music.current.map { String($0.id) } ?? "none") playing=\(music.isPlaying)"
         }
-        diagnostics.begin(sessionSetup: "\(sessionSetup) options[hls=\(hls) match_frame_rate=\(model.matchFrameRate) audio_tap=\(model.audioTap) default_route_policy=\(model.defaultRoutePolicy) replaced_policy=\(replacedPolicy.map { "\($0.rawValue)" } ?? "none")]")
+        diagnostics.begin(sessionSetup: sessionSetup)
         self.diagnostics = diagnostics
         start(video.request.item, url: video.url, at: video.request.start, audio: video.request.audio, subtitle: video.request.subtitle)
     }
@@ -284,7 +275,7 @@ final class PlaybackSession: NSObject {
         let playerItem = AVPlayerItem(url: url)
         playerItem.externalMetadata = buildMetadata(for: item, audio: [], subtitles: [], artwork: nil)
         player.replaceCurrentItem(with: playerItem)
-        diagnostics?.bind(playerItem, itemID: item.id, url: url, direct: !Self.isHLS(url))
+        diagnostics?.bind(playerItem, itemID: item.id, url: url)
         if start > 0 {
             let target = CMTime(seconds: start, preferredTimescale: 600)
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -299,10 +290,6 @@ final class PlaybackSession: NSObject {
 
         if let subtitle { loadCaptions(item, subtitle) }
         loadItemExtras(for: item, playerItem: playerItem, hadExplicitSubtitle: subtitle != nil)
-    }
-
-    private static func isHLS(_ url: URL) -> Bool {
-        url.pathExtension == "m3u8" || url.path.contains("/hls/")
     }
 
     private func cancelTasks() {
@@ -401,9 +388,8 @@ final class PlaybackSession: NSObject {
             lastSaved = .infinity
         }
         let next = following.removeFirst()
-        let hls = hls
         track(Task { [weak self] in
-            guard let url = try? await api.play(next, hls: hls) else {
+            guard let url = try? await api.playVideo(next) else {
                 self?.advancing = false
                 return
             }
@@ -422,11 +408,6 @@ final class PlaybackSession: NSObject {
         player.pause()
         diagnostics?.end()
         diagnostics = nil
-        if let replacedPolicy {
-            // Put back the policy the diagnostics toggle replaced, so it doesn't leak into music or the next video.
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, policy: replacedPolicy)
-            self.replacedPolicy = nil
-        }
         model.audio.releaseSession()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -665,10 +646,9 @@ final class PlaybackSession: NSObject {
         let position = player.currentTime().seconds
         let wasPlaying = player.rate != 0
         let existingProposal = player.currentItem?.nextContentProposal
-        let hls = hls
 
         track(Task { [weak self] in
-            guard let url = try? await api.play(item, audio: audioTrack.index, hls: hls),
+            guard let url = try? await api.playVideo(item, audio: audioTrack.index),
                   let self, !Task.isCancelled, self.item?.id == item.id,
                   self.activeAudio == audioTrack.index else { return }
             let replacement = AVPlayerItem(url: url)
@@ -678,7 +658,7 @@ final class PlaybackSession: NSObject {
             }
             self.isSeeking = position.isFinite && position > 0
             self.player.replaceCurrentItem(with: replacement)
-            self.diagnostics?.bind(replacement, itemID: item.id, url: url, direct: !Self.isHLS(url))
+            self.diagnostics?.bind(replacement, itemID: item.id, url: url)
             if position.isFinite, position > 0 {
                 let target = CMTime(seconds: position, preferredTimescale: 600)
                 self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in

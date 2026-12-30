@@ -401,9 +401,9 @@ struct API {
         return url(path + (path.contains("?") ? "&" : "?") + "t=" + token)
     }
 
-    private func sendWithResponse(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
+    private func sendWithResponse(_ request: URLRequest, timeout: TimeInterval = 30) async throws -> (Data, HTTPURLResponse?) {
         var request = request
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)
         let http = response as? HTTPURLResponse
@@ -525,11 +525,20 @@ struct API {
         return (try decoder.decode(Item.self, from: data), try decoder.decode(WithMedia.self, from: data).media)
     }
 
-    /// `hls`: ask the server to repackage a video as HLS instead of playing the file directly.
-    func play(_ item: Item, audio: Int? = nil, hls: Bool = false) async throws -> URL {
-        let params = [audio.map { "audio=\($0)" }, hls ? "mode=hls" : nil].compactMap { $0 }
-        let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
-        let info: PlayInfo = try await get("/api/items/\(item.id)/play\(query)")
+    /// Where to load a song from: the file itself, or AAC when Apple players can't open it.
+    func play(_ item: Item) async throws -> URL {
+        let info: PlayInfo = try await get("/api/items/\(item.id)/play")
+        return url(info.url) // already carries the token
+    }
+
+    /// Where to load a video from. Always HLS: Apple TV audio over AirPlay (buffered mode) runs dry
+    /// with a progressive file after seeks and never recovers (#Dimsum/40). The server copies what it
+    /// can and re-encodes only what HLS can't carry. `audio`: ffprobe index of the audio track.
+    func playVideo(_ item: Item, audio: Int? = nil) async throws -> URL {
+        let query = ["mode=hls"] + (audio.map { ["audio=\($0)"] } ?? [])
+        // The first play of a file the server hasn't indexed yet reads all of it to find the keyframes.
+        let data = try await sendWithResponse(URLRequest(url: url("/api/items/\(item.id)/play?" + query.joined(separator: "&"))), timeout: 300).0
+        let info = try JSONDecoder().decode(PlayInfo.self, from: data)
         return url(info.url) // already carries the token
     }
 

@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use crate::probe::MediaInfo;
+use crate::probe::{Keyframes, MediaInfo};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS items (
     track INTEGER,
     duration REAL NOT NULL,
     info TEXT NOT NULL,          -- MediaInfo as JSON
-    keyframes TEXT               -- JSON array, filled on first remux
+    keyframes TEXT               -- JSON {times, sizes}, filled on first remux
 );
 CREATE INDEX IF NOT EXISTS items_library ON items(library);
 DROP TABLE IF EXISTS progress; -- replaced by per-viewer `watch`
@@ -706,7 +706,8 @@ impl Db {
         Ok(())
     }
 
-    pub fn keyframes(&self, id: i64) -> Result<Option<Vec<f64>>> {
+    /// None also for the bare arrays stored before sizes were kept, so they're read again.
+    pub fn keyframes(&self, id: i64) -> Result<Option<Keyframes>> {
         let json: Option<String> = self
             .conn()
             .query_row("SELECT keyframes FROM items WHERE id = ?1", [id], |r| r.get(0))
@@ -715,10 +716,18 @@ impl Db {
         Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
     }
 
-    pub fn set_keyframes(&self, id: i64, times: &[f64]) -> Result<()> {
+    /// Items whose keyframes haven't been read (or were stored before sizes were kept).
+    pub fn ids_without_keyframes(&self) -> Result<std::collections::HashSet<i64>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT id FROM items WHERE keyframes IS NULL OR keyframes NOT LIKE '{%'")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_keyframes(&self, id: i64, keyframes: &Keyframes) -> Result<()> {
         self.conn().execute(
             "UPDATE items SET keyframes = ?2 WHERE id = ?1",
-            params![id, serde_json::to_string(times)?],
+            params![id, serde_json::to_string(keyframes)?],
         )?;
         Ok(())
     }
@@ -1298,7 +1307,14 @@ mod tests {
         let mut it = Item { library: "M".into(), kind: "movie".into(), path: "/a.mkv".into(), title: "A".into(), ..Default::default() };
         db.upsert(&it).unwrap();
         let id = db.items(0, "M").unwrap()[0].id;
-        db.set_keyframes(id, &[0.0, 2.0]).unwrap();
+        let kf = Keyframes { times: vec![0.0, 2.0], sizes: vec![10, 20] };
+        db.set_keyframes(id, &kf).unwrap();
+        assert_eq!(db.keyframes(id).unwrap(), Some(kf));
+        // Bare arrays from before sizes were kept read as missing, so they're probed again.
+        assert!(!db.ids_without_keyframes().unwrap().contains(&id));
+        db.conn().execute("UPDATE items SET keyframes = '[0.0,2.0]' WHERE id = ?1", [id]).unwrap();
+        assert_eq!(db.keyframes(id).unwrap(), None);
+        assert!(db.ids_without_keyframes().unwrap().contains(&id));
         it.title = "A2".into();
         db.upsert(&it).unwrap();
         let got = db.item(0, id).unwrap().unwrap();

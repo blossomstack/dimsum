@@ -200,14 +200,6 @@ struct ProfileView: View {
                             } label: { item("Change server", "rectangle.portrait.and.arrow.right") }
                                 .buttonStyle(RowButtonStyle())
                         }
-                        #if os(tvOS)
-                        group("Playback diagnostics") {
-                            diagnosticToggle("Stream via HLS", "dot.radiowaves.left.and.right", \.streamViaHLS)
-                            diagnosticToggle("Match frame rate", "tv", \.matchFrameRate)
-                            diagnosticToggle("Audio tap", "waveform", \.audioTap)
-                            diagnosticToggle("Default audio route policy", "airplay.audio", \.defaultRoutePolicy)
-                        }
-                        #endif
                         Text("Dimsum \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                             .font(DS.Font.cardSubtitle).foregroundStyle(DS.Color.tertiary)
                             .padding(.leading, rowInset).padding(.top, DS.headerGap)
@@ -245,14 +237,6 @@ struct ProfileView: View {
             )
             .tvFocusSection()
     }
-
-    #if os(tvOS)
-    private func diagnosticToggle(_ title: String, _ symbol: String, _ key: ReferenceWritableKeyPath<AppModel, Bool>) -> some View {
-        Toggle(isOn: Binding(get: { model[keyPath: key] }, set: { model[keyPath: key] = $0 })) { item(title, symbol) }
-            .padding(.horizontal, rowInset)
-            .padding(.vertical, rowInset * 0.3)
-    }
-    #endif
 
     private func item(_ title: String, _ symbol: String, chevron: Bool = false) -> some View {
         HStack(spacing: 16) {

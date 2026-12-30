@@ -12,7 +12,8 @@ pub struct Request {
     pub max_bitrate: Option<u64>,
     /// ffprobe stream index of the wanted audio track.
     pub audio: Option<u32>,
-    /// `hls`: never play a video file as-is; repackage it (diagnostics: tells direct play from HLS).
+    /// `hls`: never play a video file as-is; repackage it. The Apple app always asks for this:
+    /// Apple TV audio over AirPlay runs dry with a progressive file (#Dimsum/40).
     pub mode: Option<String>,
 }
 
@@ -42,8 +43,11 @@ pub enum VideoMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AudioMode {
     Copy,
+    /// Stereo AAC.
     Aac,
-    Eac3,
+    /// 5.1 AAC, for surround that can't be copied (DTS, TrueHD, multichannel FLAC/PCM).
+    /// Not E-AC-3: ffmpeg can't write an fMP4 init segment for audio it is encoding to (E-)AC-3.
+    Aac51,
 }
 
 impl HlsPlan {
@@ -93,7 +97,7 @@ pub fn plan(info: &MediaInfo, req: &Request) -> Plan {
     if !too_tall && !too_big && !force_hls {
         let mp4 = info.container.contains("mp4");
         let video_ok = match video.codec.as_str() {
-            "h264" => true,
+            "h264" => copy_tag.is_some(),
             "hevc" => matches!(video.tag.as_str(), "hvc1" | "dvh1"),
             _ => false,
         };
@@ -115,7 +119,7 @@ pub fn plan(info: &MediaInfo, req: &Request) -> Plan {
         let mode = if HLS_AUDIO.contains(&a.codec.as_str()) {
             AudioMode::Copy
         } else if a.channels > 2 {
-            AudioMode::Eac3
+            AudioMode::Aac51
         } else {
             AudioMode::Aac
         };
@@ -133,6 +137,8 @@ fn pick_audio(streams: &[AudioStream], wanted: Option<u32>) -> Option<&AudioStre
 /// Some(tag) when the video can be stream-copied into fMP4 for Apple players.
 fn copy_tag(v: &VideoStream) -> Option<Option<&'static str>> {
     match v.codec.as_str() {
+        // Apple decodes 8-bit 4:2:0 H.264 only (not High 10 or 4:2:2, common in anime rips).
+        "h264" if !matches!(v.pix_fmt.as_str(), "" | "yuv420p" | "yuvj420p") => None,
         "h264" => Some(None),
         // Profile 5 has no HDR10 base layer, so it must be signalled as Dolby Vision.
         "hevc" if v.dv_profile == Some(5) => Some(Some("dvh1")),
@@ -152,7 +158,7 @@ mod tests {
             bit_rate: Some(20_000_000),
             video: Some(VideoStream {
                 index: 0, codec: codec.into(), tag: tag.into(), width: 3840, height: 2160,
-                pix_fmt: "yuv420p10le".into(), color_transfer: "smpte2084".into(), dv_profile: None,
+                pix_fmt: if codec == "h264" { "yuv420p" } else { "yuv420p10le" }.into(), color_transfer: "smpte2084".into(), dv_profile: None,
             }),
             audio: vec![AudioStream { index: 1, codec: audio.into(), channels: 6, language: None, ..Default::default() }],
             ..Default::default()
@@ -171,9 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn mkv_truehd_copies_video_and_converts_audio_to_eac3() {
+    fn mkv_truehd_copies_video_and_converts_audio_to_aac51() {
         let p = plan(&video("matroska,webm", "hevc", "", "truehd"), &Request::default());
-        assert_eq!(p, Plan::Hls(HlsPlan { video: Some(VideoMode::Copy { tag: Some("hvc1") }), audio: Some((1, AudioMode::Eac3)) }));
+        assert_eq!(p, Plan::Hls(HlsPlan { video: Some(VideoMode::Copy { tag: Some("hvc1") }), audio: Some((1, AudioMode::Aac51)) }));
     }
 
     #[test]
@@ -187,6 +193,39 @@ mod tests {
         assert_eq!(plan(&flac, &req), Plan::Direct);
         let other = Request { mode: Some("x".into()), ..Default::default() };
         assert_eq!(plan(&video("mov,mp4,m4a", "hevc", "hvc1", "eac3"), &other), Plan::Direct);
+    }
+
+    /// What every video gets now that the app always asks for HLS: copy what fMP4 HLS carries,
+    /// encode only the rest.
+    #[test]
+    fn mode_hls_copies_what_it_can() {
+        let req = Request { mode: Some("hls".into()), ..Default::default() };
+        let hls = |container: &str, codec: &str, tag: &str, audio: &str, channels: u32| {
+            let mut info = video(container, codec, tag, audio);
+            info.audio[0].channels = channels;
+            let Plan::Hls(p) = plan(&info, &req) else { panic!("expected HLS") };
+            (p.video.unwrap(), p.audio.unwrap().1)
+        };
+        let hvc1 = VideoMode::Copy { tag: Some("hvc1") };
+        assert_eq!(hls("mov,mp4,m4a", "h264", "avc1", "aac", 2), (VideoMode::Copy { tag: None }, AudioMode::Copy));
+        assert_eq!(hls("matroska,webm", "hevc", "", "ac3", 6), (hvc1.clone(), AudioMode::Copy));
+        assert_eq!(hls("matroska,webm", "hevc", "", "eac3", 6), (hvc1.clone(), AudioMode::Copy));
+        assert_eq!(hls("matroska,webm", "hevc", "", "dts", 6), (hvc1.clone(), AudioMode::Aac51));
+        assert_eq!(hls("matroska,webm", "hevc", "", "truehd", 8), (hvc1.clone(), AudioMode::Aac51));
+        assert_eq!(hls("matroska,webm", "hevc", "", "flac", 2), (hvc1.clone(), AudioMode::Aac));
+        assert_eq!(hls("mov,mp4,m4a", "h264", "avc1", "mp3", 2), (VideoMode::Copy { tag: None }, AudioMode::Aac));
+        assert!(matches!(hls("avi", "mpeg4", "XVID", "mp3", 2).0, VideoMode::Encode { .. }));
+    }
+
+    #[test]
+    fn ten_bit_h264_is_encoded() {
+        let mut info = video("matroska,webm", "h264", "", "aac");
+        info.video.as_mut().unwrap().pix_fmt = "yuv420p10le".into();
+        let Plan::Hls(p) = plan(&info, &Request::default()) else { panic!("expected HLS") };
+        assert!(matches!(p.video, Some(VideoMode::Encode { .. })));
+        info.video.as_mut().unwrap().pix_fmt = "yuv420p".into();
+        let Plan::Hls(p) = plan(&info, &Request::default()) else { panic!("expected HLS") };
+        assert_eq!(p.video, Some(VideoMode::Copy { tag: None }));
     }
 
     #[test]
