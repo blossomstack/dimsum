@@ -12,7 +12,8 @@ pub struct Request {
     pub max_bitrate: Option<u64>,
     /// ffprobe stream index of the wanted audio track.
     pub audio: Option<u32>,
-    /// `hls`: never play a video file as-is; repackage it (diagnostics: tells direct play from HLS).
+    /// `hls`: never play a video file as-is; repackage it. The Apple app always asks for this:
+    /// Apple TV audio over AirPlay runs dry with a progressive file (#Dimsum/40).
     pub mode: Option<String>,
 }
 

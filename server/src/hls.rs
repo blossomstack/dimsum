@@ -7,6 +7,11 @@
 //! `-copyts` + `frag_discont` keep every run on the same timeline, so segments
 //! from different runs fit together and share one init segment. Each run
 //! writes to its own folder so a restart never overwrites a segment in flight.
+//!
+//! ffmpeg would otherwise run to the end of the file (a copy at disk speed, an
+//! encode at full tilt), so `throttle` stops a run once it is `AHEAD` past what
+//! the player last asked for, and deletes segments `BEHIND` it; asking for one
+//! that isn't there starts a run at that segment, as a seek does.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,11 +27,16 @@ use tokio::process::{Child, Command};
 use crate::db::Item;
 use crate::encoder::Encoder;
 use crate::playback::{AudioMode, HlsPlan, VideoMode};
+use crate::probe::Keyframes;
 
 pub const GOP: u32 = 6;
 const IDLE: Duration = Duration::from_secs(120);
 const WAIT: Duration = Duration::from_secs(60);
 const LIVE_WAIT: Duration = Duration::from_secs(15);
+/// Seconds of media a run may get ahead of the last segment asked for (players buffer ~1 min).
+const AHEAD: f64 = 180.0;
+/// Seconds of media kept behind the last segment asked for, for short seeks back.
+const BEHIND: f64 = 600.0;
 
 pub struct Hls {
     root: PathBuf,
@@ -61,7 +71,9 @@ pub struct Session {
     /// Start of each segment, then the end of the last one.
     bounds: Vec<f64>,
     video_range: &'static str,
+    /// Peak and average bits per second, for the master playlist.
     bandwidth: u64,
+    average_bandwidth: u64,
     dir: PathBuf,
     /// Finished segments and the run folder each one is in.
     done: Mutex<BTreeMap<usize, PathBuf>>,
@@ -69,6 +81,8 @@ pub struct Session {
     runs: AtomicUsize,
     run: tokio::sync::Mutex<Option<Run>>,
     last_used: Mutex<Instant>,
+    /// The segment the player asked for last: where it is reading.
+    wanted: Mutex<usize>,
 }
 
 struct Run {
@@ -92,7 +106,7 @@ impl Hls {
 
     /// The session for this item and output, creating it on first use.
     /// `keyframes` is only consulted for a stream-copied video.
-    pub fn session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&[f64]>) -> Result<Arc<Session>> {
+    pub fn session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>) -> Result<Arc<Session>> {
         let id = format!("{}-{}", item.id, plan.key());
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(s) = sessions.get(&id) {
@@ -100,7 +114,7 @@ impl Hls {
         }
         let info = &item.info;
         let bounds = match (&plan.video, keyframes) {
-            (Some(VideoMode::Copy { .. }), Some(kf)) => keyframe_bounds(kf, info.duration),
+            (Some(VideoMode::Copy { .. }), Some(kf)) => keyframe_bounds(&kf.times, info.duration),
             (Some(VideoMode::Copy { .. }), None) => bail!("stream copy needs keyframes"),
             _ => fixed_bounds(info.duration, GOP as f64),
         };
@@ -110,9 +124,24 @@ impl Hls {
             (Some(VideoMode::Copy { .. }), Some("arib-std-b67")) => "HLG",
             _ => "SDR",
         };
-        let bandwidth = match &plan.video {
-            Some(VideoMode::Encode { bitrate, .. }) => bitrate + 640_000,
-            _ => info.bit_rate.unwrap_or(20_000_000),
+        let audio_bps = match plan.audio {
+            Some((i, AudioMode::Copy)) => info.audio.iter().find(|a| a.index == i).and_then(|a| a.bit_rate).unwrap_or(640_000),
+            Some((_, AudioMode::Aac)) => 192_000,
+            Some((_, AudioMode::Eac3)) => 640_000,
+            None => 0,
+        };
+        // BANDWIDTH is the peak segment bitrate; players flag segments above it.
+        let (bandwidth, average_bandwidth) = match (&plan.video, keyframes) {
+            (Some(VideoMode::Encode { bitrate, .. }), _) => (bitrate * 3 / 2 + audio_bps, bitrate + audio_bps),
+            (_, Some(kf)) => {
+                let average = info.bit_rate.unwrap_or(20_000_000);
+                let peak = peak_bps(&bounds, kf).map_or(average * 2, |v| (v + audio_bps) * 21 / 20);
+                (peak.max(average), average)
+            }
+            _ => {
+                let average = info.bit_rate.unwrap_or(20_000_000);
+                (average * 2, average)
+            }
         };
         let dir = self.root.join(&id);
         std::fs::create_dir_all(&dir)?;
@@ -126,12 +155,14 @@ impl Hls {
             bounds,
             video_range,
             bandwidth,
+            average_bandwidth,
             dir,
             done: Mutex::default(),
             init: Mutex::default(),
             runs: AtomicUsize::new(0),
             run: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
+            wanted: Mutex::new(0),
         });
         sessions.insert(id, session.clone());
         Ok(session)
@@ -141,6 +172,32 @@ impl Hls {
         let s = self.sessions.lock().unwrap().get(id).cloned()?;
         *s.last_used.lock().unwrap() = Instant::now();
         Some(s)
+    }
+
+    /// Keep each session's ffmpeg and segments near where its player is reading.
+    pub async fn throttle(&self) {
+        self.throttle_to(AHEAD, BEHIND).await;
+    }
+
+    async fn throttle_to(&self, ahead: f64, behind: f64) {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for s in sessions {
+            let wanted = *s.wanted.lock().unwrap();
+            {
+                let mut run = s.run.lock().await;
+                if let Some(r) = run.as_mut() {
+                    s.refresh(&r.dir);
+                    if s.produced_ahead(r.first, wanted) > ahead {
+                        let _ = r.child.kill().await; // nothing to do if it already finished
+                        tracing::debug!(session = %s.id, wanted, "paused ffmpeg ahead of the player");
+                        run.take();
+                    }
+                }
+            }
+            for path in s.prune(wanted, behind) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
     }
 
     /// Stop and delete sessions nobody has asked for in a while.
@@ -332,6 +389,9 @@ impl Hls {
         if n >= s.segments() {
             bail!("no segment {n}");
         }
+        if segment.is_some() {
+            *s.wanted.lock().unwrap() = n;
+        }
         let deadline = Instant::now() + WAIT;
         loop {
             {
@@ -402,13 +462,38 @@ impl Session {
         let Ok(text) = std::fs::read_to_string(run_dir.join("ffmpeg.m3u8")) else { return };
         let mut done = self.done.lock().unwrap();
         for name in text.lines().filter(|l| l.ends_with(".m4s")) {
-            if let Ok(n) = name.trim_end_matches(".m4s").parse::<usize>() {
-                done.entry(n).or_insert_with(|| run_dir.join(name));
+            if let Ok(n) = name.trim_end_matches(".m4s").parse::<usize>()
+                && !done.contains_key(&n)
+            {
+                // Not if `prune` already deleted it.
+                let path = run_dir.join(name);
+                if path.exists() {
+                    done.insert(n, path);
+                }
             }
         }
         if !done.is_empty() {
             self.init.lock().unwrap().get_or_insert_with(|| run_dir.join("init.mp4"));
         }
+    }
+
+    /// Seconds of media a run that started at `first` has finished past segment `wanted`.
+    fn produced_ahead(&self, first: usize, wanted: usize) -> f64 {
+        let done = self.done.lock().unwrap();
+        let mut next = first;
+        while done.contains_key(&next) {
+            next += 1;
+        }
+        self.bounds[next.min(self.segments())] - self.bounds[wanted]
+    }
+
+    /// Forgets finished segments that end more than `behind` seconds before segment `wanted`;
+    /// returns their files to delete.
+    fn prune(&self, wanted: usize, behind: f64) -> Vec<PathBuf> {
+        let floor = self.bounds[wanted] - behind;
+        let mut done = self.done.lock().unwrap();
+        let old: Vec<usize> = done.keys().copied().take_while(|&k| self.bounds[k + 1] < floor).collect();
+        old.iter().filter_map(|k| done.remove(k)).collect()
     }
 
     /// True when segment `n` is behind this run's start or too far ahead of its progress.
@@ -431,8 +516,8 @@ impl Session {
     /// `query` is appended to every URL in it (the viewer's token).
     pub fn master_playlist(&self, query: &str) -> String {
         format!(
-            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH={},VIDEO-RANGE={}\nmain.m3u8{query}\n",
-            self.bandwidth, self.video_range
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH={},AVERAGE-BANDWIDTH={},VIDEO-RANGE={}\nmain.m3u8{query}\n",
+            self.bandwidth, self.average_bandwidth, self.video_range
         )
     }
 
@@ -462,6 +547,21 @@ pub fn keyframe_bounds(keyframes: &[f64], duration: f64) -> Vec<f64> {
     }
     bounds.push(duration.max(*bounds.last().unwrap() + 1e-3));
     bounds
+}
+
+/// Highest bitrate of any one segment's video, from the bytes after each keyframe.
+fn peak_bps(bounds: &[f64], kf: &Keyframes) -> Option<u64> {
+    if kf.sizes.len() != kf.times.len() || kf.sizes.is_empty() || bounds.len() < 2 {
+        return None;
+    }
+    let inner = &bounds[1..bounds.len() - 1];
+    let mut bytes = vec![0u64; bounds.len() - 1];
+    for (&t, &size) in kf.times.iter().zip(&kf.sizes) {
+        bytes[inner.partition_point(|&b| b <= t + 1e-3)] += size;
+    }
+    bytes.iter().enumerate()
+        .map(|(i, &b)| (b as f64 * 8.0 / (bounds[i + 1] - bounds[i]).max(1e-3)) as u64)
+        .max()
 }
 
 pub fn fixed_bounds(duration: f64, step: f64) -> Vec<f64> {
@@ -623,6 +723,15 @@ mod tests {
         assert_eq!(fixed_bounds(12.0, 6.0), vec![0.0, 6.0, 12.0]);
     }
 
+    #[test]
+    fn peak_is_the_densest_segment() {
+        // Keyframes at 4.0 twice collapse into one segment; 2.5 s holding 3 MB is the peak.
+        let kf = Keyframes { times: vec![0.0, 1.5, 4.0, 4.0, 9.0], sizes: vec![1_000_000, 3_000_000, 500_000, 500_000, 125_000] };
+        let bounds = keyframe_bounds(&kf.times, 10.0);
+        assert_eq!(peak_bps(&bounds, &kf), Some(9_600_000));
+        assert_eq!(peak_bps(&bounds, &Keyframes { times: kf.times.clone(), sizes: vec![] }), None);
+    }
+
     /// AAC copied from MPEG-TS, starting mid-file: the case that failed on a real library.
     #[tokio::test]
     async fn copies_ts_aac_from_a_restart() {
@@ -643,9 +752,19 @@ mod tests {
 
         let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
         let s = hls.session(&item, plan, Some(&keyframes)).unwrap();
+        assert!(s.master_playlist("").contains("AVERAGE-BANDWIDTH="));
         let last = s.segments() - 2;
         hls.file(&s, Some(last)).await.unwrap();
         hls.file(&s, None).await.unwrap();
+
+        // Throttling stops the run and drops segments behind the player; asking again restarts.
+        let first = hls.file(&s, Some(0)).await.unwrap();
+        hls.file(&s, Some(last)).await.unwrap();
+        hls.throttle_to(0.0, 0.0).await;
+        assert!(s.run.lock().await.is_none());
+        assert!(!first.exists(), "segment 0 is pruned");
+        assert!(hls.file(&s, Some(0)).await.unwrap().exists());
+        hls.file(&s, Some(1)).await.unwrap();
     }
 
     #[test]

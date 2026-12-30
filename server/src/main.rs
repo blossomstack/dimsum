@@ -89,9 +89,12 @@ async fn main() -> Result<()> {
     });
     let reaper = app.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            reaper.hls.reap().await;
+        for tick in 1u64.. {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            reaper.hls.throttle().await;
+            if tick % 30 == 0 {
+                reaper.hls.reap().await;
+            }
         }
     });
 

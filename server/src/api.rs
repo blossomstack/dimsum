@@ -383,6 +383,37 @@ pub async fn rescan(app: &App, log_unchanged: bool) {
         }
     }
     enqueue_missing_covers(app);
+    index_keyframes(app).await;
+}
+
+/// Reads keyframes ahead of time for videos HLS will stream-copy: it means reading the whole
+/// file, which a first play shouldn't wait for. Runs after each scan; only new files take time.
+async fn index_keyframes(app: &App) {
+    let missing = match app.db.ids_without_keyframes() {
+        Ok(ids) => ids,
+        Err(e) => return tracing::warn!("listing items without keyframes failed: {e:#}"),
+    };
+    if missing.is_empty() {
+        return;
+    }
+    let hls = playback::Request { mode: Some("hls".into()), ..Default::default() };
+    let (mut read, started) = (0, std::time::Instant::now());
+    for lib in &app.config.libraries {
+        let Ok(items) = app.db.items(0, &lib.name) else { continue };
+        for it in items.iter().filter(|it| missing.contains(&it.id)) {
+            let Plan::Hls(plan) = playback::plan(&it.info, &hls) else { continue };
+            if !matches!(plan.video, Some(VideoMode::Copy { .. })) {
+                continue;
+            }
+            match keyframes(app, it).await {
+                Ok(_) => read += 1,
+                Err(Error(_, e)) => tracing::warn!(id = it.id, "reading keyframes failed: {e}"),
+            }
+        }
+    }
+    if read > 0 {
+        tracing::info!(read, secs = started.elapsed().as_secs(), "indexed keyframes");
+    }
 }
 
 /// Queue albums that have neither local nor embedded art for background cover
@@ -652,24 +683,21 @@ async fn play(access: Access, State(app): Shared, Path(id): Path<i64>, Query(req
                 Some(VideoMode::Copy { .. }) => Some(keyframes(&app, &it).await?),
                 _ => None,
             };
-            let session = app.hls.session(&it, plan, keyframes.as_deref())?;
+            let session = app.hls.session(&it, plan, keyframes.as_ref())?;
             json!({ "mode": "hls", "url": format!("/api/hls/{}/master.m3u8{q}", session.id) })
         }
     };
     Ok(Json(out))
 }
 
-async fn keyframes(app: &App, it: &Item) -> Result<Vec<f64>> {
+async fn keyframes(app: &App, it: &Item) -> Result<probe::Keyframes> {
     if let Some(k) = app.db.keyframes(it.id)? {
         return Ok(k);
     }
     let started = std::time::Instant::now();
-    let k: Vec<f64> = probe::keyframes(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path))
-        .await?
-        .into_iter()
-        .map(|t| t - it.info.start_time)
-        .collect();
-    tracing::info!(id = it.id, count = k.len(), secs = started.elapsed().as_secs_f32(), "read keyframes");
+    let mut k = probe::keyframes(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path)).await?;
+    k.times.iter_mut().for_each(|t| *t -= it.info.start_time);
+    tracing::info!(id = it.id, count = k.times.len(), secs = started.elapsed().as_secs_f32(), "read keyframes");
     app.db.set_keyframes(it.id, &k)?;
     Ok(k)
 }
