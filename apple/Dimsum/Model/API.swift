@@ -525,11 +525,18 @@ struct API {
         return (try decoder.decode(Item.self, from: data), try decoder.decode(WithMedia.self, from: data).media)
     }
 
-    /// `hls`: ask the server to repackage a video as HLS instead of playing the file directly.
-    func play(_ item: Item, audio: Int? = nil, hls: Bool = false) async throws -> URL {
-        let params = [audio.map { "audio=\($0)" }, hls ? "mode=hls" : nil].compactMap { $0 }
-        let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
-        let info: PlayInfo = try await get("/api/items/\(item.id)/play\(query)")
+    /// Where to load a song from: the file itself, or AAC when Apple players can't open it.
+    func play(_ item: Item) async throws -> URL {
+        let info: PlayInfo = try await get("/api/items/\(item.id)/play")
+        return url(info.url) // already carries the token
+    }
+
+    /// Where to load a video from. Always HLS: Apple TV audio over AirPlay (buffered mode) runs dry
+    /// with a progressive file after seeks and never recovers (#Dimsum/40). The server copies what it
+    /// can and re-encodes only what HLS can't carry. `audio`: ffprobe index of the audio track.
+    func playVideo(_ item: Item, audio: Int? = nil) async throws -> URL {
+        let query = ["mode=hls"] + (audio.map { ["audio=\($0)"] } ?? [])
+        let info: PlayInfo = try await get("/api/items/\(item.id)/play?" + query.joined(separator: "&"))
         return url(info.url) // already carries the token
     }
 

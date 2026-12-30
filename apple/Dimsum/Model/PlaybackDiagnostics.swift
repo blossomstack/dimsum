@@ -15,9 +15,9 @@ struct DiagEvent: Encodable {
     let detail: String?
 }
 
-/// Watches one AVPlayer and logs why audio might drop out: player and item state, the audio
-/// session, and (for direct play) whether audio frames actually reach the output. Events go to
-/// the unified log and, in batches, to the server's `POST /api/diagnostics/playback`.
+/// Watches one AVPlayer and logs what it goes through: player and item state, stalls, errors,
+/// and the audio session's route. Events go to the unified log and, in batches, to the server's
+/// `POST /api/diagnostics/playback`.
 @MainActor
 final class PlaybackDiagnostics {
     static let batchSize = 50
@@ -26,8 +26,6 @@ final class PlaybackDiagnostics {
 
     private let player: AVPlayer
     private let api: API?
-    /// Off: no audio tap (a diagnostics toggle), so the tap can be ruled out.
-    private let tapEnabled: Bool
     /// What the music player is up to, e.g. "queue=3 current=12 playing=true".
     private let musicState: () -> String
     private let logger = Logger(subsystem: "app.blossomstack.dimsum", category: "playback")
@@ -38,26 +36,19 @@ final class PlaybackDiagnostics {
     private var tokens: [NSObjectProtocol] = []
     private var itemTokens: [NSObjectProtocol] = []
     private var timer: Timer?
-    private var tapTask: Task<Void, Never>?
-    private var tapContext: AudioTapContext?
-    private var detector = AudioFlowDetector()
-    private var tapFormatLogged = false
-    private var lastStatsNs: UInt64 = 0
     private var lastRangesLog = Date.distantPast
     private var ended = false
     private var lastRoute = ""
     private var displayTokens: [NSObjectProtocol] = []
-    private var displayObservation: NSKeyValueObservation?
 
     private var queue: [DiagEvent] = []
     private var flushTask: Task<Void, Never>?
     private var inFlight = false
     private var flushAgain = false
 
-    init(player: AVPlayer, api: API?, tapEnabled: Bool = true, musicState: @escaping () -> String) {
+    init(player: AVPlayer, api: API?, musicState: @escaping () -> String) {
         self.player = player
         self.api = api
-        self.tapEnabled = tapEnabled
         self.musicState = musicState
     }
 
@@ -163,15 +154,11 @@ final class PlaybackDiagnostics {
         #endif
     }
 
-    /// Watches `playerItem`, replacing whatever item was watched before. `direct`: a plain file
-    /// rather than HLS, which is the only kind that gets the audio tap.
-    func bind(_ playerItem: AVPlayerItem, itemID: Int, url: URL, direct: Bool) {
+    /// Watches `playerItem`, replacing whatever item was watched before.
+    func bind(_ playerItem: AVPlayerItem, itemID: Int, url: URL) {
         unbind()
         self.itemID = itemID
-        detector = AudioFlowDetector()
-        tapFormatLogged = false
-        lastStatsNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        log("item_bound", "path=\(url.path) direct=\(direct) \(Self.sessionSnapshot()) music[\(musicState())]")
+        log("item_bound", "path=\(url.path) \(Self.sessionSnapshot()) music[\(musicState())]")
 
         itemObservations = [
             playerItem.observe(\.status, options: [.initial, .new]) { [weak self, weak playerItem] _, _ in
@@ -233,8 +220,6 @@ final class PlaybackDiagnostics {
                 MainActor.assumeIsolated { self?.log("access_log_entry", detail) }
             },
         ]
-
-        if direct, tapEnabled { attachTap(to: playerItem) } else { log("tap_skipped", direct ? "disabled in settings" : "hls") }
     }
 
     /// Final flush; stops everything. Safe to call twice.
@@ -257,60 +242,15 @@ final class PlaybackDiagnostics {
         itemObservations.removeAll()
         itemTokens.forEach(NotificationCenter.default.removeObserver)
         itemTokens.removeAll()
-        tapTask?.cancel()
-        tapTask = nil
-        tapContext = nil
     }
 
-    // MARK: Audio tap
-
-    private func attachTap(to playerItem: AVPlayerItem) {
-        tapTask = Task { [weak self, weak playerItem] in
-            guard let playerItem else { return }
-            do {
-                let tracks = try await playerItem.asset.loadTracks(withMediaType: .audio)
-                guard let self, !Task.isCancelled, self.player.currentItem === playerItem else { return }
-                guard let track = tracks.first else {
-                    self.log("tap_skipped", "no audio track")
-                    return
-                }
-                let context = AudioTapContext()
-                guard let mix = AudioFlowTap.makeMix(for: track, context: context) else {
-                    self.log("tap_skipped", "MTAudioProcessingTapCreate failed")
-                    return
-                }
-                self.tapContext = context
-                playerItem.audioMix = mix
-                self.log("tap_attached", "audio_tracks=\(tracks.count)")
-            } catch {
-                self?.log("tap_skipped", "loadTracks failed: \(Self.describe(error))")
-            }
-        }
-    }
-
-    /// Twice a second: feed the detector, log what it finds, and now and then a stats line.
+    /// Twice a second: notice route changes the notification missed.
     private func sample() {
         let route = Self.ports(AVAudioSession.sharedInstance().currentRoute)
         if route != lastRoute {
             // Backstop in case the route-change notification doesn't arrive (it never has on the Apple TV).
             log("route_poll_change", "old=\(lastRoute) new=\(route) \(Self.sessionSnapshot())")
             lastRoute = route
-        }
-        guard let context = tapContext else { return }
-        let (counters, format) = context.snapshot()
-        if format.prepared, !tapFormatLogged {
-            tapFormatLogged = true
-            log("tap_format", "rate=\(Int(format.sampleRate)) channels=\(format.channels) float=\(format.isFloat) bits=\(format.bitsPerChannel) \(Self.sessionSnapshot())")
-        }
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let input = AudioFlowDetector.Input(nowNs: now, counters: counters, rate: player.rate, position: player.currentTime().seconds)
-        for (name, detail) in detector.evaluate(input) {
-            log(name, "\(detail) muted=\(player.isMuted) volume=\(player.volume) \(Self.sessionSnapshot())")
-            if name == "audio_flow_stopped" || name == "audio_silent" { flush() }
-        }
-        if player.rate > 0, now &- lastStatsNs > 30_000_000_000 {
-            lastStatsNs = now
-            log("audio_stats", String(format: "fps=%.0f rms=%.4f frames=%llu callbacks=%llu", detector.framesPerSecond, detector.rms, counters.frames, counters.callbacks) + " \(Self.sessionSnapshot())")
         }
     }
 
