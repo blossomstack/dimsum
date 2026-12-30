@@ -1,3 +1,7 @@
+#if os(tvOS)
+import AVKit
+import UIKit
+#endif
 import AVFoundation
 import Foundation
 import os
@@ -22,6 +26,8 @@ final class PlaybackDiagnostics {
 
     private let player: AVPlayer
     private let api: API?
+    /// Off: no audio tap (a diagnostics toggle), so the tap can be ruled out.
+    private let tapEnabled: Bool
     /// What the music player is up to, e.g. "queue=3 current=12 playing=true".
     private let musicState: () -> String
     private let logger = Logger(subsystem: "app.blossomstack.dimsum", category: "playback")
@@ -39,15 +45,19 @@ final class PlaybackDiagnostics {
     private var lastStatsNs: UInt64 = 0
     private var lastRangesLog = Date.distantPast
     private var ended = false
+    private var lastRoute = ""
+    private var displayTokens: [NSObjectProtocol] = []
+    private var displayObservation: NSKeyValueObservation?
 
     private var queue: [DiagEvent] = []
     private var flushTask: Task<Void, Never>?
     private var inFlight = false
     private var flushAgain = false
 
-    init(player: AVPlayer, api: API?, musicState: @escaping () -> String) {
+    init(player: AVPlayer, api: API?, tapEnabled: Bool = true, musicState: @escaping () -> String) {
         self.player = player
         self.api = api
+        self.tapEnabled = tapEnabled
         self.musicState = musicState
     }
 
@@ -79,6 +89,15 @@ final class PlaybackDiagnostics {
             },
         ]
 
+        playerObservations.append(player.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] p, _ in
+            let active = p.isExternalPlaybackActive
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.log("external_playback", "active=\(active)") }
+            }
+        })
+        lastRoute = Self.ports(AVAudioSession.sharedInstance().currentRoute)
+        observeDisplayCriteria()
+
         let nc = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
         tokens = [
@@ -86,7 +105,8 @@ final class PlaybackDiagnostics {
                 let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
                 let old = (note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription).map(Self.ports)
                 MainActor.assumeIsolated {
-                    self?.log("route_change", "reason=\(Self.name(reason)) old=\(old ?? "?") \(Self.sessionSnapshot())")
+                    let s = AVAudioSession.sharedInstance()
+                    self?.log("route_change", "reason=\(Self.name(reason)) old=\(old ?? "?") new=\(Self.ports(s.currentRoute)) sample_rate=\(Int(s.sampleRate)) \(Self.sessionSnapshot())")
                 }
             },
             nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
@@ -118,7 +138,29 @@ final class PlaybackDiagnostics {
             MainActor.assumeIsolated { self?.sample() }
         }
         log("session_setup", sessionSetup)
-        log("diag_started", "\(Self.sessionSnapshot()) music[\(musicState())]")
+        log("diag_started", "observers=route,interruption,media_services,silence_hint,external_playback,display \(Self.sessionSnapshot()) music[\(musicState())]")
+    }
+
+    /// tvOS only: HDMI mode switches (frame-rate/dynamic-range matching) can drop and re-route audio.
+    private func observeDisplayCriteria() {
+        #if os(tvOS)
+        let nc = NotificationCenter.default
+        func manager() -> AVDisplayManager? {
+            UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.windows.first }.first?.avDisplayManager
+        }
+        func state() -> String {
+            guard let m = manager() else { return "no_window" }
+            return "matching_enabled=\(m.isDisplayCriteriaMatchingEnabled) switching=\(m.isDisplayModeSwitchInProgress) criteria=\(m.preferredDisplayCriteria != nil)"
+        }
+        for (name, label) in [(Notification.Name.AVDisplayManagerModeSwitchStart, "start"),
+                              (.AVDisplayManagerModeSwitchEnd, "end"),
+                              (.AVDisplayManagerModeSwitchSettingsChanged, "settings_changed")] {
+            displayTokens.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.log("display_mode_switch", "\(label) \(state())") }
+            })
+        }
+        log("display_state", state())
+        #endif
     }
 
     /// Watches `playerItem`, replacing whatever item was watched before. `direct`: a plain file
@@ -192,7 +234,7 @@ final class PlaybackDiagnostics {
             },
         ]
 
-        if direct { attachTap(to: playerItem) }
+        if direct, tapEnabled { attachTap(to: playerItem) } else { log("tap_skipped", direct ? "disabled in settings" : "hls") }
     }
 
     /// Final flush; stops everything. Safe to call twice.
@@ -204,6 +246,8 @@ final class PlaybackDiagnostics {
         playerObservations.removeAll()
         tokens.forEach(NotificationCenter.default.removeObserver)
         tokens.removeAll()
+        displayTokens.forEach(NotificationCenter.default.removeObserver)
+        displayTokens.removeAll()
         timer?.invalidate()
         timer = nil
         flush()
@@ -246,6 +290,12 @@ final class PlaybackDiagnostics {
 
     /// Twice a second: feed the detector, log what it finds, and now and then a stats line.
     private func sample() {
+        let route = Self.ports(AVAudioSession.sharedInstance().currentRoute)
+        if route != lastRoute {
+            // Backstop in case the route-change notification doesn't arrive (it never has on the Apple TV).
+            log("route_poll_change", "old=\(lastRoute) new=\(route) \(Self.sessionSnapshot())")
+            lastRoute = route
+        }
         guard let context = tapContext else { return }
         let (counters, format) = context.snapshot()
         if format.prepared, !tapFormatLogged {
