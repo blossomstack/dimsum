@@ -525,8 +525,10 @@ struct API {
         return (try decoder.decode(Item.self, from: data), try decoder.decode(WithMedia.self, from: data).media)
     }
 
-    func play(_ item: Item, audio: Int? = nil) async throws -> URL {
-        let query = audio.map { "?audio=\($0)" } ?? ""
+    /// `hls`: ask the server to repackage a video as HLS instead of playing the file directly.
+    func play(_ item: Item, audio: Int? = nil, hls: Bool = false) async throws -> URL {
+        let params = [audio.map { "audio=\($0)" }, hls ? "mode=hls" : nil].compactMap { $0 }
+        let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
         let info: PlayInfo = try await get("/api/items/\(item.id)/play\(query)")
         return url(info.url) // already carries the token
     }

@@ -27,7 +27,7 @@ struct VideoLauncher: ViewModifier {
                 model.audio.pause()
                 Task {
                     do {
-                        ready = ReadyVideo(request: request, url: try await api.play(request.item, audio: request.audio))
+                        ready = ReadyVideo(request: request, url: try await api.play(request.item, audio: request.audio, hls: model.streamViaHLS))
                         model.watching = true
                     }
                     catch { self.error = error.localizedDescription }
@@ -125,7 +125,7 @@ struct VideoPlayerView: UIViewControllerRepresentable {
         context.coordinator.activateSession()
         let vc = AVPlayerViewController()
         #if os(tvOS)
-        vc.appliesPreferredDisplayCriteriaAutomatically = true
+        vc.appliesPreferredDisplayCriteriaAutomatically = model.matchFrameRate
         #endif
         switch media {
         case .vod(let video):
@@ -212,11 +212,11 @@ final class PlaybackSession: NSObject {
             }
         }
         following = video.request.following
-        let diagnostics = PlaybackDiagnostics(player: player, api: model.api) { [model] in
+        let diagnostics = PlaybackDiagnostics(player: player, api: model.api, tapEnabled: model.audioTap) { [model] in
             let music = model.audio
             return "queue=\(music.queue.count) current=\(music.current.map { String($0.id) } ?? "none") playing=\(music.isPlaying)"
         }
-        diagnostics.begin(sessionSetup: sessionSetup)
+        diagnostics.begin(sessionSetup: "\(sessionSetup) options[hls=\(model.streamViaHLS) match_frame_rate=\(model.matchFrameRate) audio_tap=\(model.audioTap)]")
         self.diagnostics = diagnostics
         start(video.request.item, url: video.url, at: video.request.start, audio: video.request.audio, subtitle: video.request.subtitle)
     }
@@ -393,7 +393,7 @@ final class PlaybackSession: NSObject {
         }
         let next = following.removeFirst()
         track(Task { [weak self] in
-            guard let url = try? await api.play(next) else {
+            guard let url = try? await api.play(next, hls: model.streamViaHLS) else {
                 self?.advancing = false
                 return
             }

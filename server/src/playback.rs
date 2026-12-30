@@ -12,6 +12,8 @@ pub struct Request {
     pub max_bitrate: Option<u64>,
     /// ffprobe stream index of the wanted audio track.
     pub audio: Option<u32>,
+    /// `hls`: never play a video file as-is; repackage it (diagnostics: tells direct play from HLS).
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +88,9 @@ pub fn plan(info: &MediaInfo, req: &Request) -> Plan {
     };
     let copy_tag = copy_tag(video);
 
-    if !too_tall && !too_big {
+    let force_hls = req.mode.as_deref() == Some("hls");
+
+    if !too_tall && !too_big && !force_hls {
         let mp4 = info.container.contains("mp4");
         let video_ok = match video.codec.as_str() {
             "h264" => true,
@@ -173,10 +177,23 @@ mod tests {
     }
 
     #[test]
+    fn mode_hls_repackages_a_direct_playable_file() {
+        let req = Request { mode: Some("hls".into()), ..Default::default() };
+        let p = plan(&video("mov,mp4,m4a", "hevc", "hvc1", "eac3"), &req);
+        assert_eq!(p, Plan::Hls(HlsPlan { video: Some(VideoMode::Copy { tag: Some("hvc1") }), audio: Some((1, AudioMode::Copy)) }));
+        // Audio-only files and unknown modes are unaffected.
+        let mut flac = MediaInfo { container: "flac".into(), ..Default::default() };
+        flac.audio.push(AudioStream { index: 0, codec: "flac".into(), channels: 2, language: None, ..Default::default() });
+        assert_eq!(plan(&flac, &req), Plan::Direct);
+        let other = Request { mode: Some("x".into()), ..Default::default() };
+        assert_eq!(plan(&video("mov,mp4,m4a", "hevc", "hvc1", "eac3"), &other), Plan::Direct);
+    }
+
+    #[test]
     fn unsupported_codec_or_caps_reencode() {
         let Plan::Hls(p) = plan(&video("matroska,webm", "vc1", "", "aac"), &Request::default()) else { panic!() };
         assert_eq!(p.video, Some(VideoMode::Encode { height: 2160, bitrate: 25_000_000 }));
-        let req = Request { max_height: Some(720), max_bitrate: Some(4_000_000), audio: None };
+        let req = Request { max_height: Some(720), max_bitrate: Some(4_000_000), ..Default::default() };
         let Plan::Hls(p) = plan(&video("mov,mp4", "h264", "avc1", "aac"), &req) else { panic!() };
         assert_eq!(p.video, Some(VideoMode::Encode { height: 720, bitrate: 3_200_000 }));
     }
