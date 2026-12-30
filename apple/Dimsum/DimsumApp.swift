@@ -205,6 +205,7 @@ struct ProfileView: View {
                             diagnosticToggle("Stream via HLS", "dot.radiowaves.left.and.right", \.streamViaHLS)
                             diagnosticToggle("Match frame rate", "tv", \.matchFrameRate)
                             diagnosticToggle("Audio tap", "waveform", \.audioTap)
+                            diagnosticToggle("Default audio route policy", "airplay.audio", \.defaultRoutePolicy)
                         }
                         #endif
                         Text("Dimsum \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")

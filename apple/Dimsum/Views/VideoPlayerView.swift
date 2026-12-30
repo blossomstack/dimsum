@@ -170,6 +170,10 @@ final class PlaybackSession: NSObject {
     private var diagnostics: PlaybackDiagnostics?
     /// What setting up the audio session came to, for the diagnostics trace.
     private var sessionSetup = "not run"
+    /// Diagnostics toggles, read once so one playback (episodes, audio switches) stays on one setup.
+    private lazy var hls = model.streamViaHLS
+    /// The route-sharing policy to put back in `finish` when the diagnostics toggle overrode it.
+    private var replacedPolicy: AVAudioSession.RouteSharingPolicy?
 
     init(model: AppModel) {
         self.model = model
@@ -181,7 +185,12 @@ final class PlaybackSession: NSObject {
         model.audio.lockSession()
         let session = AVAudioSession.sharedInstance()
         var problems: [String] = []
-        do { try session.setCategory(.playback, mode: .moviePlayback) } catch { problems.append("setCategory: \(error)") }
+        if model.defaultRoutePolicy {
+            replacedPolicy = session.routeSharingPolicy
+            do { try session.setCategory(.playback, mode: .moviePlayback, policy: .default) } catch { problems.append("setCategory: \(error)") }
+        } else {
+            do { try session.setCategory(.playback, mode: .moviePlayback) } catch { problems.append("setCategory: \(error)") }
+        }
         do { try session.setActive(true) } catch { problems.append("setActive: \(error)") }
         sessionSetup = problems.isEmpty ? "ok" : problems.joined(separator: "; ")
     }
@@ -216,7 +225,7 @@ final class PlaybackSession: NSObject {
             let music = model.audio
             return "queue=\(music.queue.count) current=\(music.current.map { String($0.id) } ?? "none") playing=\(music.isPlaying)"
         }
-        diagnostics.begin(sessionSetup: "\(sessionSetup) options[hls=\(model.streamViaHLS) match_frame_rate=\(model.matchFrameRate) audio_tap=\(model.audioTap)]")
+        diagnostics.begin(sessionSetup: "\(sessionSetup) options[hls=\(hls) match_frame_rate=\(model.matchFrameRate) audio_tap=\(model.audioTap) default_route_policy=\(model.defaultRoutePolicy) replaced_policy=\(replacedPolicy.map { "\($0.rawValue)" } ?? "none")]")
         self.diagnostics = diagnostics
         start(video.request.item, url: video.url, at: video.request.start, audio: video.request.audio, subtitle: video.request.subtitle)
     }
@@ -392,8 +401,9 @@ final class PlaybackSession: NSObject {
             lastSaved = .infinity
         }
         let next = following.removeFirst()
+        let hls = hls
         track(Task { [weak self] in
-            guard let url = try? await api.play(next, hls: model.streamViaHLS) else {
+            guard let url = try? await api.play(next, hls: hls) else {
                 self?.advancing = false
                 return
             }
@@ -412,6 +422,11 @@ final class PlaybackSession: NSObject {
         player.pause()
         diagnostics?.end()
         diagnostics = nil
+        if let replacedPolicy {
+            // Put back the policy the diagnostics toggle replaced, so it doesn't leak into music or the next video.
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, policy: replacedPolicy)
+            self.replacedPolicy = nil
+        }
         model.audio.releaseSession()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -650,9 +665,10 @@ final class PlaybackSession: NSObject {
         let position = player.currentTime().seconds
         let wasPlaying = player.rate != 0
         let existingProposal = player.currentItem?.nextContentProposal
+        let hls = hls
 
         track(Task { [weak self] in
-            guard let url = try? await api.play(item, audio: audioTrack.index),
+            guard let url = try? await api.play(item, audio: audioTrack.index, hls: hls),
                   let self, !Task.isCancelled, self.item?.id == item.id,
                   self.activeAudio == audioTrack.index else { return }
             let replacement = AVPlayerItem(url: url)

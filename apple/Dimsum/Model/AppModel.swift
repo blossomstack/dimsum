@@ -152,6 +152,11 @@ final class AppModel {
     var audioTap: Bool {
         didSet { UserDefaults.standard.set(audioTap, forKey: "diag.audioTap") }
     }
+    /// On: video asks for the `.default` route-sharing policy instead of keeping whatever the system
+    /// gave the session (tvOS reports `longFormAudio` with AirPlay speakers).
+    var defaultRoutePolicy: Bool {
+        didSet { UserDefaults.standard.set(defaultRoutePolicy, forKey: "diag.defaultRoutePolicy") }
+    }
 
     /// Every track in the music libraries, loaded once.
     private(set) var music: MusicCatalog?
@@ -542,6 +547,7 @@ final class AppModel {
         streamViaHLS = defaults.bool(forKey: "diag.streamViaHLS")
         matchFrameRate = defaults.object(forKey: "diag.matchFrameRate") as? Bool ?? true
         audioTap = defaults.object(forKey: "diag.audioTap") as? Bool ?? true
+        defaultRoutePolicy = defaults.bool(forKey: "diag.defaultRoutePolicy")
         server = UserDefaults.standard.string(forKey: Self.serverKey).flatMap(URL.init(string:))
         token = server.flatMap(Keychain.token(for:))
         subtitleLanguage = UserDefaults.standard.string(forKey: Self.subtitleKey)
