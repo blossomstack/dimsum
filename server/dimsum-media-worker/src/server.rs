@@ -271,7 +271,7 @@ async fn hls_bytes(
     let res = ServeFile::new(path)
         .oneshot(req)
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .unwrap_or_else(|e| match e {})
         .map(Body::new);
     Ok(res)
 }
@@ -324,7 +324,7 @@ async fn live_bytes(
     let mut res = ServeFile::new(path)
         .oneshot(req)
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .unwrap_or_else(|e| match e {})
         .map(Body::new);
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
     Ok(res)
