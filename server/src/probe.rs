@@ -25,8 +25,8 @@ pub struct MediaInfo {
     pub probe_version: u32,
 }
 
-/// 1: audio profiles ("DTS-HD MA", Atmos).
-pub const PROBE_VERSION: u32 = 1;
+/// 1: audio profiles ("DTS-HD MA", Atmos). 2: audio channel layouts.
+pub const PROBE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoStream {
@@ -60,6 +60,9 @@ pub struct AudioStream {
     /// ffprobe's profile, e.g. "DTS-HD MA", "DTS-HD MA + DTS:X", "Dolby TrueHD + Dolby Atmos".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// ffprobe's channel layout, e.g. "5.1(side)", "7.1", "2.1"; None when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 impl AudioStream {
@@ -157,6 +160,7 @@ struct RawStream {
     bits_per_sample: Option<u32>,
     bit_rate: Option<String>,
     profile: Option<String>,
+    channel_layout: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
     #[serde(default)]
@@ -238,6 +242,7 @@ pub fn parse(json: &[u8]) -> Result<MediaInfo> {
                     bit_depth: s.bits_per_raw_sample.and_then(|b| b.parse().ok()).or(s.bits_per_sample).filter(|&b| b > 0),
                     bit_rate: s.bit_rate.and_then(|b| b.parse().ok()),
                     profile: s.profile.filter(|p| !p.is_empty() && p != "unknown"),
+                    layout: s.channel_layout.filter(|l| !l.is_empty() && l != "unknown"),
                 })
             }
             _ => {}
