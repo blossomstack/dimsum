@@ -54,7 +54,7 @@ pub struct LiveSession {
     url: String,
     user_agent: Option<String>,
     referrer: Option<String>,
-    iptv: Option<Arc<crate::iptv::Iptv>>,
+    iptv: Option<Arc<crate::iptv::IptvClient>>,
     dir: PathBuf,
     proc: tokio::sync::Mutex<Option<LiveProc>>,
     last_used: Mutex<Instant>,
@@ -233,7 +233,7 @@ impl Hls {
         self.reap_idle(IDLE).await;
     }
 
-    pub(crate) async fn reap_idle(&self, after: Duration) {
+    pub async fn reap_idle(&self, after: Duration) {
         let idle: Vec<Arc<Session>> = {
             let mut sessions = self.sessions.lock().unwrap();
             let ids: Vec<String> = sessions.iter()
@@ -279,7 +279,7 @@ impl Hls {
         url: &str,
         user_agent: Option<&str>,
         referrer: Option<&str>,
-        iptv: Option<Arc<crate::iptv::Iptv>>,
+        iptv: Option<Arc<crate::iptv::IptvClient>>,
     ) -> Result<Arc<LiveSession>> {
         let mut hasher = Sha256::new();
         hasher.update(url.as_bytes());
@@ -1147,7 +1147,7 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let iptv = Arc::new(crate::iptv::Iptv::new(std::sync::Arc::new(crate::sqlite::Sqlite::memory()), None, dir.path().join("logos")).unwrap());
+        let iptv = Arc::new(crate::iptv::IptvClient::new(None, dir.path().join("logos")).unwrap());
         let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), Encoder::Software).unwrap();
         let session = hls
             .live_session(7, &format!("http://{addr}/live.ts"), None, None, Some(iptv))

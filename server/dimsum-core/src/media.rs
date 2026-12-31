@@ -20,7 +20,7 @@ use crate::subs::Subtitle;
 #[async_trait]
 pub trait MediaWorker: Send + Sync {
     /// The video encoder transcodes use, for `/api/server`.
-    fn encoder(&self) -> &'static str;
+    fn encoder(&self) -> &str;
 
     /// What ffprobe says about a file.
     async fn probe(&self, path: &Path) -> Result<MediaInfo>;
@@ -39,14 +39,14 @@ pub trait MediaWorker: Send + Sync {
 
     /// The HLS session for this item, output and device, made on first use.
     /// `keyframes` is only consulted for a stream-copied video.
-    fn hls_session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>, device: &str) -> Result<Arc<dyn HlsSession>>;
+    async fn hls_session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>, device: &str) -> Result<Arc<dyn HlsSession>>;
     /// A session made earlier, while it is open.
-    fn hls_get(&self, id: &str) -> Option<Arc<dyn HlsSession>>;
+    async fn hls_get(&self, id: &str) -> Option<Arc<dyn HlsSession>>;
     /// An on-demand live repackaging session for an IPTV channel. When `piped`, upstream
     /// bytes come through the IPTV client (outbound proxy, sanitized headers).
-    fn live_session(&self, channel_id: i64, url: &str, user_agent: Option<&str>, referrer: Option<&str>, piped: bool) -> Result<Arc<dyn LiveSession>>;
+    async fn live_session(&self, channel_id: i64, url: &str, user_agent: Option<&str>, referrer: Option<&str>, piped: bool) -> Result<Arc<dyn LiveSession>>;
     /// A live session made earlier, while it is open.
-    fn live_get(&self, id: &str) -> Option<Arc<dyn LiveSession>>;
+    async fn live_get(&self, id: &str) -> Option<Arc<dyn LiveSession>>;
 
     /// IPTV traffic leaves through an outbound proxy.
     fn iptv_has_proxy(&self) -> bool;
@@ -64,8 +64,8 @@ pub trait HlsSession: Send + Sync {
     fn id(&self) -> &str;
     fn segments(&self) -> usize;
     /// `query` is appended to every URL in it (the viewer's token).
-    fn master_playlist(&self, query: &str) -> String;
-    fn media_playlist(&self, query: &str) -> String;
+    async fn master_playlist(&self, query: &str) -> Result<String>;
+    async fn media_playlist(&self, query: &str) -> Result<String>;
     /// Path of a finished segment (`Some(n)`) or the init segment (`None`), waiting for it.
     async fn file(&self, segment: Option<usize>) -> Result<PathBuf>;
 }
@@ -77,7 +77,7 @@ pub trait LiveSession: Send + Sync {
     /// The current playlist, with `query` (the viewer's token) on every segment URL.
     async fn playlist(&self, query: &str) -> Result<String>;
     /// Path to a `.ts` segment, if it exists and has a safe name.
-    fn segment(&self, name: &str) -> Option<PathBuf>;
+    async fn segment(&self, name: &str) -> Option<PathBuf>;
 }
 
 /// An upstream IPTV response, its body not read yet.

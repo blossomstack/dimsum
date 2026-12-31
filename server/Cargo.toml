@@ -1,5 +1,5 @@
 [workspace]
-members = ["dimsum-core", "dimsum"]
+members = ["dimsum-core", "dimsum-media-worker", "dimsum"]
 resolver = "3"
 
 [workspace.package]
@@ -8,6 +8,7 @@ edition = "2024"
 
 [workspace.dependencies]
 dimsum-core = { path = "dimsum-core" }
+dimsum-media-worker = { path = "dimsum-media-worker" }
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 async-trait = "0.1"

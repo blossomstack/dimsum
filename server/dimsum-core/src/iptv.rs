@@ -657,6 +657,8 @@ pub async fn read_capped_body(res: Upstream, max_bytes: usize) -> Result<Vec<u8>
     Ok(buf)
 }
 
+const SIGNER_META_KEY: &str = "iptv_hmac_key";
+
 /// Signs the upstream URLs a rewritten manifest sends players to, so `/proxy` fetches
 /// only what this server handed out.
 pub struct Signer {
@@ -669,6 +671,23 @@ impl Signer {
         let mut hmac_key = [0u8; 32];
         getrandom::fill(&mut hmac_key).map_err(|e| anyhow::anyhow!("generating IPTV HMAC key: {e}"))?;
         Ok(Self { hmac_key })
+    }
+
+    /// Build a signer from an explicit 32-byte key.
+    pub fn from_key(hmac_key: [u8; 32]) -> Self {
+        Self { hmac_key }
+    }
+
+    /// Load the 32-byte HMAC key from `Store`, or generate and persist one if absent.
+    pub fn load_or_create(db: &dyn crate::db::Store) -> Result<Self> {
+        if let Some(hex) = db.get_meta(SIGNER_META_KEY)?
+            && let Some(key) = decode_hex_32(&hex)
+        {
+            return Ok(Self { hmac_key: key });
+        }
+        let signer = Self::new()?;
+        db.set_meta(SIGNER_META_KEY, &hex_lower(&signer.hmac_key))?;
+        Ok(signer)
     }
 
     /// Compute an HMAC-SHA256 hex signature binding `(channel_id, url)` to this server process.
@@ -778,6 +797,29 @@ pub fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// RFC 3986 percent-encoding for URL query parameter values.

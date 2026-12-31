@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 const TEXT_CODECS: &[&str] = &["subrip", "ass", "ssa", "mov_text", "webvtt", "text"];
 const SIDECAR_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Subtitle {
     /// "e<stream index>" inside the file, "x<n>" for the n-th file beside it.
     pub id: String,

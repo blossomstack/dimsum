@@ -1,0 +1,16 @@
+//! Native media worker library for Dimsum:
+//! - ffmpeg/ffprobe/VAAPI execution (`art`, `encoder`, `hls`, `probe`, `subs`)
+//! - IPTV outbound HTTP client (`iptv`)
+//! - In-process `MediaWorker` implementation (`local::Local`)
+//! - HTTP server exposing the worker (`server`) and HTTP client (`client::RemoteMediaWorker`)
+
+pub mod art;
+pub mod client;
+pub mod encoder;
+pub mod hls;
+pub mod iptv;
+pub mod local;
+pub mod probe;
+pub mod server;
+pub mod subs;
+pub mod wire;

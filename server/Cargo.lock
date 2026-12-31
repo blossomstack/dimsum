@@ -391,6 +391,7 @@ dependencies = [
  "axum",
  "clap",
  "dimsum-core",
+ "dimsum-media-worker",
  "getrandom 0.4.4",
  "if-addrs",
  "mdns-sd",
@@ -428,11 +429,31 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "tower",
- "tower-http 0.7.1",
  "tracing",
  "url",
  "walkdir",
+]
+
+[[package]]
+name = "dimsum-media-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "dimsum-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

@@ -1,16 +1,11 @@
-mod art;
 mod discover;
-mod encoder;
-mod hls;
+mod files;
 mod iptv;
 mod jobs;
 mod outbound;
-mod probe;
 mod sqlite;
-mod subs;
 #[cfg(test)]
 mod tests;
-mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +18,7 @@ use dimsum_core::config::{self, Config};
 use dimsum_core::covers::Covers;
 use dimsum_core::db::Db;
 use dimsum_core::scan;
+use dimsum_media_worker::{encoder, hls, local};
 use tower_http::trace::TraceLayer;
 
 /// Dimsum media server.
@@ -120,15 +116,18 @@ async fn main() -> Result<()> {
 
 /// The app on this machine: ffmpeg, tokio jobs and the IPTV client behind the core's seams.
 fn app(config: Config, db: Db, hls: Arc<hls::Hls>, covers: Arc<Covers>, iptv: Arc<iptv::Iptv>) -> Result<Arc<App>> {
-    let media = Arc::new(worker::Local::new(&config.ffmpeg, hls, iptv.clone()));
+    let media = Arc::new(local::Local::new(&config.ffmpeg, hls, iptv.client()));
+    let files = Arc::new(files::LocalFiles);
     let jobs = Arc::new(jobs::Tokio::new(iptv, covers.clone()));
+    let signer = dimsum_core::iptv::Signer::load_or_create(&*db)?;
     let app = Arc::new(App {
         config,
         db,
         media,
+        files,
         jobs: jobs.clone(),
         covers,
-        signer: dimsum_core::iptv::Signer::new()?,
+        signer,
         scanning: Default::default(),
         keyframe_index: Default::default(),
         throttle: Default::default(),
