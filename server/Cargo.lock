@@ -104,6 +104,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-trait"
+version = "0.1.95"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -376,14 +387,13 @@ name = "dimsum"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2",
+ "async-trait",
  "axum",
  "clap",
- "flate2",
+ "dimsum-core",
  "getrandom 0.4.4",
  "if-addrs",
  "mdns-sd",
- "regex",
  "reqwest",
  "rusqlite",
  "serde",
@@ -397,6 +407,31 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "dimsum-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "axum",
+ "flate2",
+ "getrandom 0.4.4",
+ "http-body-util",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "url",
  "walkdir",
 ]
 

@@ -83,6 +83,12 @@ impl HlsPlan {
     }
 }
 
+/// `device` tells apart players of the same output (see `MediaWorker::hls_session`). The id
+/// starts with the item id, which the API checks access against.
+pub fn session_id(item: i64, plan: &HlsPlan, device: &str) -> String {
+    format!("{item}-{}-{device}", plan.key())
+}
+
 const DIRECT_AUDIO: &[&str] = &["aac", "ac3", "eac3", "mp3", "alac", "flac"];
 const HLS_AUDIO: &[&str] = &["aac", "ac3", "eac3"];
 /// Below this cap, lossless surround (~3–6 Mbps) gives way to Dolby Digital Plus.

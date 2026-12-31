@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use tokio::process::Command;
 
-use crate::config::Ffmpeg;
+use dimsum_core::config::Ffmpeg;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Encoder {

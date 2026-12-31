@@ -126,9 +126,9 @@ impl Config {
 }
 
 /// Validate that `raw` is a supported outbound proxy URL (`http://`, `https://`,
-/// `socks5://`, `socks5h://`) accepted by `reqwest::Proxy::all`.
+/// `socks5://`, `socks5h://`) with a host. The native IPTV client builds its proxy from it.
 pub fn validate_iptv_proxy(raw: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(raw).context("invalid iptv_proxy URL")?;
+    let parsed = url::Url::parse(raw).context("invalid iptv_proxy URL")?;
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" => {}
         scheme => anyhow::bail!(
@@ -137,13 +137,12 @@ pub fn validate_iptv_proxy(raw: &str) -> Result<()> {
         ),
     }
     anyhow::ensure!(parsed.host_str().is_some_and(|h| !h.is_empty()), "iptv_proxy URL must include a host");
-    reqwest::Proxy::all(raw).context("invalid iptv_proxy URL")?;
     Ok(())
 }
 
 /// Format a proxy URL for logs without credentials, path, or query (`scheme://host[:port]`).
 pub fn redact_proxy_url(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
+    match url::Url::parse(raw) {
         Ok(u) => {
             let host = u.host_str().unwrap_or("<unknown>");
             match u.port() {
@@ -161,7 +160,7 @@ mod tests {
 
     #[test]
     fn parses_example() {
-        let c: Config = serde_json::from_str(include_str!("../../dimsum.example.json")).unwrap();
+        let c: Config = serde_json::from_str(include_str!("../../../dimsum.example.json")).unwrap();
         assert_eq!(c.libraries.len(), 2);
         assert_eq!(c.libraries[1].name, "Music");
         assert_eq!(c.ffmpeg.hwaccel, "auto");

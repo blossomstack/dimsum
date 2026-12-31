@@ -1,11 +1,9 @@
 //! What ffprobe tells us about a file, reduced to what playback decisions need.
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MediaInfo {
@@ -179,20 +177,6 @@ struct RawFormat {
     tags: HashMap<String, String>,
 }
 
-pub async fn probe(ffprobe: &str, path: &Path) -> Result<MediaInfo> {
-    let out = Command::new(ffprobe)
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-        .arg(path)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("running {ffprobe}"))?;
-    if !out.status.success() {
-        bail!("ffprobe failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    parse(&out.stdout)
-}
-
 pub fn parse(json: &[u8]) -> Result<MediaInfo> {
     let raw: Raw = serde_json::from_slice(json)?;
     let format = raw.format.context("ffprobe returned no format")?;
@@ -265,34 +249,8 @@ pub struct Keyframes {
     pub delay: Option<f64>,
 }
 
-pub async fn keyframes(ffprobe: &str, path: &Path) -> Result<Keyframes> {
-    packets(ffprobe, path, None).await
-}
-
-/// Only `delay`, from the first packets: for keyframes cached before it was kept.
-pub async fn video_delay(ffprobe: &str, path: &Path) -> Result<f64> {
-    Ok(packets(ffprobe, path, Some("%+#16")).await?.delay.unwrap_or(0.0))
-}
-
-async fn packets(ffprobe: &str, path: &Path, interval: Option<&str>) -> Result<Keyframes> {
-    let out = Command::new(ffprobe)
-        .args([
-            "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "packet=pts_time,dts_time,size,flags", "-of", "compact=p=0",
-        ])
-        .args(interval.map(|i| ["-read_intervals", i]).into_iter().flatten())
-        .arg(path)
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if !out.status.success() {
-        bail!("ffprobe keyframes failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(parse_packets(&String::from_utf8_lossy(&out.stdout)))
-}
-
 /// Lines like `pts_time=1.001|size=5120|flags=K__`, in decode order.
-fn parse_packets(text: &str) -> Keyframes {
+pub fn parse_packets(text: &str) -> Keyframes {
     let mut groups: Vec<(f64, u64)> = Vec::new();
     let mut before_first = 0;
     let mut delay = None;

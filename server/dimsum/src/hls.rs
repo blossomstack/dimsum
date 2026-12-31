@@ -24,10 +24,11 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command};
 
-use crate::db::Item;
+use dimsum_core::db::Item;
 use crate::encoder::Encoder;
-use crate::playback::{AudioMode, HlsPlan, VideoMode};
-use crate::probe::Keyframes;
+use dimsum_core::playback::session_id;
+use dimsum_core::playback::{AudioMode, HlsPlan, VideoMode};
+use dimsum_core::probe::Keyframes;
 
 pub const GOP: u32 = 6;
 const IDLE: Duration = Duration::from_secs(120);
@@ -169,7 +170,7 @@ impl Hls {
         let source_audio = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i));
         let audio_codec = source_audio.map(|a| a.codec.clone());
         let audio_bits = source_audio.and_then(|a| a.bit_depth);
-        let flac_layout = source_audio.and_then(crate::playback::flac_layout);
+        let flac_layout = source_audio.and_then(dimsum_core::playback::flac_layout);
         let session = Arc::new(Session {
             id: id.clone(),
             path: PathBuf::from(&item.path),
@@ -573,12 +574,6 @@ impl Session {
     }
 }
 
-/// `device` tells apart players of the same output (see `Hls::session`). The id starts with
-/// the item id, which the API checks access against.
-pub fn session_id(item: i64, plan: &HlsPlan, device: &str) -> String {
-    format!("{item}-{}-{device}", plan.key())
-}
-
 /// Copy mode: ffmpeg is told to cut at every keyframe (`-hls_time` ~0), so the
 /// segments are exactly the keyframe intervals whichever keyframe a run starts at.
 pub fn keyframe_bounds(keyframes: &[f64], duration: f64) -> Vec<f64> {
@@ -838,7 +833,7 @@ mod tests {
         let info = crate::probe::probe("ffprobe", &src).await.unwrap();
         let keyframes = crate::probe::keyframes("ffprobe", &src).await.unwrap();
         let item = Item { id: 1, path: src.to_string_lossy().into(), duration: info.duration, info: info.clone(), ..Default::default() };
-        let crate::playback::Plan::Hls(plan) = crate::playback::plan(&info, &Default::default()) else { panic!("expected HLS") };
+        let dimsum_core::playback::Plan::Hls(plan) = dimsum_core::playback::plan(&info, &Default::default()) else { panic!("expected HLS") };
         assert_eq!(plan.audio.map(|(_, m)| m), Some(AudioMode::Copy));
 
         let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
@@ -865,7 +860,7 @@ mod tests {
     fn overlapping_runs_and_pruning_leave_one_copy() {
         let dir = tempfile::tempdir().unwrap();
         let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
-        let info = crate::probe::MediaInfo { duration: 60.0, ..Default::default() };
+        let info = dimsum_core::probe::MediaInfo { duration: 60.0, ..Default::default() };
         let item = Item { id: 3, path: "/x.avi".into(), info, ..Default::default() };
         let plan = HlsPlan { video: Some(VideoMode::Encode { height: 480, bitrate: 1_000_000 }), audio: None };
         let s = hls.session(&item, plan.clone(), None, "d").unwrap();
@@ -954,8 +949,8 @@ mod tests {
         // As `api::keyframes` keeps them: from the file's start (MPEG-TS starts at 1.4 s).
         keyframes.times.iter_mut().for_each(|t| *t -= info.start_time);
         let item = Item { id: 2, path: src.to_string_lossy().into(), duration: info.duration, info: info.clone(), ..Default::default() };
-        let req = crate::playback::Request { mode: Some("hls".into()), audio_caps: caps.map(String::from), ..Default::default() };
-        let crate::playback::Plan::Hls(plan) = crate::playback::plan(&info, &req) else { panic!("expected HLS") };
+        let req = dimsum_core::playback::Request { mode: Some("hls".into()), audio_caps: caps.map(String::from), ..Default::default() };
+        let dimsum_core::playback::Plan::Hls(plan) = dimsum_core::playback::plan(&info, &req) else { panic!("expected HLS") };
         assert!(matches!(plan.video, Some(VideoMode::Copy { .. })), "{:?}", plan.video);
         assert_eq!(plan.audio.map(|(_, m)| m), Some(mode));
 
@@ -1152,7 +1147,7 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let iptv = Arc::new(crate::iptv::Iptv::new(crate::db::Db::memory(), None, dir.path().join("logos")).unwrap());
+        let iptv = Arc::new(crate::iptv::Iptv::new(std::sync::Arc::new(crate::sqlite::Sqlite::memory()), None, dir.path().join("logos")).unwrap());
         let hls = Hls::new(dir.path().join("hls"), "ffmpeg".into(), Encoder::Software).unwrap();
         let session = hls
             .live_session(7, &format!("http://{addr}/live.ts"), None, None, Some(iptv))
