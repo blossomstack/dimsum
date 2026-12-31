@@ -46,6 +46,9 @@ pub trait Store: Send + Sync {
     /// Bumped when the rules that describe files change, so the catalog is redone once.
     fn catalog_version(&self) -> Result<i64>;
     fn set_catalog_version(&self, v: i64) -> Result<()>;
+    /// Persistent key-value metadata (e.g. IPTV HMAC signing key).
+    fn get_meta(&self, key: &str) -> Result<Option<String>>;
+    fn set_meta(&self, key: &str, value: &str) -> Result<()>;
     fn has_owner(&self) -> Result<bool>;
     fn viewers(&self) -> Result<Vec<Viewer>>;
     fn viewer(&self, id: i64) -> Result<Option<Viewer>>;

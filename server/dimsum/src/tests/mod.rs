@@ -2,3 +2,4 @@
 
 mod api;
 mod scan;
+mod worker;

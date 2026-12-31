@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 dimsum-core.workspace = true
+dimsum-media-worker.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, features = ["default"] }

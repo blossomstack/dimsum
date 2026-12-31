@@ -3,15 +3,12 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tower::ServiceExt;
-use tower_http::services::ServeFile;
 
 use crate::albums;
 use crate::art;
@@ -19,6 +16,7 @@ use crate::auth::{self, Access, Owner, Throttle};
 use crate::config::Config;
 use crate::covers::Covers;
 use crate::db::{Db, Favorite, IptvChannelFilter, IptvGroup, IptvNext, IptvNow, IptvSource, IptvSourceSummary, Item, Recent, Sort};
+use crate::files::FileServer;
 use crate::iptv;
 use crate::jobs::Jobs;
 use crate::media::{HlsSession, MediaWorker};
@@ -30,6 +28,7 @@ pub struct App {
     pub config: Config,
     pub db: Db,
     pub media: Arc<dyn MediaWorker>,
+    pub files: Arc<dyn FileServer>,
     pub jobs: Arc<dyn Jobs>,
     pub covers: Arc<Covers>,
     /// Signs the upstream URLs rewritten IPTV manifests point at.
@@ -729,7 +728,7 @@ async fn play(access: Access, State(app): Shared, Path(id): Path<i64>, Query(req
                 Some(VideoMode::Copy { .. }) => Some(keyframes(&app, &it).await?),
                 _ => None,
             };
-            let session = app.media.hls_session(&it, plan, keyframes.as_ref(), &device(&access))?;
+            let session = app.media.hls_session(&it, plan, keyframes.as_ref(), &device(&access)).await?;
             json!({ "mode": "hls", "url": format!("/api/hls/{}/master.m3u8{q}", session.id()) })
         }
     };
@@ -759,7 +758,7 @@ async fn reopen_session(app: &App, access: &Access, it: &Item, id: &str) -> Resu
             _ => None,
         };
         tracing::info!(session = %id, "reopening session");
-        return Ok(app.media.hls_session(it, plan, keyframes.as_ref(), &device)?);
+        return Ok(app.media.hls_session(it, plan, keyframes.as_ref(), &device).await?);
     }
     Err(not_found("session"))
 }
@@ -867,9 +866,9 @@ async fn subtitle(access: Access, State(app): Shared, Path((id, sub)): Path<(i64
     Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], body).into_response())
 }
 
-async fn serve(path: PathBuf, req: Request) -> Result<Response> {
+async fn serve(app: &App, path: PathBuf, req: Request) -> Result<Response> {
     let fixed = content_type(&path);
-    let mut res = ServeFile::new(path).oneshot(req).await?.map(Body::new);
+    let mut res = app.files.serve_file(&path, req).await?;
     if let Some(ty) = fixed {
         res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(ty));
     }
@@ -885,14 +884,14 @@ fn content_type(path: &std::path::Path) -> Option<&'static str> {
 }
 
 async fn file(access: Access, State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
-    serve(PathBuf::from(load(&app, &access, id)?.path), req).await
+    serve(&app, PathBuf::from(load(&app, &access, id)?.path), req).await
 }
 
 async fn audio(access: Access, State(app): Shared, Path(id): Path<i64>, req: Request) -> Result<Response> {
     let it = load(&app, &access, id)?;
     let dest = cache_dir(&app, "audio")?.join(format!("{id}-{}.m4a", it.mtime));
     app.media.audio_aac(std::path::Path::new(&it.path), &dest).await?;
-    serve(dest, req).await
+    serve(&app, dest, req).await
 }
 
 #[derive(Deserialize)]
@@ -924,7 +923,7 @@ async fn image(access: Access, State(app): Shared, Path(id): Path<i64>, Query(q)
             }
         }
     };
-    serve(path, req).await
+    serve(&app, path, req).await
 }
 
 #[derive(Deserialize)]
@@ -957,7 +956,7 @@ fn cache_dir(app: &App, name: &str) -> Result<PathBuf> {
 
 async fn hls_file(access: Access, State(app): Shared, Path((session, name)): Path<(String, String)>, req: Request) -> Result<Response> {
     if session.starts_with("live-") {
-        let s = app.media.live_get(&session).ok_or_else(|| not_found("session"))?;
+        let s = app.media.live_get(&session).await.ok_or_else(|| not_found("session"))?;
         let q = access.query();
         if name == "index.m3u8" {
             let body = s.playlist(&q).await?;
@@ -970,8 +969,8 @@ async fn hls_file(access: Access, State(app): Shared, Path((session, name)): Pat
             )
                 .into_response());
         }
-        let seg = s.segment(&name).ok_or_else(|| not_found("segment"))?;
-        let mut res = ServeFile::new(seg).oneshot(req).await?.map(Body::new);
+        let seg = s.segment(&name).await.ok_or_else(|| not_found("segment"))?;
+        let mut res = app.files.serve_file(&seg, req).await?;
         res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("video/mp2t"));
         return Ok(res);
     }
@@ -979,22 +978,22 @@ async fn hls_file(access: Access, State(app): Shared, Path((session, name)): Pat
     // Session ids start with the item id; sessions are shared, so check this viewer's access.
     let item_id: i64 = session.split('-').next().and_then(|n| n.parse().ok()).ok_or_else(|| not_found("session"))?;
     let it = load(&app, &access, item_id)?;
-    let s = match app.media.hls_get(&session) {
+    let s = match app.media.hls_get(&session).await {
         Some(s) => s,
         None => reopen_session(&app, &access, &it, &session).await?,
     };
     let playlist = |body: String| ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], body).into_response();
     let q = access.query();
     match name.as_str() {
-        "master.m3u8" => Ok(playlist(s.master_playlist(&q))),
-        "main.m3u8" => Ok(playlist(s.media_playlist(&q))),
-        "init.mp4" => serve(s.file(None).await?, req).await,
+        "master.m3u8" => Ok(playlist(s.master_playlist(&q).await?)),
+        "main.m3u8" => Ok(playlist(s.media_playlist(&q).await?)),
+        "init.mp4" => serve(&app, s.file(None).await?, req).await,
         other => {
             let n: usize = other.strip_suffix(".m4s").and_then(|n| n.parse().ok()).ok_or_else(|| not_found("file"))?;
             if n >= s.segments() {
                 return Err(not_found("segment"));
             }
-            serve(s.file(Some(n)).await?, req).await
+            serve(&app, s.file(Some(n)).await?, req).await
         }
     }
 }
@@ -1294,7 +1293,7 @@ async fn iptv_play(access: Access, State(app): Shared, Path(id): Path<i64>) -> R
             ch.user_agent.as_deref(),
             ch.referrer.as_deref(),
             true,
-        )?;
+        ).await?;
         return Ok(Json(json!({
             "mode": "hls",
             "url": format!("/api/hls/{}/index.m3u8{q}", session.id()),
@@ -1303,7 +1302,7 @@ async fn iptv_play(access: Access, State(app): Shared, Path(id): Path<i64>) -> R
     if iptv::is_direct_hls(&ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref()) {
         return Ok(Json(json!({ "mode": "direct", "url": ch.url })));
     }
-    let session = app.media.live_session(ch.id, &ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref(), false)?;
+    let session = app.media.live_session(ch.id, &ch.url, ch.user_agent.as_deref(), ch.referrer.as_deref(), false).await?;
     Ok(Json(json!({
         "mode": "hls",
         "url": format!("/api/hls/{}/index.m3u8{q}", session.id()),

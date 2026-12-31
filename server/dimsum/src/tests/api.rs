@@ -15,8 +15,8 @@ use dimsum_core::db::{Db, Favorite, IptvChannelFilter, Item};
 use serde_json::json;
 use tower::ServiceExt;
 
-use crate::encoder::Encoder;
-use crate::hls::Hls;
+use dimsum_media_worker::encoder::Encoder;
+use dimsum_media_worker::hls::Hls;
 use crate::iptv::Iptv;
 use crate::outbound::Http;
 use crate::sqlite::Sqlite;

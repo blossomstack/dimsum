@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::art::Thumbs;
 use crate::hls::{self, Hls};
-use crate::iptv::Iptv;
+use crate::iptv::IptvClient;
 use crate::{probe, subs};
 
 pub struct Local {
@@ -25,18 +25,18 @@ pub struct Local {
     ffprobe: String,
     hls: Arc<Hls>,
     thumbs: Thumbs,
-    iptv: Arc<Iptv>,
+    iptv: Arc<IptvClient>,
 }
 
 impl Local {
-    pub fn new(ffmpeg: &Ffmpeg, hls: Arc<Hls>, iptv: Arc<Iptv>) -> Self {
+    pub fn new(ffmpeg: &Ffmpeg, hls: Arc<Hls>, iptv: Arc<IptvClient>) -> Self {
         Self { ffmpeg: ffmpeg.ffmpeg.clone(), ffprobe: ffmpeg.ffprobe.clone(), hls, thumbs: Thumbs::default(), iptv }
     }
 }
 
 #[async_trait]
 impl MediaWorker for Local {
-    fn encoder(&self) -> &'static str {
+    fn encoder(&self) -> &str {
         self.hls.encoder().name()
     }
 
@@ -68,23 +68,23 @@ impl MediaWorker for Local {
         hls::audio_aac(&self.ffmpeg, src, dest).await
     }
 
-    fn hls_session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>, device: &str) -> Result<Arc<dyn HlsSession>> {
+    async fn hls_session(&self, item: &Item, plan: HlsPlan, keyframes: Option<&Keyframes>, device: &str) -> Result<Arc<dyn HlsSession>> {
         let session = self.hls.session(item, plan, keyframes, device)?;
         Ok(Arc::new(Vod { hls: self.hls.clone(), session }))
     }
 
-    fn hls_get(&self, id: &str) -> Option<Arc<dyn HlsSession>> {
+    async fn hls_get(&self, id: &str) -> Option<Arc<dyn HlsSession>> {
         let session = self.hls.get(id)?;
         Some(Arc::new(Vod { hls: self.hls.clone(), session }))
     }
 
-    fn live_session(&self, channel_id: i64, url: &str, user_agent: Option<&str>, referrer: Option<&str>, piped: bool) -> Result<Arc<dyn LiveSession>> {
+    async fn live_session(&self, channel_id: i64, url: &str, user_agent: Option<&str>, referrer: Option<&str>, piped: bool) -> Result<Arc<dyn LiveSession>> {
         let iptv = piped.then(|| self.iptv.clone());
         let session = self.hls.live_session(channel_id, url, user_agent, referrer, iptv)?;
         Ok(Arc::new(Live { hls: self.hls.clone(), session }))
     }
 
-    fn live_get(&self, id: &str) -> Option<Arc<dyn LiveSession>> {
+    async fn live_get(&self, id: &str) -> Option<Arc<dyn LiveSession>> {
         let session = self.hls.get_live(id)?;
         Some(Arc::new(Live { hls: self.hls.clone(), session }))
     }
@@ -134,12 +134,12 @@ impl HlsSession for Vod {
         self.session.segments()
     }
 
-    fn master_playlist(&self, query: &str) -> String {
-        self.session.master_playlist(query)
+    async fn master_playlist(&self, query: &str) -> Result<String> {
+        Ok(self.session.master_playlist(query))
     }
 
-    fn media_playlist(&self, query: &str) -> String {
-        self.session.media_playlist(query)
+    async fn media_playlist(&self, query: &str) -> Result<String> {
+        Ok(self.session.media_playlist(query))
     }
 
     async fn file(&self, segment: Option<usize>) -> Result<PathBuf> {
@@ -162,7 +162,7 @@ impl LiveSession for Live {
         self.hls.live_playlist(&self.session, query).await
     }
 
-    fn segment(&self, name: &str) -> Option<PathBuf> {
+    async fn segment(&self, name: &str) -> Option<PathBuf> {
         self.hls.live_segment(&self.session, name)
     }
 }

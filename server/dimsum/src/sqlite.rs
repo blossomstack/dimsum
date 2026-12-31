@@ -107,6 +107,10 @@ CREATE TABLE IF NOT EXISTS iptv_favorites (
     added INTEGER NOT NULL,
     PRIMARY KEY (viewer_id, channel_id)
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ";
 
 /// Columns added after the first release, created on catalogs that predate them.
@@ -471,6 +475,21 @@ impl Store for Sqlite {
 
     fn set_catalog_version(&self, v: i64) -> Result<()> {
         self.conn().execute_batch(&format!("PRAGMA user_version = {v}"))?;
+        Ok(())
+    }
+
+    fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
         Ok(())
     }
 
