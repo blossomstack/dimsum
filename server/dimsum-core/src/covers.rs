@@ -12,25 +12,26 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use axum::http::StatusCode;
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::db::Item;
+use crate::outbound::Outbound;
 
-const USER_AGENT: &str = concat!("dimsum/", env!("CARGO_PKG_VERSION"), " (https://github.com/blossomstack/dimsum)");
+/// What lookups say they are (MusicBrainz asks for a contact).
+pub const USER_AGENT: &str = concat!("dimsum/", env!("CARGO_PKG_VERSION"), " (https://github.com/blossomstack/dimsum)");
 const DEFAULT_ITUNES_BASE: &str = "https://itunes.apple.com";
 const DEFAULT_MB_BASE: &str = "https://musicbrainz.org";
 const DEFAULT_CAA_BASE: &str = "https://coverartarchive.org";
 const DEFAULT_MISS_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const DEFAULT_JOB_INTERVAL: Duration = Duration::from_secs(1);
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const IMAGE_EXTS: &[&str] = &["jpg", "png", "webp"];
 
@@ -51,7 +52,7 @@ struct QueueState {
 
 pub struct Covers {
     dir: PathBuf,
-    client: reqwest::Client,
+    client: Arc<dyn Outbound>,
     itunes_base: String,
     mb_base: String,
     caa_base: String,
@@ -63,9 +64,10 @@ pub struct Covers {
 }
 
 impl Covers {
-    pub fn new(dir: PathBuf) -> Result<Self> {
+    pub fn new(dir: PathBuf, client: Arc<dyn Outbound>) -> Result<Self> {
         Self::with_options(
             dir,
+            client,
             DEFAULT_ITUNES_BASE.into(),
             DEFAULT_MB_BASE.into(),
             DEFAULT_CAA_BASE.into(),
@@ -76,17 +78,13 @@ impl Covers {
 
     pub fn with_options(
         dir: PathBuf,
+        client: Arc<dyn Outbound>,
         itunes_base: String,
         mb_base: String,
         caa_base: String,
         miss_ttl: Duration,
         job_interval: Duration,
     ) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .timeout(HTTP_TIMEOUT)
-            .build()?;
         Ok(Self {
             dir,
             client,
@@ -337,23 +335,10 @@ impl Covers {
                 if let Some(c) = country {
                     params.push(("country", c));
                 }
-                let resp = match self.client.get(&url).query(&params).send().await {
-                    Ok(r) => match r.error_for_status() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            last_err = Some(e.into());
-                            continue;
-                        }
-                    },
-                    Err(e) => {
-                        last_err = Some(e.into());
-                        continue;
-                    }
-                };
-                let body: ItunesResponse = match resp.json().await {
+                let body: ItunesResponse = match self.get_json(&url, &params, &[]).await {
                     Ok(b) => b,
                     Err(e) => {
-                        last_err = Some(e.into());
+                        last_err = Some(e);
                         continue;
                     }
                 };
@@ -405,15 +390,9 @@ impl Covers {
             None => format!("releasegroup:\"{}\"", escape_lucene(&cleaned_album)),
         };
         let url = format!("{}/ws/2/release-group/", self.mb_base.trim_end_matches('/'));
-        let resp = self
-            .client
-            .get(&url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[("query", lucene.as_str()), ("fmt", "json"), ("limit", "5")])
-            .send()
-            .await?
-            .error_for_status()?;
-        let body: MbResponse = resp.json().await?;
+        let body: MbResponse = self
+            .get_json(&url, &[("query", lucene.as_str()), ("fmt", "json"), ("limit", "5")], &[("accept", "application/json")])
+            .await?;
 
         let mut scored: Vec<(f32, String)> = body
             .release_groups
@@ -464,23 +443,30 @@ impl Covers {
         *last = Some(tokio::time::Instant::now());
     }
 
+    /// GET `url` with `query` and decode the JSON it answers.
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, query: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<T> {
+        let url = url::Url::parse_with_params(url, query)?;
+        let resp = self.client.get(url.as_str(), headers).await?.error_for_status()?;
+        Ok(serde_json::from_slice(&resp.body)?)
+    }
+
     async fn download_image(&self, url: &str) -> Result<Option<(Vec<u8>, &'static str)>> {
-        let resp = self.client.get(url).send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let resp = self.client.get(url, &[]).await?;
+        if resp.status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let resp = resp.error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let bytes = resp.error_for_status()?.body;
         if bytes.len() > MAX_IMAGE_BYTES {
             return Ok(None);
         }
         let Some(ext) = detect_image_ext(&bytes) else {
             return Ok(None);
         };
-        Ok(Some((bytes.to_vec(), ext)))
+        Ok(Some((bytes, ext)))
     }
 
-    #[cfg(test)]
+    /// Runs every queued lookup now, for tests.
+    #[doc(hidden)]
     pub async fn drain_once(&self) -> usize {
         let mut count = 0;
         while let Some(job) = self.pop_next() {
@@ -898,8 +884,6 @@ struct MbArtist {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use axum::Router;
     use axum::extract::State;
@@ -1021,6 +1005,7 @@ mod tests {
 
         let covers = Covers::with_options(
             dir.path().join("albums"),
+            crate::outbound::testing::client(),
             base.clone(),
             base.clone(),
             base,
@@ -1075,6 +1060,7 @@ mod tests {
         let base = spawn_mock(mock).await;
         let covers = Covers::with_options(
             dir.path().join("albums"),
+            crate::outbound::testing::client(),
             base.clone(),
             base.clone(),
             base,
@@ -1109,6 +1095,7 @@ mod tests {
         let base = spawn_mock(mock).await;
         let covers = Covers::with_options(
             dir.path().join("albums"),
+            crate::outbound::testing::client(),
             base.clone(),
             base.clone(),
             base,
@@ -1183,6 +1170,7 @@ mod tests {
         let covers = Arc::new(
             Covers::with_options(
                 dir.path().join("albums"),
+                crate::outbound::testing::client(),
                 base.clone(),
                 base.clone(),
                 base,
@@ -1375,6 +1363,7 @@ mod tests {
 
         let covers = Covers::with_options(
             dir.path().join("albums"),
+            crate::outbound::testing::client(),
             base.clone(),
             base.clone(),
             base,

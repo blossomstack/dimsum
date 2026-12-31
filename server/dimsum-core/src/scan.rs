@@ -9,7 +9,8 @@ use walkdir::WalkDir;
 use crate::config::Library;
 use crate::db::{Db, Item};
 use crate::names;
-use crate::probe::{self, MediaInfo};
+use crate::media::MediaWorker;
+use crate::probe::MediaInfo;
 
 const VIDEO_EXT: &[&str] = &["mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "webm", "wmv", "mpg", "mpeg"];
 const AUDIO_EXT: &[&str] = &["flac", "mp3", "m4a", "aac", "alac", "ogg", "opus", "wav", "aiff", "aif", "wma"];
@@ -30,7 +31,7 @@ pub struct Summary {
 ///   newly added file appears at the top of Recently Added even with an old mtime.
 ///
 /// Rescans of an already catalogued path always keep its original `added`.
-pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
+pub async fn scan(db: &Db, media: &dyn MediaWorker, lib: &Library) -> Result<Summary> {
     let mut known = db.stamps(&lib.name)?;
     let initial = known.is_empty();
     let now = std::time::SystemTime::now()
@@ -61,7 +62,7 @@ pub async fn scan(db: &Db, ffprobe: &str, lib: &Library) -> Result<Summary> {
         if known.remove(&key) == Some((mtime, size)) {
             continue;
         }
-        match probe::probe(ffprobe, path).await {
+        match media.probe(path).await {
             Ok(info) => {
                 let mut item = describe(lib, path, info);
                 item.mtime = mtime;
@@ -338,15 +339,5 @@ mod tests {
         lossy.audio[0] = AudioStream { index: 0, codec: "mp3".into(), channels: 2, sample_rate: Some(44100), bit_depth: Some(16), bit_rate: Some(320_000), ..Default::default() };
         let q = describe(&lib(), Path::new("/media/a.mp3"), lossy).quality.unwrap();
         assert_eq!((q.lossless, q.bit_depth, q.bitrate), (false, None, Some(320_000)));
-    }
-
-    #[test]
-    fn redescribe_reclassifies_and_keeps_ids() {
-        let db = Db::memory();
-        db.upsert(&Item { library: "L".into(), kind: "movie".into(), path: "/media/Show/Show.S01E02.mkv".into(), title: "Show S01E02".into(), info: video(), ..Default::default() }).unwrap();
-        let id = db.items(0, "L").unwrap()[0].id;
-        assert_eq!(redescribe(&db, &[lib()]).unwrap(), 1);
-        let it = db.item(0, id).unwrap().unwrap();
-        assert_eq!((it.kind.as_str(), it.show.as_deref(), it.episode), ("episode", Some("Show"), Some(2)));
     }
 }

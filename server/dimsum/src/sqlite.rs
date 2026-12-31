@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
 
-use crate::probe::{Keyframes, MediaInfo};
+
+use dimsum_core::db::*;
+use dimsum_core::probe::{Keyframes, MediaInfo};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
@@ -142,82 +143,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
-
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
-pub struct Item {
-    pub id: i64,
-    pub library: String,
-    pub kind: String,
-    #[serde(skip)]
-    pub path: String,
-    #[serde(skip)]
-    pub mtime: i64,
-    #[serde(skip)]
-    pub size: i64,
-    pub title: String,
-    pub year: Option<i64>,
-    pub show: Option<String>,
-    pub season: Option<i64>,
-    pub episode: Option<i64>,
-    /// The track's own artist, featured artists included.
-    pub artist: Option<String>,
-    pub album: Option<String>,
-    /// Who the album is by; albums group on this. "Various Artists" for compilations.
-    pub album_artist: Option<String>,
-    /// As precise as the tags say: YYYY, YYYY-MM or YYYY-MM-DD.
-    pub release_date: Option<String>,
-    pub genre: Option<String>,
-    pub label: Option<String>,
-    pub composer: Option<String>,
-    /// Audio quality of a track.
-    pub quality: Option<crate::probe::Quality>,
-    pub disc: Option<i64>,
-    pub track: Option<i64>,
-    pub duration: f64,
-    #[serde(skip)]
-    pub info: MediaInfo,
-    /// Where playback stopped, in seconds.
-    pub position: f64,
-    pub watched: bool,
-    /// The viewer marked it a favorite.
-    pub favorite: bool,
-    /// Unix seconds it joined the catalog; see `scan::scan`.
-    pub added: i64,
-}
-
-/// Something a viewer marks as a favorite. Shows, albums and artists aren't
-/// rows in the catalog, so they're kept by name and survive any rescan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Favorite {
-    /// A film, episode or track.
-    Item { id: i64 },
-    Show { library: String, name: String },
-    /// Without a library, the album in any folder.
-    Album {
-        #[serde(default)]
-        library: Option<String>,
-        #[serde(default)]
-        album_artist: Option<String>,
-        album: String,
-    },
-    Artist { name: String },
-}
-
-impl Favorite {
-    /// (kind, item_id, library, artist, name) as stored.
-    fn key(&self) -> (&str, i64, &str, &str, &str) {
-        match self {
-            Favorite::Item { id } => ("item", *id, "", "", ""),
-            Favorite::Show { library, name } => ("show", 0, library, "", name),
-            Favorite::Album { library, album_artist, album } => {
-                ("album", 0, library.as_deref().unwrap_or(""), album_artist.as_deref().unwrap_or(""), album)
-            }
-            Favorite::Artist { name } => ("artist", 0, "", "", name),
-        }
-    }
-}
+pub struct Sqlite(Arc<Mutex<Connection>>);
 
 const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, coalesce(p.position, 0), coalesce(p.watched, 0), album_artist, release_date, genre, label, composer, f.item_id IS NOT NULL, coalesce(items.added, 0)";
 /// Items with one viewer's progress and favorites; ids are integers, so formatting them in is safe.
@@ -230,38 +156,6 @@ fn from(viewer: i64) -> String {
 
 const TITLE_ORDER: &str =
     "coalesce(show, album_artist, artist, ''), coalesce(album, ''), season, episode, disc, track, title COLLATE NOCASE";
-
-/// How a page of a folder's items is ordered.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Sort {
-    /// Shows, artists and albums together, as `GET /items` without paging.
-    Title,
-    /// Newest first.
-    Added,
-}
-
-/// An entry in Recently Added.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Recent {
-    Movie(Box<Item>),
-    Show(RecentShow),
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RecentShow {
-    pub library: String,
-    pub name: String,
-    /// When its newest episode was added.
-    pub added: i64,
-    /// The newest episode.
-    pub latest: i64,
-    /// The first episode, for `/image`.
-    pub cover: i64,
-    pub seasons: usize,
-    pub episodes: usize,
-}
 
 fn row(r: &Row) -> rusqlite::Result<Item> {
     let info: MediaInfo = serde_json::from_str(&r.get::<_, String>(16)?).unwrap_or_default();
@@ -297,7 +191,7 @@ fn row(r: &Row) -> rusqlite::Result<Item> {
     })
 }
 
-impl Db {
+impl Sqlite {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -317,9 +211,11 @@ impl Db {
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
 
+impl Store for Sqlite {
     /// (mtime, size) of every file already catalogued in a library.
-    pub fn stamps(&self, library: &str) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+    fn stamps(&self, library: &str) -> Result<std::collections::HashMap<String, (i64, i64)>> {
         let conn = self.conn();
         let mut st = conn.prepare("SELECT path, mtime, size FROM items WHERE library = ?1")?;
         let rows = st.query_map([library], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
@@ -327,7 +223,7 @@ impl Db {
     }
 
     /// Insert or refresh by path; the id of an existing path is kept.
-    pub fn upsert(&self, it: &Item) -> Result<()> {
+    fn upsert(&self, it: &Item) -> Result<()> {
         self.conn().execute(
             "INSERT INTO items (library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info,
                                 album_artist, release_date, genre, label, composer, added)
@@ -351,11 +247,11 @@ impl Db {
 
     /// Makes the next scan probe every track again, e.g. after probing learns new fields.
     /// Ids, and so watch data, stay.
-    pub fn reprobe_tracks(&self) -> Result<usize> {
+    fn reprobe_tracks(&self) -> Result<usize> {
         Ok(self.conn().execute("UPDATE items SET mtime = -1 WHERE kind = 'track'", [])?)
     }
 
-    pub fn remove_paths(&self, paths: &[String]) -> Result<()> {
+    fn remove_paths(&self, paths: &[String]) -> Result<()> {
         let conn = self.conn();
         let mut st = conn.prepare("DELETE FROM items WHERE path = ?1")?;
         for p in paths {
@@ -369,7 +265,7 @@ impl Db {
     /// Forgets folders no longer in the config: their items (and progress and
     /// favorites on them), and viewers' grants, so a folder added later under an old name
     /// isn't shown to viewers who were given the old one.
-    pub fn forget_unregistered(&self, registered: &[String]) -> Result<()> {
+    fn forget_unregistered(&self, registered: &[String]) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS registered (name TEXT PRIMARY KEY); DELETE FROM temp.registered;")?;
@@ -389,14 +285,14 @@ impl Db {
     }
 
     /// The item with `viewer`'s progress (0 for none).
-    pub fn item(&self, viewer: i64, id: i64) -> Result<Option<Item>> {
+    fn item(&self, viewer: i64, id: i64) -> Result<Option<Item>> {
         let conn = self.conn();
         Ok(conn
             .query_row(&format!("SELECT {COLUMNS} FROM {} WHERE items.id = ?1", from(viewer)), [id], row)
             .optional()?)
     }
 
-    pub fn items(&self, viewer: i64, library: &str) -> Result<Vec<Item>> {
+    fn items(&self, viewer: i64, library: &str) -> Result<Vec<Item>> {
         let conn = self.conn();
         let mut st = conn.prepare(&format!("SELECT {COLUMNS} FROM {} WHERE library = ?1 ORDER BY {TITLE_ORDER}", from(viewer)))?;
         let rows = st.query_map([library], row)?;
@@ -405,7 +301,7 @@ impl Db {
 
     /// One page of a folder's items, `sort`ed by title (as `items`) or newest first.
     /// Also returns how many there are in all.
-    pub fn items_page(&self, viewer: i64, library: &str, sort: Sort, limit: Option<usize>, offset: usize) -> Result<(Vec<Item>, usize)> {
+    fn items_page(&self, viewer: i64, library: &str, sort: Sort, limit: Option<usize>, offset: usize) -> Result<(Vec<Item>, usize)> {
         let order = match sort {
             Sort::Title => TITLE_ORDER,
             Sort::Added => "coalesce(items.added, 0) DESC, items.id DESC",
@@ -423,7 +319,7 @@ impl Db {
 
     /// Films and shows in `libraries`, newest first. A show is as new as its newest
     /// episode; it comes with its first episode for a cover.
-    pub fn recent(&self, viewer: i64, libraries: &[String], limit: usize) -> Result<Vec<Recent>> {
+    fn recent(&self, viewer: i64, libraries: &[String], limit: usize) -> Result<Vec<Recent>> {
         struct Row { id: i64, library: String, kind: String, show: Option<String>, season: i64, episode: i64, added: i64 }
         let rows: Vec<Row> = {
             let conn = self.conn();
@@ -481,7 +377,7 @@ impl Db {
 
     /// Records where playback stopped. The last 8% (the credits) counts as
     /// watched and starts over next time.
-    pub fn set_progress(&self, viewer: i64, id: i64, position: f64, duration: f64) -> Result<()> {
+    fn set_progress(&self, viewer: i64, id: i64, position: f64, duration: f64) -> Result<()> {
         let finished = duration > 0.0 && position >= duration * 0.92;
         let conn = self.conn();
         if finished {
@@ -500,7 +396,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn set_watched(&self, viewer: i64, id: i64, watched: bool) -> Result<()> {
+    fn set_watched(&self, viewer: i64, id: i64, watched: bool) -> Result<()> {
         self.conn().execute(
             "INSERT INTO watch (viewer_id, item_id, position, watched, updated) VALUES (?1, ?2, 0, ?3, unixepoch())
              ON CONFLICT(viewer_id, item_id) DO UPDATE SET position = 0, watched = ?3, updated = unixepoch()",
@@ -512,7 +408,7 @@ impl Db {
     /// Videos to pick up again, most recent first: ones stopped part-way, and
     /// the next unwatched episode of each show whose last-played episode was finished.
     /// `sees` filters out what the viewer may not see before the limit applies.
-    pub fn continue_watching(&self, viewer: i64, limit: usize, sees: impl Fn(&Item) -> bool) -> Result<Vec<Item>> {
+    fn continue_watching(&self, viewer: i64, limit: usize, sees: &dyn Fn(&Item) -> bool) -> Result<Vec<Item>> {
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
             "SELECT {COLUMNS}, p.updated FROM {} WHERE p.item_id IS NOT NULL AND kind != 'track' ORDER BY p.updated DESC",
@@ -555,7 +451,7 @@ impl Db {
     }
 
     /// Items whose title, show, artist, album artist or album contains `query`.
-    pub fn search(&self, viewer: i64, query: &str, limit: usize, sees: impl Fn(&Item) -> bool) -> Result<Vec<Item>> {
+    fn search(&self, viewer: i64, query: &str, limit: usize, sees: &dyn Fn(&Item) -> bool) -> Result<Vec<Item>> {
         let pattern = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
@@ -569,20 +465,20 @@ impl Db {
     }
 
     /// Bumped when the rules that describe files change, so the catalog is redone once.
-    pub fn catalog_version(&self) -> Result<i64> {
+    fn catalog_version(&self) -> Result<i64> {
         Ok(self.conn().query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
-    pub fn set_catalog_version(&self, v: i64) -> Result<()> {
+    fn set_catalog_version(&self, v: i64) -> Result<()> {
         self.conn().execute_batch(&format!("PRAGMA user_version = {v}"))?;
         Ok(())
     }
 
-    pub fn has_owner(&self) -> Result<bool> {
+    fn has_owner(&self) -> Result<bool> {
         Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM viewers WHERE owner = 1)", [], |r| r.get(0))?)
     }
 
-    pub fn viewers(&self) -> Result<Vec<Viewer>> {
+    fn viewers(&self) -> Result<Vec<Viewer>> {
         let conn = self.conn();
         let mut st = conn.prepare("SELECT id FROM viewers ORDER BY owner DESC, name COLLATE NOCASE")?;
         let ids: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -591,7 +487,7 @@ impl Db {
         ids.into_iter().filter_map(|id| self.viewer(id).transpose()).collect()
     }
 
-    pub fn viewer(&self, id: i64) -> Result<Option<Viewer>> {
+    fn viewer(&self, id: i64) -> Result<Option<Viewer>> {
         let conn = self.conn();
         let Some((name, secret, owner, libraries_scoped)) = conn
             .query_row("SELECT name, secret, owner, libraries_scoped FROM viewers WHERE id = ?1", [id], |r| {
@@ -606,7 +502,7 @@ impl Db {
         Ok(Some(Viewer { id, name, secret, owner, libraries_scoped, libraries }))
     }
 
-    pub fn create_viewer(&self, name: &str, secret: Option<&str>, owner: bool, libraries: &[String]) -> Result<i64> {
+    fn create_viewer(&self, name: &str, secret: Option<&str>, owner: bool, libraries: &[String]) -> Result<i64> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("INSERT INTO viewers (name, secret, owner) VALUES (?1, ?2, ?3)", params![name, secret, owner])?;
@@ -618,7 +514,7 @@ impl Db {
 
     /// `secret`: None keeps it, Some(None) removes it.
     /// `libraries`: None keeps existing folder selection (and `libraries_scoped`); Some updates it and marks `libraries_scoped = 1`.
-    pub fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, libraries: Option<&[String]>) -> Result<()> {
+    fn update_viewer(&self, id: i64, name: &str, secret: Option<Option<&str>>, libraries: Option<&[String]>) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("UPDATE viewers SET name = ?2 WHERE id = ?1", params![id, name])?;
@@ -635,7 +531,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_viewer(&self, id: i64) -> Result<()> {
+    fn delete_viewer(&self, id: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         for table in ["viewers WHERE id", "viewer_libraries WHERE viewer_id", "sessions WHERE viewer_id", "watch WHERE viewer_id", "favorites WHERE viewer_id"] {
@@ -646,7 +542,7 @@ impl Db {
     }
 
     /// Marks a favorite; marking it again keeps when it was first added.
-    pub fn add_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()> {
+    fn add_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()> {
         let (kind, item, library, artist, name) = fav.key();
         self.conn().execute(
             "INSERT OR IGNORE INTO favorites (viewer_id, kind, item_id, library, artist, name, added)
@@ -656,7 +552,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn remove_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()> {
+    fn remove_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()> {
         let (kind, item, library, artist, name) = fav.key();
         self.conn().execute(
             "DELETE FROM favorites WHERE viewer_id = ?1 AND kind = ?2 AND item_id = ?3 AND library = ?4 AND artist = ?5 AND name = ?6",
@@ -666,7 +562,7 @@ impl Db {
     }
 
     /// A viewer's favorites, newest first.
-    pub fn favorites(&self, viewer: i64) -> Result<Vec<Favorite>> {
+    fn favorites(&self, viewer: i64) -> Result<Vec<Favorite>> {
         let conn = self.conn();
         let mut st = conn.prepare(
             "SELECT kind, item_id, library, artist, name FROM favorites WHERE viewer_id = ?1 ORDER BY added DESC, rowid DESC",
@@ -686,7 +582,7 @@ impl Db {
         Ok(rows.filter_map(|r| r.transpose()).collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()> {
+    fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()> {
         self.conn().execute(
             "INSERT INTO sessions (token, viewer_id, created) VALUES (?1, ?2, unixepoch())",
             params![token_hash, viewer],
@@ -694,20 +590,20 @@ impl Db {
         Ok(())
     }
 
-    pub fn session(&self, token_hash: &str) -> Result<Option<i64>> {
+    fn session(&self, token_hash: &str) -> Result<Option<i64>> {
         Ok(self
             .conn()
             .query_row("SELECT viewer_id FROM sessions WHERE token = ?1", [token_hash], |r| r.get(0))
             .optional()?)
     }
 
-    pub fn delete_session(&self, token_hash: &str) -> Result<()> {
+    fn delete_session(&self, token_hash: &str) -> Result<()> {
         self.conn().execute("DELETE FROM sessions WHERE token = ?1", [token_hash])?;
         Ok(())
     }
 
     /// None also for the bare arrays stored before sizes were kept, so they're read again.
-    pub fn keyframes(&self, id: i64) -> Result<Option<Keyframes>> {
+    fn keyframes(&self, id: i64) -> Result<Option<Keyframes>> {
         let json: Option<String> = self
             .conn()
             .query_row("SELECT keyframes FROM items WHERE id = ?1", [id], |r| r.get(0))
@@ -717,7 +613,7 @@ impl Db {
     }
 
     /// Items whose keyframes haven't been read (or were stored before sizes were kept).
-    pub fn ids_without_keyframes(&self) -> Result<std::collections::HashSet<i64>> {
+    fn ids_without_keyframes(&self) -> Result<std::collections::HashSet<i64>> {
         let conn = self.conn();
         let mut st = conn.prepare("SELECT id FROM items WHERE keyframes IS NULL OR keyframes NOT LIKE '{%'")?;
         let rows = st.query_map([], |r| r.get(0))?;
@@ -725,12 +621,12 @@ impl Db {
     }
 
     /// Replaces what probing said about an item, keeping everything else (keyframes included).
-    pub fn set_info(&self, id: i64, info: &MediaInfo) -> Result<()> {
+    fn set_info(&self, id: i64, info: &MediaInfo) -> Result<()> {
         self.conn().execute("UPDATE items SET info = ?2 WHERE id = ?1", params![id, serde_json::to_string(info)?])?;
         Ok(())
     }
 
-    pub fn set_keyframes(&self, id: i64, keyframes: &Keyframes) -> Result<()> {
+    fn set_keyframes(&self, id: i64, keyframes: &Keyframes) -> Result<()> {
         self.conn().execute(
             "UPDATE items SET keyframes = ?2 WHERE id = ?1",
             params![id, serde_json::to_string(keyframes)?],
@@ -740,7 +636,7 @@ impl Db {
 
     // ---- IPTV ----
 
-    pub fn iptv_sources(&self) -> Result<Vec<IptvSource>> {
+    fn iptv_sources(&self) -> Result<Vec<IptvSource>> {
         let conn = self.conn();
         let mut st = conn.prepare(
             "SELECT s.id, s.name, s.url, s.epg_url, s.refresh_secs, s.enabled,
@@ -753,7 +649,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn iptv_source(&self, id: i64) -> Result<Option<IptvSource>> {
+    fn iptv_source(&self, id: i64) -> Result<Option<IptvSource>> {
         let conn = self.conn();
         Ok(conn
             .query_row(
@@ -768,7 +664,7 @@ impl Db {
             .optional()?)
     }
 
-    pub fn create_iptv_source(&self, name: &str, url: &str, epg_url: Option<&str>, refresh_secs: i64) -> Result<IptvSource> {
+    fn create_iptv_source(&self, name: &str, url: &str, epg_url: Option<&str>, refresh_secs: i64) -> Result<IptvSource> {
         let id = {
             let conn = self.conn();
             conn.execute(
@@ -781,7 +677,7 @@ impl Db {
         Ok(self.iptv_source(id)?.expect("inserted iptv source"))
     }
 
-    pub fn update_iptv_source(
+    fn update_iptv_source(
         &self,
         id: i64,
         name: &str,
@@ -800,12 +696,12 @@ impl Db {
         self.iptv_source(id)
     }
 
-    pub fn delete_iptv_source(&self, id: i64) -> Result<bool> {
+    fn delete_iptv_source(&self, id: i64) -> Result<bool> {
         let n = self.conn().execute("DELETE FROM iptv_sources WHERE id = ?1", [id])?;
         Ok(n > 0)
     }
 
-    pub fn iptv_due_sources(&self, now: i64) -> Result<Vec<IptvSource>> {
+    fn iptv_due_sources(&self, now: i64) -> Result<Vec<IptvSource>> {
         let conn = self.conn();
         let mut st = conn.prepare(
             "SELECT s.id, s.name, s.url, s.epg_url, s.refresh_secs, s.enabled,
@@ -819,7 +715,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn iptv_record_error(&self, source_id: i64, error: &str) -> Result<()> {
+    fn iptv_record_error(&self, source_id: i64, error: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE iptv_sources SET last_error = ?2 WHERE id = ?1",
             params![source_id, error],
@@ -827,7 +723,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn iptv_mark_refreshed(&self, source_id: i64, now: i64, error: Option<&str>) -> Result<()> {
+    fn iptv_mark_refreshed(&self, source_id: i64, now: i64, error: Option<&str>) -> Result<()> {
         self.conn().execute(
             "UPDATE iptv_sources SET last_refreshed = ?2, last_error = ?3 WHERE id = ?1",
             params![source_id, now, error],
@@ -838,7 +734,7 @@ impl Db {
     /// Replace a source's channels in one transaction, preserving channel IDs
     /// by matching `(source_id, tvg_id)` (when `tvg_id` is non-empty) or `(source_id, url)`
     /// so viewer favorites stay intact across playlist updates.
-    pub fn iptv_replace_channels(&self, source_id: i64, channels: &[IptvChannelInput], now: i64) -> Result<usize> {
+    fn iptv_replace_channels(&self, source_id: i64, channels: &[IptvChannelInput], now: i64) -> Result<usize> {
         use std::collections::{HashMap, HashSet, VecDeque};
 
         let mut conn = self.conn();
@@ -923,7 +819,7 @@ impl Db {
         Ok(channels.len())
     }
 
-    pub fn iptv_replace_epg(&self, source_id: i64, programs: &[IptvEpgProgram]) -> Result<usize> {
+    fn iptv_replace_epg(&self, source_id: i64, programs: &[IptvEpgProgram]) -> Result<usize> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM iptv_epg WHERE source_id = ?1", [source_id])?;
@@ -941,7 +837,7 @@ impl Db {
     }
 
     /// Viewer-safe summaries of enabled IPTV sources that have channels.
-    pub fn iptv_source_summaries(&self) -> Result<Vec<IptvSourceSummary>> {
+    fn iptv_source_summaries(&self) -> Result<Vec<IptvSourceSummary>> {
         let conn = self.conn();
         let mut st = conn.prepare(
             "SELECT s.id, s.name, count(c.id) AS channel_count
@@ -962,7 +858,7 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn iptv_groups(&self, source_id: Option<i64>) -> Result<Vec<IptvGroup>> {
+    fn iptv_groups(&self, source_id: Option<i64>) -> Result<Vec<IptvGroup>> {
         let conn = self.conn();
         let mut sql = String::from(
             "SELECT c.group_name
@@ -981,7 +877,7 @@ impl Db {
         let mut counts: std::collections::HashMap<String, (String, i64)> = std::collections::HashMap::new();
         for row in rows {
             let raw = row?;
-            for tag in crate::iptv::parse_groups(&raw) {
+            for tag in dimsum_core::iptv::parse_groups(&raw) {
                 let key = tag.to_lowercase();
                 counts
                     .entry(key)
@@ -1007,7 +903,7 @@ impl Db {
         Ok(groups)
     }
 
-    pub fn iptv_channels(
+    fn iptv_channels(
         &self,
         viewer: i64,
         filter: &IptvChannelFilter<'_>,
@@ -1045,7 +941,7 @@ impl Db {
         if let Some(g) = filter.group.map(str::trim).filter(|g| !g.is_empty()) {
             let target = g.to_lowercase();
             channels.retain(|ch| {
-                crate::iptv::parse_groups(&ch.group_name)
+                dimsum_core::iptv::parse_groups(&ch.group_name)
                     .iter()
                     .any(|tag| tag.to_lowercase() == target)
             });
@@ -1062,7 +958,7 @@ impl Db {
     }
 
     /// Load a single channel from an enabled source.
-    pub fn iptv_channel(&self, viewer: i64, id: i64) -> Result<Option<IptvChannel>> {
+    fn iptv_channel(&self, viewer: i64, id: i64) -> Result<Option<IptvChannel>> {
         let conn = self.conn();
         Ok(conn
             .query_row(
@@ -1079,7 +975,7 @@ impl Db {
             .optional()?)
     }
 
-    pub fn add_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()> {
+    fn add_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()> {
         self.conn().execute(
             "INSERT OR IGNORE INTO iptv_favorites (viewer_id, channel_id, added) VALUES (?1, ?2, unixepoch())",
             params![viewer, channel_id],
@@ -1087,7 +983,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn remove_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()> {
+    fn remove_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()> {
         self.conn().execute(
             "DELETE FROM iptv_favorites WHERE viewer_id = ?1 AND channel_id = ?2",
             params![viewer, channel_id],
@@ -1096,7 +992,7 @@ impl Db {
     }
 
     /// Return `(now, next)` EPG entries keyed by `(source_id, channel_tvg_id)` at `now` (unix secs).
-    pub fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap> {
+    fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap> {
         let conn = self.conn();
         let mut st = conn.prepare(
             "SELECT e.source_id, e.channel_tvg_id, e.start, e.stop, e.title, e.description
@@ -1164,114 +1060,12 @@ fn iptv_channel_row(r: &Row) -> rusqlite::Result<IptvChannel> {
     })
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct IptvSource {
-    pub id: i64,
-    pub name: String,
-    pub url: String,
-    pub epg_url: Option<String>,
-    pub refresh_secs: i64,
-    pub enabled: bool,
-    pub last_refreshed: Option<i64>,
-    pub last_error: Option<String>,
-    pub created_at: i64,
-    pub channel_count: i64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct IptvChannelInput {
-    pub tvg_id: String,
-    pub name: String,
-    pub group_name: String,
-    pub logo: String,
-    pub url: String,
-    pub user_agent: Option<String>,
-    pub referrer: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct IptvChannel {
-    pub id: i64,
-    pub source_id: i64,
-    pub tvg_id: String,
-    pub name: String,
-    pub group_name: String,
-    pub logo: String,
-    pub url: String,
-    pub user_agent: Option<String>,
-    pub referrer: Option<String>,
-    pub position: i64,
-    pub updated_at: i64,
-    pub favorite: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct IptvEpgProgram {
-    pub channel_tvg_id: String,
-    pub start: i64,
-    pub stop: i64,
-    pub title: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct IptvChannelFilter<'a> {
-    pub group: Option<&'a str>,
-    pub q: Option<&'a str>,
-    pub source_id: Option<i64>,
-    pub favorites_only: bool,
-    pub limit: Option<usize>,
-    pub offset: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct IptvSourceSummary {
-    pub id: i64,
-    pub name: String,
-    pub channel_count: i64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct IptvGroup {
-    pub name: String,
-    pub count: i64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct IptvNow {
-    pub title: String,
-    pub description: String,
-    pub start: i64,
-    pub stop: i64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct IptvNext {
-    pub title: String,
-    pub start: i64,
-    pub stop: i64,
-}
-
-pub type IptvEpgNowNextMap = std::collections::HashMap<(i64, String), (Option<IptvNow>, Option<IptvNext>)>;
-
 fn set_libraries(tx: &rusqlite::Transaction, viewer: i64, libraries: &[String]) -> Result<()> {
     tx.execute("DELETE FROM viewer_libraries WHERE viewer_id = ?1", [viewer])?;
     for l in libraries {
         tx.execute("INSERT OR IGNORE INTO viewer_libraries (viewer_id, library) VALUES (?1, ?2)", params![viewer, l])?;
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-pub struct Viewer {
-    pub id: i64,
-    pub name: String,
-    pub secret: Option<String>,
-    pub owner: bool,
-    /// True once an owner has explicitly picked folders; false means all registered folders.
-    pub libraries_scoped: bool,
-    /// Registered folders this viewer sees (or selected folders for a scoped owner).
-    pub libraries: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1296,7 +1090,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        let db = Db(Arc::new(Mutex::new(conn)));
+        let db = Sqlite(Arc::new(Mutex::new(conn)));
         let it = db.item(1, 7).unwrap().unwrap();
         assert_eq!((it.title.as_str(), it.artist.as_deref(), it.album_artist, it.position), ("Song", Some("Band"), None, 30.0));
         assert_eq!(it.quality.map(|q| (q.codec, q.lossless, q.sample_rate)), Some(("flac".into(), true, None)), "old probe info still loads");
@@ -1309,7 +1103,7 @@ mod tests {
 
     #[test]
     fn upsert_keeps_id_and_clears_keyframes() {
-        let db = Db::memory();
+        let db = Sqlite::memory();
         let mut it = Item { library: "M".into(), kind: "movie".into(), path: "/a.mkv".into(), title: "A".into(), ..Default::default() };
         db.upsert(&it).unwrap();
         let id = db.items(0, "M").unwrap()[0].id;
@@ -1330,7 +1124,7 @@ mod tests {
         assert!(db.items(0, "M").unwrap().is_empty());
     }
 
-    fn episode(db: &Db, season: i64, episode: i64) -> i64 {
+    fn episode(db: &Sqlite, season: i64, episode: i64) -> i64 {
         db.upsert(&Item {
             library: "TV".into(), kind: "episode".into(), path: format!("/s{season}e{episode}.mkv"),
             title: format!("E{episode}"), show: Some("Show".into()), season: Some(season), episode: Some(episode),
@@ -1341,29 +1135,29 @@ mod tests {
 
     #[test]
     fn progress_and_continue_watching() {
-        let db = Db::memory();
+        let db = Sqlite::memory();
         let e1 = episode(&db, 1, 1);
         let e2 = episode(&db, 1, 2);
         let e3 = episode(&db, 2, 1);
-        assert!(db.continue_watching(1, 10, |_| true).unwrap().is_empty());
+        assert!(db.continue_watching(1, 10, &|_| true).unwrap().is_empty());
 
         db.set_progress(1, e1, 5.0, 1000.0).unwrap();
-        assert!(db.continue_watching(1, 10, |_| true).unwrap().is_empty(), "a few seconds is not progress");
+        assert!(db.continue_watching(1, 10, &|_| true).unwrap().is_empty(), "a few seconds is not progress");
 
         db.set_progress(1, e1, 300.0, 1000.0).unwrap();
-        let got = db.continue_watching(1, 10, |_| true).unwrap();
+        let got = db.continue_watching(1, 10, &|_| true).unwrap();
         assert_eq!((got[0].id, got[0].position, got[0].watched), (e1, 300.0, false));
 
         db.set_progress(1, e1, 950.0, 1000.0).unwrap();
         let it = db.item(1, e1).unwrap().unwrap();
         assert_eq!((it.position, it.watched), (0.0, true));
-        assert_eq!(db.continue_watching(1, 10, |_| true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e2]);
+        assert_eq!(db.continue_watching(1, 10, &|_| true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e2]);
 
         db.set_watched(1, e2, true).unwrap();
-        assert_eq!(db.continue_watching(1, 10, |_| true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e3], "crosses into the next season");
+        assert_eq!(db.continue_watching(1, 10, &|_| true).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [e3], "crosses into the next season");
 
         db.set_watched(1, e3, true).unwrap();
-        assert!(db.continue_watching(1, 10, |_| true).unwrap().is_empty(), "show finished");
+        assert!(db.continue_watching(1, 10, &|_| true).unwrap().is_empty(), "show finished");
 
         let short = episode(&db, 3, 1);
         db.conn().execute("UPDATE items SET duration = 90 WHERE id = ?1", [short]).unwrap();
@@ -1380,7 +1174,7 @@ mod tests {
 
     #[test]
     fn favorites_survive_a_rescan_and_go_with_the_file_or_viewer() {
-        let db = Db::memory();
+        let db = Sqlite::memory();
         let e1 = episode(&db, 1, 1);
         let e2 = episode(&db, 1, 2);
         db.add_favorite(1, &Favorite::Item { id: e1 }).unwrap();
@@ -1419,11 +1213,11 @@ mod tests {
 
     #[test]
     fn search_matches_fields_and_escapes_wildcards() {
-        let db = Db::memory();
+        let db = Sqlite::memory();
         for (path, title, artist) in [("/a", "Blue Train", Some("John Coltrane")), ("/b", "100% Pure", None), ("/c", "Giant Steps", Some("John Coltrane")), ("/d", "Above", Some("Blue Mitchell"))] {
             db.upsert(&Item { library: "L".into(), kind: "track".into(), path: path.into(), title: title.into(), artist: artist.map(Into::into), ..Default::default() }).unwrap();
         }
-        let titles = |q: &str| db.search(0, q, 10, |_| true).unwrap().into_iter().map(|i| i.title).collect::<Vec<_>>();
+        let titles = |q: &str| db.search(0, q, 10, &|_| true).unwrap().into_iter().map(|i| i.title).collect::<Vec<_>>();
         assert_eq!(titles("coltrane"), ["Blue Train", "Giant Steps"]);
         assert_eq!(titles("blue"), ["Blue Train", "Above"], "title matches before artist matches");
         assert_eq!(titles("mitchell blue"), Vec::<String>::new());
@@ -1445,7 +1239,7 @@ mod tests {
         )
         .unwrap();
         migrate(&conn).unwrap();
-        let db = Db(Arc::new(Mutex::new(conn)));
+        let db = Sqlite(Arc::new(Mutex::new(conn)));
 
         assert_eq!(db.item(0, 1).unwrap().unwrap().added, 1_700_000_000, "old row backfilled from mtime");
         let future_added = db.item(0, 2).unwrap().unwrap().added;
@@ -1470,7 +1264,7 @@ mod tests {
 
     #[test]
     fn recent_groups_shows_and_items_page_sorts_and_slices() {
-        let db = Db::memory();
+        let db = Sqlite::memory();
         let add = |lib: &str, kind: &str, path: &str, title: &str, show: Option<&str>, s: Option<i64>, e: Option<i64>, added: i64| {
             db.upsert(&Item {
                 library: lib.into(), kind: kind.into(), path: path.into(), title: title.into(),
@@ -1518,7 +1312,7 @@ mod tests {
 
     #[test]
     fn iptv_refresh_preserves_channel_ids_and_favorites_and_cascades() {
-        let db = Db::memory();
+        let db = Sqlite::memory();
         let v1 = db.create_viewer("Alice", None, false, &[]).unwrap();
         let v2 = db.create_viewer("Bob", None, false, &[]).unwrap();
 
@@ -1644,7 +1438,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        let db = Db(Arc::new(Mutex::new(conn)));
+        let db = Sqlite(Arc::new(Mutex::new(conn)));
 
         let owner = db.viewer(1).unwrap().unwrap();
         assert!(owner.owner && !owner.libraries_scoped && owner.libraries.is_empty());

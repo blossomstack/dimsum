@@ -1,19 +1,16 @@
-mod albums;
-mod api;
 mod art;
-mod auth;
-mod config;
-mod covers;
 mod discover;
-mod db;
 mod encoder;
 mod hls;
 mod iptv;
-mod names;
-mod playback;
+mod jobs;
+mod outbound;
 mod probe;
-mod scan;
+mod sqlite;
 mod subs;
+#[cfg(test)]
+mod tests;
+mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +18,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use dimsum_core::api::{self, App};
+use dimsum_core::config::{self, Config};
+use dimsum_core::covers::Covers;
+use dimsum_core::db::Db;
+use dimsum_core::scan;
 use tower_http::trace::TraceLayer;
 
 /// Dimsum media server.
@@ -47,16 +49,16 @@ async fn main() -> Result<()> {
     }
     let encoder = encoder::pick(&config.ffmpeg).await?;
     tracing::info!(encoder = encoder.name(), "video encoder");
-    let db = db::Db::open(&config.data_dir.join("dimsum.db"))?;
+    let db: Db = Arc::new(sqlite::Sqlite::open(&config.data_dir.join("dimsum.db"))?);
     db.forget_unregistered(&config.libraries.iter().map(|l| l.name.clone()).collect::<Vec<_>>())?;
-    let hls = hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?;
-    let covers = covers::Covers::new(config.data_dir.join("cache").join("albums"))?;
+    let hls = Arc::new(hls::Hls::new(config.data_dir.join("transcode"), config.ffmpeg.ffmpeg.clone(), encoder)?);
+    let covers = Arc::new(Covers::new(config.data_dir.join("cache").join("albums"), Arc::new(outbound::Http::new()?))?);
     let iptv = Arc::new(iptv::Iptv::new(
         db.clone(),
         config.iptv_proxy.as_deref(),
         config.data_dir.join("cache").join("iptv-logos"),
     )?);
-    let app = Arc::new(api::App { config, db, hls, covers, iptv, thumbs: Default::default(), scanning: Default::default(), keyframe_index: Default::default(), throttle: Default::default() });
+    let app = app(config, db, hls.clone(), covers, iptv.clone())?;
 
     // Files are described by newer rules than the catalog was built with: redo it from what's stored.
     const CATALOG: i64 = 3;
@@ -72,8 +74,7 @@ async fn main() -> Result<()> {
         let fetcher = app.clone();
         tokio::spawn(async move { fetcher.covers.run_worker().await });
     }
-    let iptv_worker = app.iptv.clone();
-    tokio::spawn(async move { iptv_worker.run_worker().await });
+    tokio::spawn(async move { iptv.run_worker().await });
     let scanner = app.clone();
     tokio::spawn(async move {
         api::rescan(&scanner, true).await;
@@ -87,15 +88,14 @@ async fn main() -> Result<()> {
             api::rescan(&scanner, false).await;
         }
     });
-    let reaper = app.clone();
     tokio::spawn(async move {
         let mut tick = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            reaper.hls.throttle().await;
+            hls.throttle().await;
             tick = (tick + 1) % 30;
             if tick == 0 {
-                reaper.hls.reap().await;
+                hls.reap().await;
             }
         }
     });
@@ -116,4 +116,23 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
         .await?;
     Ok(())
+}
+
+/// The app on this machine: ffmpeg, tokio jobs and the IPTV client behind the core's seams.
+fn app(config: Config, db: Db, hls: Arc<hls::Hls>, covers: Arc<Covers>, iptv: Arc<iptv::Iptv>) -> Result<Arc<App>> {
+    let media = Arc::new(worker::Local::new(&config.ffmpeg, hls, iptv.clone()));
+    let jobs = Arc::new(jobs::Tokio::new(iptv, covers.clone()));
+    let app = Arc::new(App {
+        config,
+        db,
+        media,
+        jobs: jobs.clone(),
+        covers,
+        signer: dimsum_core::iptv::Signer::new()?,
+        scanning: Default::default(),
+        keyframe_index: Default::default(),
+        throttle: Default::default(),
+    });
+    jobs.attach(&app);
+    Ok(app)
 }
