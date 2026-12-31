@@ -83,7 +83,17 @@ final class TVTour: XCTestCase {
 
         select(button(beginningWith: "The Long Tide"), "a film with a poster")
         XCTAssertTrue(play.waitForExistence(timeout: 10), "poster film's page")
+        // DTS and TrueHD tracks, named by their source format; Apple TV gets them as FLAC.
+        let meta = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '720p' AND label CONTAINS 'DTS 5.1'")).firstMatch
+        XCTAssertTrue(meta.waitForExistence(timeout: 10), "resolution and audio format in the metadata row")
         shot("10-detail-poster")
+        select(play, "Play the DTS film")
+        sleep(18) // past the 15 s periodic save, so the position is kept
+        shot("10b-surround-player")
+        remote.press(.menu)
+        if !focusReturns(to: play) { remote.press(.menu) }
+        if !focusReturns(to: play) { fail("Menu leaves the DTS film's player") }
+        XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 10), "DTS film played (its position was saved)")
         remote.press(.menu)
 
         select(app.buttons["Shows"], "Shows filter")
@@ -384,7 +394,7 @@ final class TVTour: XCTestCase {
         remote.press(.down)
         sleep(1)
         shot("p4-film-info")
-        XCTAssertTrue(app.staticTexts["2021 · 4 min · Mono · CC"].waitForExistence(timeout: 5), "Film info subtitle")
+        XCTAssertTrue(app.staticTexts["2021 · 4 min · AAC Mono · CC"].waitForExistence(timeout: 5), "Film info subtitle")
 
         // Leave the player back to the detail page.
         for _ in 0..<3 where !play.exists {

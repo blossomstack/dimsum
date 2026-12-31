@@ -70,8 +70,16 @@ pub struct Session {
     plan: HlsPlan,
     video_index: Option<u32>,
     audio_codec: Option<String>,
+    /// Bits per sample of the source audio, when it has a fixed depth (lossless).
+    audio_bits: Option<u32>,
+    /// ffprobe's format name: where a seek lands depends on it (`seek_nudge`).
+    container: String,
+    /// What FLAC output is remixed to, when the source's layout isn't one FLAC holds.
+    flac_layout: Option<&'static str>,
     /// Start of each segment, then the end of the last one.
     bounds: Vec<f64>,
+    /// `Keyframes::delay` of a copied video: where a segment's audio starts, before its video.
+    audio_lead: f64,
     video_range: &'static str,
     /// Peak and average bits per second, for the master playlist.
     bandwidth: u64,
@@ -135,6 +143,10 @@ impl Hls {
             Some((i, AudioMode::Copy)) => info.audio.iter().find(|a| a.index == i).and_then(|a| a.bit_rate).unwrap_or(640_000),
             Some((_, AudioMode::Aac)) => 192_000,
             Some((_, AudioMode::Aac51)) => 384_000,
+            Some((_, AudioMode::Eac3)) => 640_000,
+            // FLAC of 24-bit audio is about 60% of PCM; leave room for louder passages.
+            Some((i, AudioMode::Flac)) => info.audio.iter().find(|a| a.index == i)
+                .map_or(6_000_000, |a| u64::from(a.channels) * u64::from(a.sample_rate.unwrap_or(48_000)) * 20),
             None => 0,
         };
         // BANDWIDTH is the peak segment bitrate; players flag segments above it.
@@ -153,14 +165,22 @@ impl Hls {
         // Its own folder even if a reaped session of the same id is still being deleted.
         let dir = self.root.join(format!("{id}.{}", self.made.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir)?;
-        let audio_codec = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i)).map(|a| a.codec.clone());
+        let audio_lead = keyframes.and_then(|k| k.delay).filter(|_| matches!(plan.video, Some(VideoMode::Copy { .. }))).unwrap_or(0.0);
+        let source_audio = plan.audio.and_then(|(i, _)| info.audio.iter().find(|a| a.index == i));
+        let audio_codec = source_audio.map(|a| a.codec.clone());
+        let audio_bits = source_audio.and_then(|a| a.bit_depth);
+        let flac_layout = source_audio.and_then(crate::playback::flac_layout);
         let session = Arc::new(Session {
             id: id.clone(),
             path: PathBuf::from(&item.path),
             plan,
             video_index: video.map(|v| v.index),
             audio_codec,
+            audio_bits,
+            container: info.container.clone(),
+            flac_layout,
             bounds,
+            audio_lead,
             video_range,
             bandwidth,
             average_bandwidth,
@@ -597,6 +617,23 @@ pub fn fixed_bounds(duration: f64, step: f64) -> Vec<f64> {
     bounds
 }
 
+/// How far past a copied segment's keyframe to seek. With B-frame video, ffmpeg seeks 3/23 s
+/// before `-ss` in containers it doesn't seek by presentation time, and where that lands depends
+/// on the demuxer. Matroska takes the keyframe at or before it, so a run seeked just past
+/// its keyframe would start a whole GOP early, video-only (that first fragment also kept the MP4
+/// writer from describing E-AC-3 in the init segment); it is seeked past the margin, capped at
+/// half the segment. MPEG-TS and MPEG-PS take the first keyframe at or after it: past the margin
+/// they'd skip a GOP, so they and the rest (MP4 seeks by presentation time) get only enough to
+/// keep float rounding off the previous keyframe.
+fn seek_nudge(container: &str, bounds: &[f64], first: usize) -> f64 {
+    const DTS_HEURISTIC: f64 = 3.0 / 23.0;
+    if !container.starts_with("matroska") {
+        return 0.001;
+    }
+    let len = bounds.get(first + 1).map_or(f64::INFINITY, |end| end - bounds[first]);
+    (DTS_HEURISTIC + 0.005).min(len / 2.0).max(0.001)
+}
+
 fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-nostdin", "-y"].map(String::from).to_vec();
     let encoding = matches!(s.plan.video, Some(VideoMode::Encode { .. }));
@@ -607,7 +644,12 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
     // Seek even at 0: a run with no -ss lands on a slightly different timeline.
     // A copied run must start on its keyframe; nudging past it keeps float
     // rounding from landing on the previous one.
-    let start = s.bounds[first] + if encoding || first == 0 { 0.0 } else { 0.001 };
+    let start = s.bounds[first] + if encoding || first == 0 { 0.0 } else { seek_nudge(&s.container, &s.bounds, first) };
+    // An encoded audio track is cut at the segment's start below, not at the nudged seek point.
+    let trim_audio = !encoding && first > 0 && s.plan.audio.is_some_and(|(_, m)| m != AudioMode::Copy);
+    if trim_audio {
+        a.push("-noaccurate_seek".into());
+    }
     a.extend(["-ss".into(), format!("{start:.3}")]);
     a.extend(["-i".into(), s.path.to_string_lossy().into_owned()]);
     if let Some(v) = s.video_index {
@@ -636,7 +678,33 @@ fn ffmpeg_args(s: &Session, encoder: &Encoder, first: usize, dir: &Path) -> Vec<
         }
         Some(AudioMode::Aac) => a.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"].map(String::from)),
         Some(AudioMode::Aac51) => a.extend(["-c:a", "aac", "-b:a", "384k", "-ac", "6"].map(String::from)),
+        Some(AudioMode::Eac3) => a.extend(["-c:a", "eac3", "-b:a", "640k", "-ac", "6"].map(String::from)),
+        // Every channel, at the source's depth: 16 bits, or 24 for deeper and for decoded DTS
+        // (float). Never 32: Apple TV can't decode 32-bit FLAC.
+        Some(AudioMode::Flac) => {
+            a.extend(["-c:a", "flac", "-compression_level", "5"].map(String::from));
+            match s.audio_bits {
+                Some(b) if b <= 16 => a.extend(["-sample_fmt:a", "s16"].map(String::from)),
+                _ => a.extend(["-sample_fmt:a", "s32", "-bits_per_raw_sample:a", "24"].map(String::from)),
+            }
+        }
         None => {}
+    }
+    let mut filters = Vec::new();
+    if trim_audio {
+        // Where the previous segment's audio ended, so runs join without a gap.
+        filters.push(format!("atrim=start={:.6}", s.bounds[first] - s.audio_lead));
+    }
+    if let (Some(AudioMode::Flac), Some(layout)) = (s.plan.audio.map(|(_, m)| m), s.flac_layout) {
+        // Remixed, not relabeled: see `playback::flac_layout`.
+        filters.push(format!("aformat=channel_layouts={layout}"));
+    }
+    if !filters.is_empty() {
+        a.extend(["-af".into(), filters.join(",")]);
+    }
+    // FLAC in MP4 is still flagged experimental in older ffmpeg (Debian's 7.1 included).
+    if s.plan.audio.is_some_and(|(_, m)| m == AudioMode::Flac) || s.audio_codec.as_deref() == Some("flac") {
+        a.extend(["-strict", "-2"].map(String::from));
     }
     let hls_time = if encoding { GOP.to_string() } else { "0.001".into() };
     a.extend([
@@ -749,10 +817,10 @@ mod tests {
     #[test]
     fn peak_is_the_densest_segment() {
         // Keyframes at 4.0 twice collapse into one segment; 2.5 s holding 3 MB is the peak.
-        let kf = Keyframes { times: vec![0.0, 1.5, 4.0, 4.0, 9.0], sizes: vec![1_000_000, 3_000_000, 500_000, 500_000, 125_000] };
+        let kf = Keyframes { times: vec![0.0, 1.5, 4.0, 4.0, 9.0], sizes: vec![1_000_000, 3_000_000, 500_000, 500_000, 125_000], delay: None };
         let bounds = keyframe_bounds(&kf.times, 10.0);
         assert_eq!(peak_bps(&bounds, &kf), Some(9_600_000));
-        assert_eq!(peak_bps(&bounds, &Keyframes { times: kf.times.clone(), sizes: vec![] }), None);
+        assert_eq!(peak_bps(&bounds, &Keyframes { times: kf.times.clone(), sizes: vec![], delay: None }), None);
     }
 
     /// AAC copied from MPEG-TS, starting mid-file: the case that failed on a real library.
@@ -828,41 +896,204 @@ mod tests {
         assert_eq!(s.done.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![3, 4, 5]);
     }
 
-    /// HEVC in Matroska with DTS 5.1: the video is copied (tagged hvc1), the audio becomes 5.1 AAC.
-    #[tokio::test]
-    async fn copies_mkv_hevc_and_encodes_dts() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("in.mkv");
+    /// Makes a 12 s Matroska fixture: HEVC with B-frames (keyframes every 2 s) and `audio`
+    /// encoded from a tone spread over `layout`.
+    fn surround_fixture(dir: &Path, name: &str, layout: &str, audio: &[&str]) -> PathBuf {
+        let hevc = ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "keyint=48:min-keyint=48:bframes=3:log-level=error"];
+        fixture(dir, name, layout, &hevc, audio)
+    }
+
+    /// 12 s of `video` (24 fps) in the container `name` says, with `audio` as `surround_fixture`.
+    fn fixture(dir: &Path, name: &str, layout: &str, video: &[&str], audio: &[&str]) -> PathBuf {
+        let src = dir.join(name);
+        let n = match layout { "7.1" => 8, "7.0" => 7, "5.1" => 6, _ => 2 };
+        let pan = (0..n).map(|c| format!("c{c}=c0")).collect::<Vec<_>>().join("|");
+        // "7.0:3": the tone in channel 3 alone, to tell where each channel ends up.
+        let (layout, pan) = match layout.split_once(':') {
+            Some((l, only)) => (l, format!("c{only}=c0")),
+            None => (layout, pan),
+        };
         let made = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=12", "-f", "lavfi", "-i", "sine=d=12",
-                   "-filter_complex", "[1:a]pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0[a]", "-map", "0:v", "-map", "[a]",
-                   "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "keyint=48:log-level=error",
-                   "-c:a", "dca", "-strict", "-2"])
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=12", "-f", "lavfi", "-i", "sine=d=12:r=48000"])
+            .args(["-filter_complex", &format!("[1:a]pan={layout}|{pan}[a]"), "-map", "0:v", "-map", "[a]"])
+            .args(video)
+            .args(audio)
+            .args(["-strict", "-2"])
             .arg(&src)
             .status()
             .unwrap();
-        assert!(made.success());
-        let info = crate::probe::probe("ffprobe", &src).await.unwrap();
-        let keyframes = crate::probe::keyframes("ffprobe", &src).await.unwrap();
-        let item = Item { id: 2, path: src.to_string_lossy().into(), duration: info.duration, info: info.clone(), ..Default::default() };
-        let req = crate::playback::Request { mode: Some("hls".into()), ..Default::default() };
-        let crate::playback::Plan::Hls(plan) = crate::playback::plan(&info, &req) else { panic!("expected HLS") };
-        assert_eq!(plan.video, Some(VideoMode::Copy { tag: Some("hvc1") }));
-        assert_eq!(plan.audio.map(|(_, m)| m), Some(AudioMode::Aac51));
+        assert!(made.success(), "making {name}");
+        src
+    }
 
-        let hls = Hls::new(dir.path().join("t"), "ffmpeg".into(), Encoder::Software).unwrap();
-        let s = hls.session(&item, plan, Some(&keyframes), "d").unwrap();
-        let seg = hls.file(&s, Some(1)).await.unwrap();
-        let init = hls.file(&s, None).await.unwrap();
-        let joined = dir.path().join("joined.mp4");
-        std::fs::write(&joined, [std::fs::read(init).unwrap(), std::fs::read(seg).unwrap()].concat()).unwrap();
-        let out = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-show_entries", "stream=codec_name,codec_tag_string", "-of", "csv=p=0"])
-            .arg(&joined)
-            .output()
-            .unwrap();
-        let streams = String::from_utf8_lossy(&out.stdout);
-        assert!(streams.contains("hevc,hvc1") && streams.contains("aac"), "{streams}");
+    struct Probed {
+        codec: String,
+        channels: u32,
+        /// Bits per sample FLAC keeps.
+        bits: u32,
+    }
+
+    fn ffprobe(file: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("ffprobe").args(["-v", "error"]).args(args).arg(file).output().unwrap();
+        assert!(out.status.success(), "ffprobe: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn join(dest: &Path, parts: &[PathBuf]) -> PathBuf {
+        std::fs::write(dest, parts.iter().flat_map(|p| std::fs::read(p).unwrap()).collect::<Vec<u8>>()).unwrap();
+        dest.to_path_buf()
+    }
+
+    /// Plays `src` as a device saying `caps` would: segments 0–2 from a run that starts at 0,
+    /// then 3–4 from a run that starts there (as after a seek or a pause), read with the first
+    /// run's init segment as a player does. Checks each run's init segment describes the audio,
+    /// and that the joined stream has no gap, overlap or repeated GOP where the runs meet.
+    async fn play_through(dir: &Path, src: &Path, caps: Option<&str>, mode: AudioMode) -> Probed {
+        let info = crate::probe::probe("ffprobe", src).await.unwrap();
+        let mut keyframes = crate::probe::keyframes("ffprobe", src).await.unwrap();
+        // As `api::keyframes` keeps them: from the file's start (MPEG-TS starts at 1.4 s).
+        keyframes.times.iter_mut().for_each(|t| *t -= info.start_time);
+        let item = Item { id: 2, path: src.to_string_lossy().into(), duration: info.duration, info: info.clone(), ..Default::default() };
+        let req = crate::playback::Request { mode: Some("hls".into()), audio_caps: caps.map(String::from), ..Default::default() };
+        let crate::playback::Plan::Hls(plan) = crate::playback::plan(&info, &req) else { panic!("expected HLS") };
+        assert!(matches!(plan.video, Some(VideoMode::Copy { .. })), "{:?}", plan.video);
+        assert_eq!(plan.audio.map(|(_, m)| m), Some(mode));
+
+        let mut inits = Vec::new();
+        let mut segs = Vec::new();
+        let mut bounds = Vec::new();
+        for (first, last) in [(0, 2), (3, 4)] {
+            // Separate sessions, so the second run starts at 3 and makes its own init segment.
+            let hls = Hls::new(dir.join(format!("hls{first}")), "ffmpeg".into(), Encoder::Software).unwrap();
+            let s = hls.session(&item, plan.clone(), Some(&keyframes), "d").unwrap();
+            assert!(s.segments() >= 5, "keyframes every 2 s: {:?}", s.bounds);
+            for n in first..=last {
+                segs.push(hls.file(&s, Some(n)).await.unwrap());
+            }
+            inits.push(hls.file(&s, None).await.unwrap());
+            bounds = s.bounds.clone();
+        }
+        let streams = |f: &Path| ffprobe(f, &["-select_streams", "a", "-show_entries", "stream=codec_name,channels,bits_per_raw_sample", "-of", "csv=p=0"]);
+        let fields = |f: &Path| streams(f).trim().split(',').map(String::from).collect::<Vec<_>>();
+        // The init segment of the run that started mid-file describes the audio too.
+        let late = fields(&join(&dir.join("late.mp4"), &[inits[1].clone(), segs[3].clone()]));
+        let joined = join(&dir.join("joined.mp4"), &[&inits[..1], &segs[..]].concat());
+        let f = fields(&joined);
+        assert_eq!(late, f, "both runs' init segments say the same");
+
+        let packets = ffprobe(&joined, &["-show_entries", "packet=codec_type,pts_time,duration_time,flags", "-of", "csv=p=0"]);
+        let rows: Vec<Vec<&str>> = packets.lines().map(|l| l.split(',').collect()).collect();
+        let num = |s: &str| s.parse::<f64>().unwrap();
+        // Video: each of the five segments once. A run that started a GOP early (ffmpeg seeks
+        // 3/23 s back when there are B-frames) would bring a whole GOP twice.
+        // (A run from 0 loses the few leading B-frames that show before the first keyframe.)
+        let frames = rows.iter().filter(|r| r[0] == "video").count();
+        let want = (bounds[5] * 24.0).round() as usize;
+        assert!((want - 4..=want).contains(&frames), "{frames} frames in segments 0–4, not {want}");
+        let keys = rows.iter().filter(|r| r[0] == "video" && r[3].starts_with('K')).count();
+        assert_eq!(keys, 5);
+        // Audio: no gap where the runs meet (at most a few frames heard twice), and all of it.
+        let mut audio: Vec<(f64, f64)> = rows.iter().filter(|r| r[0] == "audio").map(|r| (num(r[1]), num(r[2]))).collect();
+        audio.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for w in audio.windows(2) {
+            let gap = w[1].0 - (w[0].0 + w[0].1);
+            assert!(gap < 0.03, "{gap:.3} s of silence at {:.3}", w[0].0 + w[0].1);
+        }
+        let span = audio.last().map_or(0.0, |l| l.0 + l.1) - audio[0].0;
+        let total: f64 = audio.iter().map(|a| a.1).sum();
+        assert!(total - span < 0.25, "{:.3} s of audio twice", total - span);
+        assert!((span - bounds[5]).abs() < 0.3, "audio covers the five segments: {span:.3} vs {}", bounds[5]);
+        Probed {
+            codec: f[0].clone(),
+            channels: f.get(1).and_then(|c| c.parse().ok()).unwrap_or(0),
+            bits: f.get(2).and_then(|c| c.parse().ok()).unwrap_or(0),
+        }
+    }
+
+    /// DTS 5.1 in Matroska, HEVC copied (tagged hvc1). Apple TV gets lossless FLAC with every
+    /// channel; an iPhone gets Dolby Digital Plus 5.1, including from a run started mid-file
+    /// (ffmpeg used to write that run's init segment without the E-AC-3 description).
+    #[tokio::test]
+    async fn dts_becomes_flac_on_tv_and_eac3_on_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = surround_fixture(dir.path(), "dts.mkv", "5.1", &["-c:a", "dca"]);
+        let p = play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Flac).await;
+        assert_eq!((p.codec.as_str(), p.channels, p.bits), ("flac", 6, 24), "decoded DTS is float: 24-bit, not 32");
+        let p = play_through(dir.path(), &src, Some("eac3"), AudioMode::Eac3).await;
+        assert_eq!((p.codec.as_str(), p.channels), ("eac3", 6));
+        // Devices that say nothing keep getting 5.1 AAC.
+        let p = play_through(dir.path(), &src, None, AudioMode::Aac51).await;
+        assert_eq!((p.codec.as_str(), p.channels), ("aac", 6));
+    }
+
+    /// 7.1 FLAC is copied as it is for Apple TV and becomes E-AC-3 5.1 for a phone.
+    #[tokio::test]
+    async fn flac_71_is_copied_for_tv() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = surround_fixture(dir.path(), "flac.mkv", "7.1", &["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]);
+        let p = play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Copy).await;
+        assert_eq!((p.codec.as_str(), p.channels, p.bits), ("flac", 8, 24));
+        let p = play_through(dir.path(), &src, Some("eac3"), AudioMode::Eac3).await;
+        assert_eq!((p.codec.as_str(), p.channels), ("eac3", 6));
+    }
+
+    /// H.264 with B-frames in each container, its audio copied or encoded: runs started mid-file
+    /// (a seek, or ffmpeg resuming after pausing ahead of the player) join the earlier ones
+    /// without a repeated GOP or a gap in the sound.
+    #[tokio::test]
+    async fn h264_runs_join_in_every_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let h264 = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-bf", "3"];
+        let aac = ["-c:a", "aac", "-b:a", "128k"];
+        for name in ["aac.mp4", "aac.ts", "aac.mkv", "aac.m2ts"] {
+            let src = fixture(dir.path(), name, "stereo", &h264, &aac);
+            let p = play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Copy).await;
+            assert_eq!((p.codec.as_str(), p.channels), ("aac", 2), "{name}");
+        }
+        // Broadcast MPEG-TS: MP2 is encoded, and trimmed where the copied video's segment starts.
+        let src = fixture(dir.path(), "mp2.ts", "stereo", &h264, &["-c:a", "mp2"]);
+        assert_eq!(play_through(dir.path(), &src, Some("eac3"), AudioMode::Aac).await.codec, "aac");
+        // DTS in MPEG-TS for a phone: E-AC-3 from a run started mid-file has its description.
+        let src = fixture(dir.path(), "dts.ts", "5.1", &h264, &["-c:a", "dca"]);
+        let p = play_through(dir.path(), &src, Some("eac3"), AudioMode::Eac3).await;
+        assert_eq!((p.codec.as_str(), p.channels), ("eac3", 6));
+        // Dolby Digital in MP4 is copied.
+        let src = fixture(dir.path(), "ac3.mp4", "5.1", &h264, &["-c:a", "ac3"]);
+        assert_eq!(play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Copy).await.codec, "ac3");
+    }
+
+    /// FLAC knows no 7.0: ffmpeg's FLAC encoder would relabel it 6.1 by position, playing back
+    /// left from the subwoofer. It is remixed to 7.1 instead, each channel where it belongs.
+    #[tokio::test]
+    async fn flac_remixes_layouts_it_cannot_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        // 7.0 is FL FR FC BL BR SL SR: the tone is in back left alone.
+        let src = surround_fixture(dir.path(), "70.mkv", "7.0:3", &["-c:a", "flac", "-sample_fmt", "s16"]);
+        let info = crate::probe::probe("ffprobe", &src).await.unwrap();
+        assert_eq!(info.audio[0].layout.as_deref(), Some("7.0"));
+        let p = play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Flac).await;
+        assert_eq!((p.codec.as_str(), p.channels, p.bits), ("flac", 8, 16));
+        // 7.1 is FL FR FC LFE BL BR SL SR: back left is channel 4; the LFE stays silent.
+        let loud = |c: u32| {
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-i"]).arg(dir.path().join("joined.mp4"))
+                .args(["-af", &format!("pan=mono|c0=c{c},volumedetect"), "-f", "null", "-"])
+                .output().unwrap();
+            let log = String::from_utf8_lossy(&out.stderr).to_string();
+            let max = log.lines().find_map(|l| l.split("max_volume: ").nth(1)).and_then(|v| v.trim_end_matches(" dB").parse::<f64>().ok());
+            max.unwrap_or_else(|| panic!("no volume for channel {c}: {log}")) > -40.0
+        };
+        assert!(loud(4), "back left plays from back left");
+        assert!(!loud(3), "nothing from the subwoofer");
+    }
+
+    /// TrueHD (lossless, 24-bit) stays lossless and 24-bit as FLAC.
+    #[tokio::test]
+    async fn truehd_becomes_24_bit_flac() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = surround_fixture(dir.path(), "truehd.mkv", "5.1", &["-c:a", "truehd"]);
+        let p = play_through(dir.path(), &src, Some("flac,eac3"), AudioMode::Flac).await;
+        assert_eq!((p.codec.as_str(), p.channels, p.bits), ("flac", 6, 24));
     }
 
     #[test]

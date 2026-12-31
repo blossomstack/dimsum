@@ -724,6 +724,12 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Replaces what probing said about an item, keeping everything else (keyframes included).
+    pub fn set_info(&self, id: i64, info: &MediaInfo) -> Result<()> {
+        self.conn().execute("UPDATE items SET info = ?2 WHERE id = ?1", params![id, serde_json::to_string(info)?])?;
+        Ok(())
+    }
+
     pub fn set_keyframes(&self, id: i64, keyframes: &Keyframes) -> Result<()> {
         self.conn().execute(
             "UPDATE items SET keyframes = ?2 WHERE id = ?1",
@@ -1307,7 +1313,7 @@ mod tests {
         let mut it = Item { library: "M".into(), kind: "movie".into(), path: "/a.mkv".into(), title: "A".into(), ..Default::default() };
         db.upsert(&it).unwrap();
         let id = db.items(0, "M").unwrap()[0].id;
-        let kf = Keyframes { times: vec![0.0, 2.0], sizes: vec![10, 20] };
+        let kf = Keyframes { times: vec![0.0, 2.0], sizes: vec![10, 20], delay: Some(0.0) };
         db.set_keyframes(id, &kf).unwrap();
         assert_eq!(db.keyframes(id).unwrap(), Some(kf));
         // Bare arrays from before sizes were kept read as missing, so they're probed again.

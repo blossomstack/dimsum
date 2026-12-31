@@ -15,7 +15,19 @@ pub struct Request {
     /// `hls`: never play a video file as-is; repackage it. The Apple app always asks for this:
     /// Apple TV audio over AirPlay runs dry with a progressive file (#Dimsum/40).
     pub mode: Option<String>,
+    /// Audio the device can take beyond AAC, comma-separated: `flac` (lossless surround, Apple TV),
+    /// `eac3` (Dolby Digital Plus 5.1, iPhone). Decides what DTS and TrueHD become (#Dimsum/41).
+    pub audio_caps: Option<String>,
 }
+
+impl Request {
+    fn can(&self, codec: &str) -> bool {
+        self.audio_caps.as_deref().is_some_and(|c| c.split(',').any(|c| c.trim() == codec))
+    }
+}
+
+/// The `audio_caps` values the apps send, for rebuilding a session from its id.
+pub const AUDIO_CAPS: &[Option<&str>] = &[None, Some("flac,eac3"), Some("eac3")];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
@@ -45,9 +57,14 @@ pub enum AudioMode {
     Copy,
     /// Stereo AAC.
     Aac,
-    /// 5.1 AAC, for surround that can't be copied (DTS, TrueHD, multichannel FLAC/PCM).
-    /// Not E-AC-3: ffmpeg can't write an fMP4 init segment for audio it is encoding to (E-)AC-3.
+    /// 5.1 AAC, for surround that can't be copied (DTS, TrueHD, multichannel FLAC/PCM) on a
+    /// device that said nothing about what else it takes.
     Aac51,
+    /// Lossless FLAC with every channel (up to 7.1): Apple TV decodes it to multichannel PCM.
+    /// DTS and TrueHD can't leave an Apple TV as a bitstream, so this is the best they can sound.
+    Flac,
+    /// Dolby Digital Plus 5.1 at 640 kbps (ffmpeg's encoder stops at 5.1).
+    Eac3,
 }
 
 impl HlsPlan {
@@ -68,6 +85,8 @@ impl HlsPlan {
 
 const DIRECT_AUDIO: &[&str] = &["aac", "ac3", "eac3", "mp3", "alac", "flac"];
 const HLS_AUDIO: &[&str] = &["aac", "ac3", "eac3"];
+/// Below this cap, lossless surround (~3–6 Mbps) gives way to Dolby Digital Plus.
+const FLAC_MIN_BITRATE: u64 = 20_000_000;
 /// Default encode bitrate per output height when the client sets no cap.
 fn encode_bitrate(height: u32) -> u64 {
     match height {
@@ -115,17 +134,48 @@ pub fn plan(info: &MediaInfo, req: &Request) -> Plan {
             VideoMode::Encode { height, bitrate }
         }
     };
-    let audio_mode = audio.map(|a| {
-        let mode = if HLS_AUDIO.contains(&a.codec.as_str()) {
-            AudioMode::Copy
-        } else if a.channels > 2 {
-            AudioMode::Aac51
-        } else {
-            AudioMode::Aac
-        };
-        (a.index, mode)
-    });
+    let audio_mode = audio.map(|a| (a.index, audio_mode(a, req)));
     Plan::Hls(HlsPlan { video: Some(video_mode), audio: audio_mode })
+}
+
+/// What a video's audio track becomes in HLS: copied when fMP4 HLS carries it and the device
+/// plays it; lossless FLAC for lossless or DTS audio on a device that takes it; otherwise Dolby
+/// Digital Plus or AAC.
+fn audio_mode(a: &AudioStream, req: &Request) -> AudioMode {
+    let codec = a.codec.as_str();
+    let flac = req.can("flac") && req.max_bitrate.is_none_or(|b| b >= FLAC_MIN_BITRATE);
+    if HLS_AUDIO.contains(&codec) {
+        return AudioMode::Copy;
+    }
+    // A FLAC source is copied unless Apple TV can't take it as it is: 32-bit (-11821), or a
+    // channel mask MP4's FLAC box can't carry (it would play as the count's default layout).
+    let fits = a.bit_depth.is_none_or(|b| b <= 24) && flac_layout(a).is_none();
+    if flac && codec == "flac" && a.channels <= 8 && fits {
+        return AudioMode::Copy;
+    }
+    // Lossy DTS too: decoding it is exact, and FLAC keeps it so instead of encoding it again.
+    if flac && a.channels <= 8 && (crate::probe::is_lossless(codec) || codec == "dts") {
+        return AudioMode::Flac;
+    }
+    match a.channels {
+        c if c > 2 && req.can("eac3") => AudioMode::Eac3,
+        c if c > 2 => AudioMode::Aac51,
+        _ => AudioMode::Aac,
+    }
+}
+
+/// FLAC (in MP4 too) only knows one layout per channel count: mono, stereo, 3.0, quad, 5.0,
+/// 5.1, 6.1, 7.1. ffmpeg's FLAC encoder relabels any other layout by position without remixing,
+/// so 2.1's LFE would play from the center speaker and 7.0's back left from the subwoofer. Those
+/// are remixed to the layout this returns first; None when the source's layout is fine (or unknown).
+pub fn flac_layout(a: &AudioStream) -> Option<&'static str> {
+    const FLAC: &[&str] = &["mono", "stereo", "3.0", "quad", "5.0", "5.0(side)", "5.1", "5.1(side)", "6.1", "7.1"];
+    let layout = a.layout.as_deref()?;
+    // "8 channels" and the like: no order to go by.
+    if a.channels <= 2 || FLAC.contains(&layout) || layout.ends_with("channels") {
+        return None;
+    }
+    Some(if a.channels <= 6 { "5.1" } else { "7.1" })
 }
 
 fn pick_audio(streams: &[AudioStream], wanted: Option<u32>) -> Option<&AudioStream> {
@@ -215,6 +265,79 @@ mod tests {
         assert_eq!(hls("matroska,webm", "hevc", "", "flac", 2), (hvc1.clone(), AudioMode::Aac));
         assert_eq!(hls("mov,mp4,m4a", "h264", "avc1", "mp3", 2), (VideoMode::Copy { tag: None }, AudioMode::Aac));
         assert!(matches!(hls("avi", "mpeg4", "XVID", "mp3", 2).0, VideoMode::Encode { .. }));
+    }
+
+    /// What surround and lossless audio becomes for each kind of device (#Dimsum/41).
+    #[test]
+    fn audio_follows_the_device() {
+        let mode = |caps: Option<&str>, codec: &str, channels: u32| {
+            let mut info = video("matroska,webm", "hevc", "", codec);
+            info.audio[0].channels = channels;
+            let req = Request { mode: Some("hls".into()), audio_caps: caps.map(String::from), ..Default::default() };
+            let Plan::Hls(p) = plan(&info, &req) else { panic!("expected HLS") };
+            p.audio.unwrap().1
+        };
+        let tv = Some("flac,eac3");
+        let phone = Some("eac3");
+        // Apple TV: lossless and DTS become FLAC with every channel; FLAC is copied.
+        assert_eq!(mode(tv, "dts", 8), AudioMode::Flac);
+        assert_eq!(mode(tv, "truehd", 8), AudioMode::Flac);
+        assert_eq!(mode(tv, "pcm_s24le", 6), AudioMode::Flac);
+        assert_eq!(mode(tv, "flac", 8), AudioMode::Copy);
+        // FLAC Apple TV can't take as it is gets written again.
+        let flac = |bits: u32, layout: &str| {
+            let mut info = video("matroska,webm", "hevc", "", "flac");
+            info.audio[0].channels = 7;
+            info.audio[0].bit_depth = Some(bits);
+            info.audio[0].layout = Some(layout.into());
+            let Plan::Hls(p) = plan(&info, &Request { mode: Some("hls".into()), audio_caps: tv.map(String::from), ..Default::default() }) else { panic!() };
+            p.audio.unwrap().1
+        };
+        assert_eq!(flac(24, "6.1"), AudioMode::Copy);
+        assert_eq!(flac(32, "6.1"), AudioMode::Flac, "32-bit FLAC doesn't decode on Apple TV");
+        assert_eq!(flac(24, "7.0"), AudioMode::Flac, "a 7.0 mask would play as 6.1");
+        assert_eq!(mode(tv, "eac3", 6), AudioMode::Copy);
+        assert_eq!(mode(tv, "opus", 6), AudioMode::Eac3, "lossy surround stays lossy");
+        assert_eq!(mode(tv, "mp3", 2), AudioMode::Aac);
+        // iPhone: Dolby Digital Plus 5.1 for surround, AAC for stereo.
+        assert_eq!(mode(phone, "dts", 8), AudioMode::Eac3);
+        assert_eq!(mode(phone, "truehd", 6), AudioMode::Eac3);
+        assert_eq!(mode(phone, "flac", 8), AudioMode::Eac3);
+        assert_eq!(mode(phone, "flac", 2), AudioMode::Aac);
+        // Older apps say nothing: as before.
+        assert_eq!(mode(None, "dts", 6), AudioMode::Aac51);
+        assert_eq!(mode(None, "flac", 2), AudioMode::Aac);
+        // A capped connection gives up lossless.
+        let mut info = video("matroska,webm", "hevc", "", "truehd");
+        info.audio[0].channels = 8;
+        let req = Request { mode: Some("hls".into()), audio_caps: tv.map(String::from), max_bitrate: Some(8_000_000), ..Default::default() };
+        let Plan::Hls(p) = plan(&info, &req) else { panic!() };
+        assert_eq!(p.audio.unwrap().1, AudioMode::Eac3);
+        // Each output is its own session.
+        let key = |caps| {
+            let Plan::Hls(p) = plan(&info, &Request { mode: Some("hls".into()), audio_caps: caps, ..Default::default() }) else { panic!() };
+            p.key()
+        };
+        assert_ne!(key(Some("flac,eac3".into())), key(Some("eac3".into())));
+    }
+
+    #[test]
+    fn layouts_flac_cannot_hold_are_remixed() {
+        let a = |channels: u32, layout: Option<&str>| {
+            flac_layout(&AudioStream { codec: "dts".into(), channels, layout: layout.map(String::from), ..Default::default() })
+        };
+        assert_eq!(a(6, Some("5.1(side)")), None);
+        assert_eq!(a(6, Some("5.1")), None);
+        assert_eq!(a(7, Some("6.1")), None);
+        assert_eq!(a(8, Some("7.1")), None);
+        assert_eq!(a(2, Some("downmix")), None);
+        assert_eq!(a(8, Some("8 channels")), None);
+        assert_eq!(a(8, None), None);
+        assert_eq!(a(3, Some("2.1")), Some("5.1"), "keeps the LFE out of the center speaker");
+        assert_eq!(a(4, Some("4.0")), Some("5.1"));
+        assert_eq!(a(7, Some("7.0")), Some("7.1"), "keeps back left out of the LFE");
+        assert_eq!(a(7, Some("6.1(back)")), Some("7.1"));
+        assert_eq!(a(8, Some("7.1(wide)")), Some("7.1"));
     }
 
     #[test]

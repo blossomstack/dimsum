@@ -20,7 +20,13 @@ pub struct MediaInfo {
     pub tags: HashMap<String, String>,
     /// Cover art embedded in a music file.
     pub has_cover: bool,
+    /// `PROBE_VERSION` when probed; older catalog entries lack fields probing now reads.
+    #[serde(default)]
+    pub probe_version: u32,
 }
+
+/// 1: audio profiles ("DTS-HD MA", Atmos). 2: audio channel layouts.
+pub const PROBE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoStream {
@@ -51,6 +57,51 @@ pub struct AudioStream {
     pub bit_depth: Option<u32>,
     #[serde(default)]
     pub bit_rate: Option<u64>,
+    /// ffprobe's profile, e.g. "DTS-HD MA", "DTS-HD MA + DTS:X", "Dolby TrueHD + Dolby Atmos".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// ffprobe's channel layout, e.g. "5.1(side)", "7.1", "2.1"; None when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
+impl AudioStream {
+    /// How the track is named to people: "DTS-HD MA 7.1", "TrueHD 7.1 Atmos", "AAC Stereo".
+    pub fn format(&self) -> String {
+        let profile = self.profile.as_deref().filter(|p| !p.is_empty() && *p != "unknown").unwrap_or("");
+        let atmos = profile.contains("Atmos");
+        let name = match self.codec.as_str() {
+            "dts" if profile.contains("DTS:X") => "DTS:X".to_string(),
+            "dts" if profile.starts_with("DTS") => profile.to_string(),
+            "dts" => "DTS".into(),
+            "truehd" => "TrueHD".into(),
+            "mlp" => "MLP".into(),
+            "eac3" => "Dolby Digital+".into(),
+            "ac3" => "Dolby Digital".into(),
+            "aac" => "AAC".into(),
+            "flac" => "FLAC".into(),
+            "alac" => "ALAC".into(),
+            "mp3" => "MP3".into(),
+            "opus" => "Opus".into(),
+            "vorbis" => "Vorbis".into(),
+            c if c.starts_with("pcm_") => "PCM".into(),
+            c => c.to_uppercase(),
+        };
+        let layout = match self.channels {
+            1 => "Mono".to_string(),
+            2 => "Stereo".into(),
+            3 => "2.1".into(),
+            6 => "5.1".into(),
+            7 => "6.1".into(),
+            8 => "7.1".into(),
+            n => format!("{n} ch"),
+        };
+        let mut out = format!("{name} {layout}");
+        if atmos {
+            out.push_str(" Atmos");
+        }
+        out
+    }
 }
 
 /// How a music file sounds on paper, for display.
@@ -108,6 +159,8 @@ struct RawStream {
     bits_per_raw_sample: Option<String>,
     bits_per_sample: Option<u32>,
     bit_rate: Option<String>,
+    profile: Option<String>,
+    channel_layout: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
     #[serde(default)]
@@ -150,6 +203,7 @@ pub fn parse(json: &[u8]) -> Result<MediaInfo> {
         bit_rate: format.bit_rate.and_then(|b| b.parse().ok()),
         // Tag case varies by container ("ARTIST" in FLAC, "artist" in MP4).
         tags: format.tags.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(),
+        probe_version: PROBE_VERSION,
         ..Default::default()
     };
     for s in raw.streams {
@@ -187,6 +241,8 @@ pub fn parse(json: &[u8]) -> Result<MediaInfo> {
                     sample_rate: s.sample_rate.and_then(|r| r.parse().ok()).filter(|&r| r > 0),
                     bit_depth: s.bits_per_raw_sample.and_then(|b| b.parse().ok()).or(s.bits_per_sample).filter(|&b| b > 0),
                     bit_rate: s.bit_rate.and_then(|b| b.parse().ok()),
+                    profile: s.profile.filter(|p| !p.is_empty() && p != "unknown"),
+                    layout: s.channel_layout.filter(|l| !l.is_empty() && l != "unknown"),
                 })
             }
             _ => {}
@@ -202,14 +258,29 @@ pub fn parse(json: &[u8]) -> Result<MediaInfo> {
 pub struct Keyframes {
     pub times: Vec<f64>,
     pub sizes: Vec<u64>,
+    /// How far a keyframe's decode time runs ahead of its presentation time (B-frames).
+    /// ffmpeg's HLS writer cuts every stream at the keyframe's decode time, so a segment's
+    /// audio starts this much before its video. None in caches from before it was kept.
+    #[serde(default)]
+    pub delay: Option<f64>,
 }
 
 pub async fn keyframes(ffprobe: &str, path: &Path) -> Result<Keyframes> {
+    packets(ffprobe, path, None).await
+}
+
+/// Only `delay`, from the first packets: for keyframes cached before it was kept.
+pub async fn video_delay(ffprobe: &str, path: &Path) -> Result<f64> {
+    Ok(packets(ffprobe, path, Some("%+#16")).await?.delay.unwrap_or(0.0))
+}
+
+async fn packets(ffprobe: &str, path: &Path, interval: Option<&str>) -> Result<Keyframes> {
     let out = Command::new(ffprobe)
         .args([
             "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "packet=pts_time,size,flags", "-of", "compact=p=0",
+            "-show_entries", "packet=pts_time,dts_time,size,flags", "-of", "compact=p=0",
         ])
+        .args(interval.map(|i| ["-read_intervals", i]).into_iter().flatten())
         .arg(path)
         .kill_on_drop(true)
         .output()
@@ -224,15 +295,20 @@ pub async fn keyframes(ffprobe: &str, path: &Path) -> Result<Keyframes> {
 fn parse_packets(text: &str) -> Keyframes {
     let mut groups: Vec<(f64, u64)> = Vec::new();
     let mut before_first = 0;
+    let mut delay = None;
     for line in text.lines() {
-        let (mut time, mut size, mut key) = (None, 0, false);
+        let (mut time, mut dts, mut size, mut key) = (None, None, 0, false);
         for field in line.split('|') {
             match field.split_once('=') {
                 Some(("pts_time", t)) => time = t.parse::<f64>().ok(),
+                Some(("dts_time", t)) => dts = t.parse::<f64>().ok(),
                 Some(("size", s)) => size = s.parse().unwrap_or(0),
                 Some(("flags", f)) => key = f.starts_with('K'),
                 _ => {}
             }
+        }
+        if let (true, None, Some(p), Some(d)) = (key, delay, time, dts) {
+            delay = Some((p - d).max(0.0));
         }
         match (key, time) {
             (true, Some(t)) => groups.push((t, size)),
@@ -246,7 +322,7 @@ fn parse_packets(text: &str) -> Keyframes {
         g.1 += before_first;
     }
     groups.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Keyframes { times: groups.iter().map(|g| g.0).collect(), sizes: groups.iter().map(|g| g.1).collect() }
+    Keyframes { times: groups.iter().map(|g| g.0).collect(), sizes: groups.iter().map(|g| g.1).collect(), delay }
 }
 
 #[cfg(test)]
@@ -255,8 +331,8 @@ mod tests {
 
     #[test]
     fn packets_group_by_keyframe() {
-        let text = "pts_time=0.083|size=10|flags=__\npts_time=0.000|size=100|flags=K__\npts_time=0.042|size=20|flags=___\npts_time=N/A|size=5|flags=__\npts_time=2.000|size=80|flags=K_\npts_time=2.042|size=1|flags=__\n";
-        assert_eq!(parse_packets(text), Keyframes { times: vec![0.0, 2.0], sizes: vec![135, 81] });
+        let text = "pts_time=0.083|size=10|flags=__\npts_time=0.000|dts_time=-0.083|size=100|flags=K__\npts_time=0.042|size=20|flags=___\npts_time=N/A|size=5|flags=__\npts_time=2.000|size=80|flags=K_\npts_time=2.042|size=1|flags=__\n";
+        assert_eq!(parse_packets(text), Keyframes { times: vec![0.0, 2.0], sizes: vec![135, 81], delay: Some(0.083) });
     }
 
     #[test]
@@ -266,7 +342,7 @@ mod tests {
             {"index":0,"codec_type":"video","codec_name":"hevc","codec_tag_string":"[0][0][0][0]",
              "width":3840,"height":2160,"pix_fmt":"yuv420p10le","color_transfer":"smpte2084",
              "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8}]},
-            {"index":1,"codec_type":"audio","codec_name":"truehd","channels":8,"tags":{"language":"eng"}},
+            {"index":1,"codec_type":"audio","codec_name":"truehd","profile":"Dolby TrueHD + Dolby Atmos","channels":8,"tags":{"language":"eng"}},
             {"index":2,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}}
           ],
           "format": {"format_name":"matroska,webm","duration":"7200.5","start_time":"0.007","bit_rate":"40000000",
@@ -276,10 +352,26 @@ mod tests {
         let v = info.video.unwrap();
         assert_eq!((v.codec.as_str(), v.width, v.dv_profile), ("hevc", 3840, Some(8)));
         assert_eq!(info.audio[0].codec, "truehd");
+        assert_eq!(info.audio[0].format(), "TrueHD 7.1 Atmos");
         assert_eq!(info.audio[0].language.as_deref(), Some("eng"));
         assert!(info.has_cover);
         assert_eq!(info.tags["title"], "Film");
         assert_eq!(info.duration, 7200.5);
+    }
+
+    #[test]
+    fn audio_format_names() {
+        let a = |codec: &str, channels: u32, profile: Option<&str>| {
+            AudioStream { codec: codec.into(), channels, profile: profile.map(String::from), ..Default::default() }.format()
+        };
+        assert_eq!(a("dts", 8, Some("DTS-HD MA")), "DTS-HD MA 7.1");
+        assert_eq!(a("dts", 8, Some("DTS-HD MA + DTS:X")), "DTS:X 7.1");
+        assert_eq!(a("dts", 6, Some("DTS")), "DTS 5.1");
+        assert_eq!(a("dts", 6, None), "DTS 5.1");
+        assert_eq!(a("truehd", 8, Some("Dolby TrueHD + Dolby Atmos")), "TrueHD 7.1 Atmos");
+        assert_eq!(a("eac3", 6, Some("Dolby Digital Plus + Dolby Atmos")), "Dolby Digital+ 5.1 Atmos");
+        assert_eq!(a("aac", 2, Some("LC")), "AAC Stereo");
+        assert_eq!(a("pcm_s24le", 6, None), "PCM 5.1");
     }
 
     #[test]

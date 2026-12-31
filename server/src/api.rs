@@ -389,7 +389,32 @@ pub async fn rescan(app: &Arc<App>, log_unchanged: bool) {
     drop(guard);
     // Hours for a new library: not under the scan lock, nor in the way of the next scan.
     let app = app.clone();
-    tokio::spawn(async move { index_keyframes(&app).await });
+    tokio::spawn(async move {
+        reprobe_videos(&app).await;
+        index_keyframes(&app).await;
+    });
+}
+
+/// Probes videos catalogued before probing read what it reads now (audio profiles, for
+/// "DTS-HD MA 7.1"). Unlike a rescan of a changed file, it keeps their cached keyframes.
+async fn reprobe_videos(app: &App) {
+    let Ok(_one) = app.keyframe_index.try_lock() else { return };
+    let mut n = 0;
+    for lib in &app.config.libraries {
+        let Ok(items) = app.db.items(0, &lib.name) else { continue };
+        for it in items.iter().filter(|it| it.info.video.is_some() && it.info.probe_version < probe::PROBE_VERSION) {
+            match probe::probe(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path)).await {
+                Ok(info) => match app.db.set_info(it.id, &info) {
+                    Ok(()) => n += 1,
+                    Err(e) => tracing::warn!(id = it.id, "saving probe failed: {e:#}"),
+                },
+                Err(e) => tracing::debug!(id = it.id, "probing again failed: {e:#}"),
+            }
+        }
+    }
+    if n > 0 {
+        tracing::info!(items = n, "probed videos again");
+    }
 }
 
 /// Reads keyframes ahead of time for videos HLS will stream-copy: it means reading the whole
@@ -682,6 +707,11 @@ async fn item(access: Access, State(app): Shared, Path(id): Path<i64>) -> Result
     let it = load(&app, &access, id)?;
     let mut v = serde_json::to_value(&it)?;
     v["media"] = serde_json::to_value(&it.info)?;
+    if let Some(tracks) = v["media"]["audio"].as_array_mut() {
+        for (t, a) in tracks.iter_mut().zip(&it.info.audio) {
+            t["format"] = json!(a.format());
+        }
+    }
     Ok(Json(v))
 }
 
@@ -713,9 +743,11 @@ fn device(access: &Access) -> String {
 /// while, or lost when the server restarted. Only what `play` hands this device can be made.
 async fn reopen_session(app: &App, access: &Access, it: &Item, id: &str) -> Result<Arc<hls::Session>> {
     let device = device(access);
-    let tracks = std::iter::once(None).chain(it.info.audio.iter().map(|a| Some(a.index)));
-    for audio in tracks {
-        let req = playback::Request { mode: Some("hls".into()), audio, ..Default::default() };
+    let tracks: Vec<Option<u32>> = std::iter::once(None).chain(it.info.audio.iter().map(|a| Some(a.index))).collect();
+    let asks: Vec<(Option<u32>, Option<&str>)> =
+        tracks.iter().flat_map(|&audio| playback::AUDIO_CAPS.iter().map(move |&caps| (audio, caps))).collect();
+    for (audio, caps) in asks {
+        let req = playback::Request { mode: Some("hls".into()), audio, audio_caps: caps.map(String::from), ..Default::default() };
         let Plan::Hls(plan) = playback::plan(&it.info, &req) else { continue };
         if hls::session_id(it.id, &plan, &device) != id {
             continue;
@@ -731,7 +763,12 @@ async fn reopen_session(app: &App, access: &Access, it: &Item, id: &str) -> Resu
 }
 
 async fn keyframes(app: &App, it: &Item) -> Result<probe::Keyframes> {
-    if let Some(k) = app.db.keyframes(it.id)? {
+    if let Some(mut k) = app.db.keyframes(it.id)? {
+        if k.delay.is_none() {
+            // Cached before the delay was kept: the first packets tell it.
+            k.delay = Some(probe::video_delay(&app.config.ffmpeg.ffprobe, std::path::Path::new(&it.path)).await.unwrap_or(0.0));
+            app.db.set_keyframes(it.id, &k)?;
+        }
         return Ok(k);
     }
     // Reading a big file can outlast the client's request: finish and keep it anyway,
@@ -1597,9 +1634,13 @@ mod tests {
                 out["url"].as_str().unwrap().to_string()
             }
         };
-        let on_tv = play(tv.clone(), "&audio=2").await;
-        let on_phone = play(phone.clone(), "&audio=2").await;
+        // Each app says what audio it takes: the TV gets the DTS track as FLAC, the phone as E-AC-3.
+        let on_tv = play(tv.clone(), "&audio=2&audio_caps=flac,eac3").await;
+        let on_phone = play(phone.clone(), "&audio=2&audio_caps=eac3").await;
+        assert!(on_tv.contains(".2-flac-") && on_phone.contains(".2-eac3-"), "{on_tv} {on_phone}");
         assert_ne!(on_tv, on_phone);
+        let (_, detail) = s.call("GET", &format!("/api/items/{cartoon}"), Some(&tv), null.clone()).await;
+        assert_eq!(detail["media"]["audio"][1]["format"], "DTS 5.1");
         assert!(!on_tv.split('?').next().unwrap().contains(&tv), "no token in the session id");
         let main = |url: &str| url.replace("master.m3u8", "main.m3u8");
         assert_eq!(s.call_bytes("GET", &main(&on_tv), None, &[]).await.0, StatusCode::OK);
