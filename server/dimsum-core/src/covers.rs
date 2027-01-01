@@ -824,9 +824,15 @@ fn now_unix() -> u64 {
 }
 
 fn temp_path(dir: &Path, key: &str, ext: &str) -> PathBuf {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = *NONCE.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        let _ = getrandom::fill(&mut buf);
+        u64::from_le_bytes(buf)
+    });
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("{key}.tmp-{}-{n}.{ext}", std::process::id()))
+    dir.join(format!("{key}.tmp-{nonce:x}-{n}.{ext}"))
 }
 
 fn remove_if_exists(path: &Path) -> Result<bool> {

@@ -1,22 +1,37 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
 use clap::Parser;
+use dimsum_core::api::{self, App};
 use dimsum_core::config::{self, Config, Ffmpeg};
+use dimsum_core::covers::Covers;
+use dimsum_core::db::{Db, Item};
+use dimsum_core::files::FileServer;
+use dimsum_core::iptv::Signer;
+use dimsum_core::jobs::{Jobs, Task};
+use dimsum_core::scan;
 use dimsum_media_worker::encoder;
 use dimsum_media_worker::hls::Hls;
 use dimsum_media_worker::iptv::IptvClient;
+use dimsum_media_worker::iptv_worker::IptvWorker;
 use dimsum_media_worker::local::Local;
-use dimsum_media_worker::server::{self, WorkerState};
+use dimsum_media_worker::outbound::Http as OutboundHttp;
+use dimsum_media_worker::pg;
+use dimsum_media_worker::server::{self, JobHooks, WorkerState};
 use tower_http::trace::TraceLayer;
 
-/// Dimsum native media worker (ffmpeg/ffprobe/VAAPI, HLS & live sessions, IPTV egress).
+/// Dimsum native media worker (ffmpeg/ffprobe/VAAPI, HLS & live sessions, IPTV egress,
+/// and Postgres-backed background jobs).
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Optional Dimsum JSON config file (supplies defaults for data_dir, ffmpeg, iptv_proxy).
+    /// Optional Dimsum JSON config file (supplies libraries, data_dir, ffmpeg, iptv_proxy, scan_interval_secs).
     #[arg(long, short, env = "DIMSUM_CONFIG")]
     config: Option<PathBuf>,
 
@@ -28,7 +43,12 @@ struct Args {
     #[arg(long, env = "DIMSUM_WORKER_TOKEN")]
     auth_token: Option<String>,
 
-    /// Data directory for transcodes and IPTV logo cache (overrides config.data_dir).
+    /// Optional Postgres connection URL; when set, enables background rescans, keyframe/metadata
+    /// backfills, IPTV/EPG refresh, album cover lookups, and `/jobs/*` hooks.
+    #[arg(long, env = "DIMSUM_POSTGRES_URL")]
+    postgres_url: Option<String>,
+
+    /// Data directory for transcodes and caches (overrides config.data_dir).
     #[arg(long, env = "DIMSUM_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
@@ -51,6 +71,74 @@ struct Args {
     /// Outbound proxy URL for IPTV traffic (overrides config.iptv_proxy).
     #[arg(long, env = "DIMSUM_IPTV_PROXY")]
     iptv_proxy: Option<String>,
+}
+
+struct NoopFiles;
+
+#[async_trait]
+impl FileServer for NoopFiles {
+    async fn serve_file(&self, _path: &Path, _req: Request<Body>) -> Result<Response> {
+        Ok(StatusCode::NOT_IMPLEMENTED.into_response())
+    }
+}
+
+struct WorkerJobs {
+    app: OnceLock<Weak<App>>,
+    iptv: Arc<IptvWorker>,
+    covers: Arc<Covers>,
+}
+
+impl WorkerJobs {
+    fn new(iptv: Arc<IptvWorker>, covers: Arc<Covers>) -> Self {
+        Self {
+            app: OnceLock::new(),
+            iptv,
+            covers,
+        }
+    }
+
+    fn attach(&self, app: &Arc<App>) {
+        let _ = self.app.set(Arc::downgrade(app));
+    }
+}
+
+impl Jobs for WorkerJobs {
+    fn rescan(&self) {
+        if let Some(app) = self.app.get().and_then(Weak::upgrade) {
+            tokio::spawn(async move { api::rescan(&app, true).await });
+        }
+    }
+
+    fn refresh_iptv_source(&self, id: i64) {
+        self.iptv.trigger_refresh(id);
+    }
+
+    fn fetch_cover(&self, item: &Item) -> bool {
+        self.covers.enqueue(item)
+    }
+
+    fn spawn(&self, task: Task) {
+        tokio::spawn(task);
+    }
+}
+
+impl JobHooks for WorkerJobs {
+    fn rescan(&self, full: bool) {
+        if let Some(app) = self.app.get().and_then(Weak::upgrade) {
+            tokio::spawn(async move { api::rescan(&app, full).await });
+        }
+    }
+
+    fn iptv_refresh(&self, source_id: Option<i64>) {
+        match source_id {
+            Some(id) => self.iptv.trigger_refresh(id),
+            None => self.iptv.trigger_all(),
+        }
+    }
+
+    fn fetch_cover(&self, item: &Item) {
+        self.covers.enqueue(item);
+    }
 }
 
 #[tokio::main]
@@ -102,8 +190,8 @@ async fn main() -> Result<()> {
     tracing::info!(encoder = enc.name(), "video encoder");
 
     let hls = Arc::new(Hls::new(data_dir.join("transcode"), ffmpeg_cfg.ffmpeg.clone(), enc)?);
-    let iptv = Arc::new(IptvClient::new(iptv_proxy.as_deref(), data_dir.join("cache").join("iptv-logos"))?);
-    let local = Arc::new(Local::new(&ffmpeg_cfg, hls.clone(), iptv));
+    let iptv_client = Arc::new(IptvClient::new(iptv_proxy.as_deref(), data_dir.join("cache").join("iptv-logos"))?);
+    let local = Arc::new(Local::new(&ffmpeg_cfg, hls.clone(), iptv_client.clone()));
 
     tokio::spawn(async move {
         let mut tick = 0u32;
@@ -117,10 +205,85 @@ async fn main() -> Result<()> {
         }
     });
 
-    let state = Arc::new(WorkerState::new(local, args.auth_token));
+    let mut state = WorkerState::new(local.clone(), args.auth_token);
+
+    if let Some(pg_url) = args.postgres_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let db: Db = Arc::new(pg::open(pg_url)?);
+        let worker_cfg = cfg.unwrap_or_else(|| Config {
+            listen: args.listen.clone(),
+            name: "Dimsum".into(),
+            announce: false,
+            data_dir: data_dir.clone(),
+            fetch_covers: false,
+            scan_interval_secs: 900,
+            iptv_proxy: iptv_proxy.clone(),
+            ffmpeg: ffmpeg_cfg.clone(),
+            libraries: Vec::new(),
+        });
+        db.forget_unregistered(
+            &worker_cfg
+                .libraries
+                .iter()
+                .map(|l| l.name.clone())
+                .collect::<Vec<_>>(),
+        )?;
+
+        const CATALOG: i64 = 3;
+        let version = db.catalog_version()?;
+        if version < CATALOG {
+            let n = scan::redescribe(&db, &worker_cfg.libraries)?;
+            let reprobe = if version < 3 { db.reprobe_tracks()? } else { 0 };
+            db.set_catalog_version(CATALOG)?;
+            tracing::info!(items = n, reprobe, "re-described the catalog");
+        }
+
+        let covers = Arc::new(Covers::new(
+            data_dir.join("cache").join("albums"),
+            Arc::new(OutboundHttp::new()?),
+        )?);
+        let iptv_worker = Arc::new(IptvWorker::new(db.clone(), iptv_client));
+        let jobs = Arc::new(WorkerJobs::new(iptv_worker.clone(), covers.clone()));
+        let signer = Signer::load_or_create(&*db)?;
+        let app = Arc::new(App {
+            config: worker_cfg,
+            db,
+            media: local,
+            files: Arc::new(NoopFiles),
+            jobs: jobs.clone(),
+            covers: covers.clone(),
+            signer,
+            scanning: Default::default(),
+            keyframe_index: Default::default(),
+            throttle: Default::default(),
+        });
+        jobs.attach(&app);
+        state = state.with_jobs(jobs);
+
+        if app.config.fetch_covers {
+            let c = covers.clone();
+            tokio::spawn(async move { c.run_worker().await });
+        }
+        tokio::spawn(async move { iptv_worker.run_worker().await });
+
+        let scanner = app.clone();
+        tokio::spawn(async move {
+            api::rescan(&scanner, true).await;
+            let interval = scanner.config.scan_interval_secs;
+            if interval == 0 {
+                return;
+            }
+            tracing::info!(interval_secs = interval, "periodic library rescan enabled");
+            loop {
+                tokio::time::sleep(Duration::from_secs(interval)).await;
+                api::rescan(&scanner, false).await;
+            }
+        });
+        tracing::info!("Postgres-backed background jobs enabled");
+    }
+
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!("dimsum-media-worker listening on {}", args.listen);
-    axum::serve(listener, server::router(state).layer(TraceLayer::new_for_http()))
+    axum::serve(listener, server::router(Arc::new(state)).layer(TraceLayer::new_for_http()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

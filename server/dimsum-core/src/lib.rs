@@ -21,6 +21,7 @@ pub mod jobs;
 pub mod media;
 pub mod names;
 pub mod outbound;
+pub mod pg;
 pub mod playback;
 pub mod probe;
 pub mod scan;
