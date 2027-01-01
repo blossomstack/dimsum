@@ -62,6 +62,12 @@ pub trait Store: Send + Sync {
     fn remove_favorite(&self, viewer: i64, fav: &Favorite) -> Result<()>;
     /// A viewer's favorites, newest first.
     fn favorites(&self, viewer: i64) -> Result<Vec<Favorite>>;
+    /// Counts a sign-in try for `viewer` at `now` (unix secs) before the code is checked, so
+    /// tries sent at once, or to other instances, can't all slip past the lock while the slow
+    /// check runs. False while locked: [`LOGIN_TRIES`] tries within [`LOGIN_LOCK_SECS`] of each other.
+    fn login_attempt(&self, viewer: i64, now: i64) -> Result<bool>;
+    /// The right code: forget the misses.
+    fn login_succeeded(&self, viewer: i64) -> Result<()>;
     fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()>;
     fn session(&self, token_hash: &str) -> Result<Option<i64>>;
     fn delete_session(&self, token_hash: &str) -> Result<()>;
@@ -108,6 +114,10 @@ pub trait Store: Send + Sync {
     /// Return `(now, next)` EPG entries keyed by `(source_id, channel_tvg_id)` at `now` (unix secs).
     fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap>;
 }
+
+/// Five wrong tries lock a viewer for a minute, so a 4-digit PIN can't be run through.
+pub const LOGIN_TRIES: i64 = 5;
+pub const LOGIN_LOCK_SECS: i64 = 60;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Item {

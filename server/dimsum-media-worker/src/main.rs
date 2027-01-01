@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use dimsum_core::api::{self, App};
 use dimsum_core::config::{self, Config, Ffmpeg};
 use dimsum_core::covers::Covers;
@@ -31,6 +31,9 @@ use tower_http::trace::TraceLayer;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Optional Dimsum JSON config file (supplies libraries, data_dir, ffmpeg, iptv_proxy, scan_interval_secs).
     #[arg(long, short, env = "DIMSUM_CONFIG")]
     config: Option<PathBuf>,
@@ -71,6 +74,31 @@ struct Args {
     /// Outbound proxy URL for IPTV traffic (overrides config.iptv_proxy).
     #[arg(long, env = "DIMSUM_IPTV_PROXY")]
     iptv_proxy: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// One-shot copy of a native server's SQLite database into an empty Postgres database,
+    /// then a row-count check per table. Opens the SQLite file read-only.
+    Migrate {
+        /// The native server's dimsum.db (stop the server first, or use a copy).
+        #[arg(long)]
+        from_sqlite: PathBuf,
+        /// Target Postgres database; must be empty.
+        #[arg(long, env = "DIMSUM_POSTGRES_URL")]
+        postgres_url: String,
+        /// `FROM=TO`: rewrite item paths starting with FROM, for media mounted at a new path
+        /// (e.g. `/media/videos=/srv/dimsum/media/videos`). Repeatable; ids and watch data stay.
+        #[arg(long, value_parser = parse_map)]
+        map_path: Vec<(String, String)>,
+    },
+}
+
+fn parse_map(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((from, to)) if from.starts_with('/') && to.starts_with('/') => Ok((from.into(), to.into())),
+        _ => Err("expected FROM=TO with absolute paths".into()),
+    }
 }
 
 struct NoopFiles;
@@ -148,6 +176,15 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(Command::Migrate { from_sqlite, postgres_url, map_path }) = &args.command {
+        let store = pg::open(postgres_url)?;
+        let counts = dimsum_media_worker::migrate::run(from_sqlite, &store, map_path)?;
+        for c in &counts {
+            println!("{:<18} sqlite {:>8}  postgres {:>8}", c.table, c.sqlite, c.postgres);
+        }
+        println!("migrated {} into Postgres; row counts match", from_sqlite.display());
+        return Ok(());
+    }
     let cfg = match &args.config {
         Some(path) => Some(Config::load(path)?),
         None => None,
@@ -254,7 +291,6 @@ async fn main() -> Result<()> {
             signer,
             scanning: Default::default(),
             keyframe_index: Default::default(),
-            throttle: Default::default(),
         });
         jobs.attach(&app);
         state = state.with_jobs(jobs);

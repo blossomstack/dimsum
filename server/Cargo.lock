@@ -450,6 +450,7 @@ dependencies = [
  "clap",
  "dimsum-core",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

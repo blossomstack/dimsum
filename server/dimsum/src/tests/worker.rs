@@ -209,7 +209,6 @@ async fn end_to_end_dimsum_core_via_remote_media_worker() {
         signer,
         scanning: Default::default(),
         keyframe_index: Default::default(),
-        throttle: Default::default(),
     });
     jobs.attach(&app);
 

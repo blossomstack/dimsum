@@ -130,7 +130,6 @@ fn app(config: Config, db: Db, hls: Arc<hls::Hls>, covers: Arc<Covers>, iptv: Ar
         signer,
         scanning: Default::default(),
         keyframe_index: Default::default(),
-        throttle: Default::default(),
     });
     jobs.attach(&app);
     Ok(app)

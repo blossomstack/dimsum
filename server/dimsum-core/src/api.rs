@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::albums;
 use crate::art;
-use crate::auth::{self, Access, Owner, Throttle};
+use crate::auth::{self, Access, Owner};
 use crate::config::Config;
 use crate::covers::Covers;
 use crate::db::{Db, Favorite, IptvChannelFilter, IptvGroup, IptvNext, IptvNow, IptvSource, IptvSourceSummary, Item, Recent, Sort};
@@ -37,7 +37,6 @@ pub struct App {
     /// Held while keyframes are read in the background; the items that failed, so a broken
     /// file isn't read whole again after every scan.
     pub keyframe_index: tokio::sync::Mutex<std::collections::HashSet<i64>>,
-    pub throttle: Throttle,
 }
 
 type Shared = State<Arc<App>>;
@@ -277,7 +276,8 @@ struct LoginIn {
 
 async fn login(State(app): Shared, Json(body): Json<LoginIn>) -> Result<Json<SignedIn>> {
     let v = app.db.viewer(body.viewer)?.ok_or_else(|| not_found("viewer"))?;
-    if !app.throttle.attempt(v.id) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    if !app.db.login_attempt(v.id, now)? {
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "too many wrong tries; wait a minute".into()));
     }
     let ok = match &v.secret {
@@ -285,7 +285,7 @@ async fn login(State(app): Shared, Json(body): Json<LoginIn>) -> Result<Json<Sig
         Some(hash) => body.secret.as_deref().is_some_and(|s| auth::check_secret(s, hash)),
     };
     if ok {
-        app.throttle.succeeded(v.id);
+        app.db.login_succeeded(v.id)?;
     } else {
         return Err(Error(StatusCode::UNAUTHORIZED, if v.owner { "wrong code" } else { "wrong PIN" }.into()));
     }
