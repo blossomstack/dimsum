@@ -101,7 +101,10 @@ Artifacts (from main CI, `<sha>` = the short commit):
         --from-sqlite /in/dimsum.db --map-path /media=/srv/dimsum/media
       ```
       Use the host network, because the connection has to arrive as `172.18.0.1` (step 1).
-      Delete `/tmp/dimsum-migrate` afterwards.
+      Delete `/tmp/dimsum-migrate` afterwards. Catalogs from servers older than the
+      `meta` table (homelab runs `sha-7676501`) need a worker that includes the
+      missing-table fix from #Dimsum/42 5c. With `sha-8955864`, first add an empty
+      `meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)` to the snapshot copy.
       `--map-path` moves item paths from the old container's mounts to the new ones. That
       way ids, progress and favorites survive the first rescan. The command copies users,
       tokens, progress, favorites, the library index, IPTV and meta (including the IPTV

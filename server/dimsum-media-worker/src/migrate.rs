@@ -183,8 +183,8 @@ pub fn run<B: PgBackend>(sqlite: &Path, pg: &PgStore<B>, maps: &[(String, String
 
     // The native server keeps the catalog version in `PRAGMA user_version`; Postgres keeps it in meta.
     let catalog_version: i64 = src.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let has_catalog_meta: bool =
-        src.query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'catalog_version')", [], |r| r.get(0))?;
+    let has_catalog_meta = has_table(&src, "meta")?
+        && src.query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'catalog_version')", [], |r| r.get(0))?;
     let add_catalog_meta = catalog_version > 0 && !has_catalog_meta;
 
     let mut expected = Vec::new();
@@ -231,7 +231,15 @@ fn count_pg(db: &dyn PgExec, table: &str) -> Result<i64> {
     }
 }
 
+/// Servers from before a table existed (e.g. `meta`) have nothing to copy for it.
+fn has_table(src: &Connection, name: &str) -> Result<bool> {
+    Ok(src.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [name], |r| r.get(0))?)
+}
+
 fn copy(src: &Connection, tx: &dyn PgExec, t: &Table, maps: &[(String, String)]) -> Result<i64> {
+    if !has_table(src, t.name)? {
+        return Ok(0);
+    }
     let names: Vec<&str> = t.cols.iter().map(|(n, _)| *n).collect();
     let list = names.join(", ");
     let order = if t.serial_id { " ORDER BY id" } else { "" };

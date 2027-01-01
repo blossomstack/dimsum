@@ -12,19 +12,20 @@ use dimsum_media_worker::pg::NativePg;
 use crate::sqlite::Sqlite;
 
 const DB: &str = "dimsum_migrate_test";
+const DB_OLD: &str = "dimsum_migrate_old_test";
 
 /// A fresh, empty database next to the one in `DIMSUM_TEST_POSTGRES_URL`.
-fn fresh_target() -> Option<PgStore<NativePg>> {
+fn fresh_target(db: &str) -> Option<PgStore<NativePg>> {
     let url = std::env::var("DIMSUM_TEST_POSTGRES_URL").ok()?;
     let url = url.trim();
     if url.is_empty() {
         return None;
     }
     let admin = NativePg::connect(url).expect("connect postgres");
-    admin.execute(&format!("DROP DATABASE IF EXISTS {DB}"), &[]).unwrap();
-    admin.execute(&format!("CREATE DATABASE {DB}"), &[]).unwrap();
+    admin.execute(&format!("DROP DATABASE IF EXISTS {db}"), &[]).unwrap();
+    admin.execute(&format!("CREATE DATABASE {db}"), &[]).unwrap();
     let (base, _) = url.rsplit_once('/').expect("postgres url with a database");
-    Some(PgStore::new(NativePg::connect(&format!("{base}/{DB}")).expect("connect fresh db")))
+    Some(PgStore::new(NativePg::connect(&format!("{base}/{db}")).expect("connect fresh db")))
 }
 
 fn item(library: &str, kind: &str, path: &str, title: &str) -> Item {
@@ -83,7 +84,7 @@ fn snapshot(db: &dyn Store, viewers: &[i64], libraries: &[&str]) -> String {
 
 #[test]
 fn sqlite_to_postgres_keeps_everything() {
-    let Some(pg) = fresh_target() else {
+    let Some(pg) = fresh_target(DB) else {
         eprintln!("skipping sqlite_to_postgres_keeps_everything (DIMSUM_TEST_POSTGRES_URL not set)");
         return;
     };
@@ -198,4 +199,31 @@ fn sqlite_to_postgres_keeps_everything() {
     drop(pg);
     let admin = NativePg::connect(std::env::var("DIMSUM_TEST_POSTGRES_URL").unwrap().trim()).unwrap();
     let _ = admin.execute(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"), &[]);
+}
+
+/// Catalogs from servers before `meta` existed (homelab's, sha-7676501) still migrate.
+#[test]
+fn sqlite_without_meta_migrates() {
+    let Some(pg) = fresh_target(DB_OLD) else {
+        eprintln!("skipping sqlite_without_meta_migrates (DIMSUM_TEST_POSTGRES_URL not set)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dimsum.db");
+    {
+        let sq = Sqlite::open(&path).unwrap();
+        sq.set_catalog_version(3).unwrap();
+        sq.create_viewer("Owner", Some("$argon2id$hash"), true, &[]).unwrap();
+    }
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE meta").unwrap();
+
+    let counts = migrate::run(&path, &pg, &[]).unwrap();
+    let count = |t: &str| counts.iter().find(|c| c.table == t).unwrap().postgres;
+    assert_eq!(count("viewers"), 1);
+    assert_eq!(count("meta"), 1, "just the catalog version");
+    assert_eq!(pg.catalog_version().unwrap(), 3);
+
+    drop(pg);
+    let admin = NativePg::connect(std::env::var("DIMSUM_TEST_POSTGRES_URL").unwrap().trim()).unwrap();
+    let _ = admin.execute(&format!("DROP DATABASE IF EXISTS {DB_OLD} WITH (FORCE)"), &[]);
 }
