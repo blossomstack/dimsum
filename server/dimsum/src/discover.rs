@@ -232,10 +232,10 @@ mod tests {
         let ip = Ipv4Addr::new(192, 168, 68, 60);
         let q = query(&[("_dimsum._tcp.local", TYPE::PTR, true)]);
         let version = format!("version={}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(txt_of(&reply(&q, &records(), ip).unwrap()), [version.clone()]);
+        assert_eq!(txt_of(&reply(&q, &records(), ip).unwrap()), vec![version.clone()]);
 
         let moved = Records { url: Some("https://dimsum.wisp.tthh.ca".into()), ..records() };
-        assert_eq!(txt_of(&reply(&q, &moved, ip).unwrap()), ["url=https://dimsum.wisp.tthh.ca".to_string(), version]);
+        assert_eq!(txt_of(&reply(&q, &moved, ip).unwrap()), vec!["url=https://dimsum.wisp.tthh.ca".to_string(), version]);
         assert_eq!(moved.txt().last(), Some(&("url", "https://dimsum.wisp.tthh.ca")), "mdns-sd announces the same");
     }
 
