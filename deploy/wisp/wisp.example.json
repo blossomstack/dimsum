@@ -1,0 +1,13 @@
+{
+  "dimsum": {
+    "name": "Dimsum",
+    "data_dir": "/srv/dimsum/data",
+    "fetch_covers": true,
+    "libraries": [
+      { "name": "Videos", "path": "/srv/dimsum/media/videos" },
+      { "name": "Music", "path": "/srv/dimsum/media/music" }
+    ]
+  },
+  "worker": { "url": "http://localhost:8098", "token": "change-me" },
+  "database": "main"
+}

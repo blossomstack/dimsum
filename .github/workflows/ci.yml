@@ -46,6 +46,29 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  wisp:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server/dimsum-wisp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/dimsum-wisp
+      - run: cargo clippy --locked --target wasm32-wasip2 -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target wasm32-wasip2
+      - run: pipx run check-jsonschema --schemafile ../../deploy/wisp/app.schema.json ../../deploy/wisp/dimsum.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dimsum-wisp
+          path: server/dimsum-wisp/target/wasm32-wasip2/release/dimsum_wisp.wasm
+
   image:
     needs: server
     strategy:
