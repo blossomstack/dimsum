@@ -203,6 +203,12 @@ struct ServerInfo: Decodable {
     let name: String
     /// No owner yet: this app creates one.
     let setup: Bool
+    /// The server has moved here; the app follows once its sign-in works there.
+    let movedTo: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, setup, movedTo = "moved_to"
+    }
 }
 
 struct PlayInfo: Decodable {

@@ -33,9 +33,13 @@ impl Server {
     }
 
     fn with_proxy(proxy_url: Option<&str>) -> Self {
+        Self::with_config(|c| c.iptv_proxy = proxy_url.map(str::to_string))
+    }
+
+    fn with_config(change: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config: Config = serde_json::from_value(json!({ "data_dir": dir.path().join("data") })).unwrap();
-        config.iptv_proxy = proxy_url.map(str::to_string);
+        change(&mut config);
         let db: Db = Arc::new(Sqlite::memory());
         for name in ["Kids", "Adults"] {
             config.libraries.push(Library { name: name.into(), path: dir.path().join(name) });
@@ -99,6 +103,20 @@ impl Server {
 
 fn titles(v: &serde_json::Value) -> Vec<&str> {
     v.as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn server_reports_moved_to_only_when_set() {
+    let null = serde_json::Value::Null;
+    let (status, info) = Server::new().call("GET", "/api/server", None, null.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(info.get("moved_to").is_none(), "off by default: {info}");
+
+    let s = Server::with_config(|c| c.apply_url_overrides(Some("https://dimsum.example"), Some("https://dimsum.example/")).unwrap());
+    let (status, info) = s.call("GET", "/api/server", None, null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["moved_to"], "https://dimsum.example");
+    assert_eq!(info["setup"], true, "the rest is unchanged");
 }
 
 #[tokio::test]

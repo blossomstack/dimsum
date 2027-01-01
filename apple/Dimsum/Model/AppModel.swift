@@ -83,6 +83,19 @@ final class AppModel {
         forget()
     }
 
+    /// The server says it moved: switch to the new address, keeping this sign-in, but only if
+    /// the new address already accepts it. Otherwise stay, so the device is never stranded.
+    /// True when `server` changed.
+    @MainActor func follow(movedTo text: String) async -> Bool {
+        guard let token, let current = server,
+              let target = Discovery.announcedURL(text), target != current else { return false }
+        // No `signedOut`: a 401 there must not drop the sign-in here.
+        guard (try? await API(base: target, token: token).me()) != nil, server == current else { return false }
+        Keychain.set(token, for: target)
+        server = target
+        return true
+    }
+
     /// The server dropped the token (PIN changed, viewer removed): pick again.
     @MainActor func forget() {
         if let server { Keychain.set(nil, for: server) }

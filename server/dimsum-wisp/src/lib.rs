@@ -97,7 +97,8 @@ impl Jobs for WorkerJobs {
 
 fn load_app() -> Result<Arc<App>> {
     let text = std::fs::read_to_string(CONFIG_PATH).with_context(|| format!("reading {CONFIG_PATH}"))?;
-    let cfg: WispConfig = serde_json::from_str(&text).with_context(|| format!("parsing {CONFIG_PATH}"))?;
+    let mut cfg: WispConfig = serde_json::from_str(&text).with_context(|| format!("parsing {CONFIG_PATH}"))?;
+    cfg.dimsum.apply_url_overrides(None, None)?;
 
     let store = PgStore::new(sql::WispPg::new(cfg.database));
     // The worker owns the schema; only a brand-new database is set up from here.

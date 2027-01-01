@@ -70,6 +70,8 @@ Pictures: `poster.jpg`, `cover.jpg`, `folder.jpg` or `<file name>.jpg` next to t
 | `iptv_proxy` | `null` | Optional outbound proxy URL (`socks5h://`, `socks5://`, `http://`, `https://`) for all IPTV outbound traffic (M3U/EPG, streams, logos); overridable via `DIMSUM_IPTV_PROXY`. When set, live playback and channel logos proxy through the server with sanitized headers so clients never contact upstream hosts directly |
 | `ffmpeg` | `{}` | Paths (`ffmpeg`, `ffprobe`) and hardware encoding (`hwaccel`, `vaapi_device`) |
 | `libraries` | `[]` | List of `{name, path}` media folders |
+| `public_url` | `null` | Address apps should use (`https://host[:port]`), announced as Bonjour TXT `url`; overridable via `--public-url` / `DIMSUM_PUBLIC_URL` |
+| `moved_to` | `null` | The server has moved: apps switch to this address at launch once their sign-in works there; overridable via `--moved-to` / `DIMSUM_MOVED_TO` |
 
 ## Viewers
 

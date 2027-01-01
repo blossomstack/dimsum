@@ -256,6 +256,8 @@ async fn main() -> Result<()> {
             iptv_proxy: iptv_proxy.clone(),
             ffmpeg: ffmpeg_cfg.clone(),
             libraries: Vec::new(),
+            public_url: None,
+            moved_to: None,
         });
         db.forget_unregistered(
             &worker_cfg
