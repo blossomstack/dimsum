@@ -46,7 +46,13 @@ Artifacts (from main CI, `<sha>` = the short commit):
    ```
    Use bind mounts in fstab, not symlinks: wispd resolves symlinks and then refuses paths
    outside `mount_roots`. `/srv/dimsum/data` must be writable by the `wispd` user, and the
-   worker runs as that user (step 6).
+   worker runs as that user (step 6). `wispd.service` runs with `ProtectSystem=strict`, so
+   `/srv/dimsum/data` also has to be in its `ReadWritePaths`, set in a drop-in; this needs
+   a wispd restart. Without it the component's writes to `data_dir` (the image cache,
+   subtitle temp files) fail with `I/O error (os error 29)`, which is WASI `EIO` from
+   `EROFS`. To check, run
+   `nsenter -t $(systemctl show -p MainPID --value wispd) -m findmnt -T /srv/dimsum/data`;
+   it must not show `ro`.
 
 3. **`host.json`** (Infra):
    - `"mount_roots": ["/srv/dimsum"]`
@@ -154,8 +160,18 @@ Artifacts (from main CI, `<sha>` = the short commit):
 
 9. **Parallel run.** Keep `:8097` as is while the apps move (step 5b of #Dimsum/42). The
    two databases diverge after the snapshot. Progress recorded on `:8097` after the
-   migration isn't carried over. If that matters, rerun step 5 (fresh database, worker
-   stopped) just before the apps switch.
+   migration isn't carried over. Re-migrate just before the apps switch:
+   1. Stop the worker (`docker stop dimsum-worker`), so no rescan or job writes during
+      the copy.
+   2. Snapshot the db as in 5.1.
+   3. Empty the target, as `dimsum`, which owns the tables. This keeps the schema and the
+      grants:
+      `TRUNCATE items, viewers, viewer_libraries, sessions, watch, favorites, iptv_sources, iptv_channels, iptv_epg, iptv_favorites, meta, login_throttle RESTART IDENTITY`.
+   4. Migrate as in 5.2 with a worker image from `fb897d7` or later, which copies catalogs
+      without a `meta` table (the one-off run only). Check the row counts.
+   5. Start the worker. Its startup rescan must report `removed: 0`.
+   The `sessions` table is copied with its token hashes, so a device token issued by
+   `:8097` before the snapshot also works on wisp.
 
    **mDNS is off on wisp during the parallel run**, so the manifest has no `discovery`
    block. wispd would advertise its own `listen` (`192.168.68.60:8440`, plain HTTP), and
