@@ -347,6 +347,16 @@ fn set_libraries(tx: &dyn PgExec, viewer: i64, libraries: &[String]) -> Result<(
     Ok(())
 }
 
+// Bounds on what one statement returns. wisp caps every result (`postgres.max_rows`,
+// `max_result_kb` in host.json) and fails the whole query past them, so request paths
+// read in chunks rather than whole tables.
+/// Channels per EPG now/next query (two parameters each, at most two rows each).
+const EPG_KEYS_PER_QUERY: usize = 500;
+/// Channel rows per page query.
+const CHANNELS_PER_QUERY: usize = 500;
+/// Item rows (with their probe JSON) per batch where a Rust-side filter decides what's kept.
+const ITEMS_PER_QUERY: usize = 200;
+
 fn placeholders(start: usize, count: usize) -> String {
     (start..start + count)
         .map(|i| format!("${i}"))
@@ -366,6 +376,58 @@ impl<B: PgBackend> PgStore<B> {
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// Runs `sql`, which must end in an ORDER BY that fixes the order of every row, in
+    /// batches of `ITEMS_PER_QUERY`, handing each row to `each` until it returns false.
+    fn each_row(&self, sql: &str, args: &[SqlValue], mut each: impl FnMut(&SqlRow) -> Result<bool>) -> Result<()> {
+        let sql = format!("{sql} LIMIT ${} OFFSET ${}", args.len() + 1, args.len() + 2);
+        let mut offset = 0;
+        loop {
+            let mut batch_args = args.to_vec();
+            batch_args.push((ITEMS_PER_QUERY as i64).into());
+            batch_args.push((offset as i64).into());
+            let rows = self.backend.query(&sql, &batch_args)?;
+            for r in &rows {
+                if !each(r)? {
+                    return Ok(());
+                }
+            }
+            if rows.len() < ITEMS_PER_QUERY {
+                return Ok(());
+            }
+            offset += ITEMS_PER_QUERY;
+        }
+    }
+
+    /// The first unwatched episode of `show` after `after` that the viewer may see.
+    fn next_episode(&self, viewer: i64, after: &Item, show: &str, sees: &dyn Fn(&Item) -> bool) -> Result<Option<Item>> {
+        let mut found = None;
+        self.each_row(
+            &format!(
+                "SELECT {COLUMNS} FROM {}
+                 WHERE library = $1 AND show = $2 AND COALESCE(p.watched, FALSE) = FALSE
+                   AND (COALESCE(season, 0), COALESCE(episode, 0)) > ($3, $4)
+                 ORDER BY COALESCE(season, 0), COALESCE(episode, 0), items.id",
+                from_clause(viewer)
+            ),
+            &[
+                after.library.as_str().into(),
+                show.into(),
+                after.season.unwrap_or(0).into(),
+                after.episode.unwrap_or(0).into(),
+            ],
+            |r| {
+                if let Ok(ep) = parse_item_row(r)
+                    && sees(&ep)
+                {
+                    found = Some(ep);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        Ok(found)
     }
 
     /// Idempotently create all tables and indexes.
@@ -686,83 +748,72 @@ impl<B: PgBackend> Store for PgStore<B> {
     }
 
     fn continue_watching(&self, viewer: i64, limit: usize, sees: &dyn Fn(&Item) -> bool) -> Result<Vec<Item>> {
-        let raw_rows = self.backend.query(
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let mut shows = HashSet::new();
+        // Most recent first, in batches: stops reading once `limit` entries are found.
+        self.each_row(
             &format!(
-                "SELECT {COLUMNS}, p.updated FROM {} WHERE p.item_id IS NOT NULL AND kind != 'track' ORDER BY p.updated DESC",
+                "SELECT {COLUMNS} FROM {} WHERE p.item_id IS NOT NULL AND kind != 'track'
+                 ORDER BY p.updated DESC, items.id DESC",
                 from_clause(viewer)
             ),
             &[],
+            |r| {
+                let it = parse_item_row(r)?;
+                if !sees(&it) {
+                    return Ok(true);
+                }
+                let show = it.show.clone().filter(|_| it.kind == "episode");
+                if let Some(show) = &show
+                    && !shows.insert((it.library.clone(), show.clone()))
+                {
+                    return Ok(true);
+                }
+                if it.position > 0.0 {
+                    out.push(it);
+                } else if it.watched
+                    && let Some(show) = show
+                {
+                    out.extend(self.next_episode(viewer, &it, &show, sees)?);
+                }
+                Ok(out.len() < limit)
+            },
         )?;
-        let mut recent = Vec::with_capacity(raw_rows.len());
-        for r in raw_rows {
-            let it = parse_item_row(&r)?;
-            let updated = col_i64(&r, 26)?;
-            if sees(&it) {
-                recent.push((it, updated));
-            }
-        }
-        let mut out = Vec::new();
-        let mut shows = HashSet::new();
-        for (it, _) in recent {
-            if out.len() >= limit {
-                break;
-            }
-            let show = it.show.clone().filter(|_| it.kind == "episode");
-            if let Some(show) = &show
-                && !shows.insert((it.library.clone(), show.clone()))
-            {
-                continue;
-            }
-            if it.position > 0.0 {
-                out.push(it);
-            } else if it.watched
-                && let Some(show) = show
-            {
-                let next_rows = self.backend.query(
-                    &format!(
-                        "SELECT {COLUMNS} FROM {}
-                         WHERE library = $1 AND show = $2 AND COALESCE(p.watched, FALSE) = FALSE
-                           AND (COALESCE(season, 0), COALESCE(episode, 0)) > ($3, $4)
-                         ORDER BY COALESCE(season, 0), COALESCE(episode, 0)",
-                        from_clause(viewer)
-                    ),
-                    &[
-                        it.library.as_str().into(),
-                        show.as_str().into(),
-                        it.season.unwrap_or(0).into(),
-                        it.episode.unwrap_or(0).into(),
-                    ],
-                )?;
-                let found = next_rows
-                    .iter()
-                    .filter_map(|r| parse_item_row(r).ok())
-                    .find(|ep| sees(ep));
-                out.extend(found);
-            }
-        }
         Ok(out)
     }
 
     fn search(&self, viewer: i64, query: &str, limit: usize, sees: &dyn Fn(&Item) -> bool) -> Result<Vec<Item>> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
         let pattern = format!(
             "%{}%",
             query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
         );
-        let rows = self.backend.query(
+        // In batches, so a one-letter query doesn't pull the whole library (with its probe
+        // JSON) to keep the first `limit`.
+        self.each_row(
             &format!(
                 "SELECT {COLUMNS} FROM {}
                  WHERE title ILIKE $1 ESCAPE '\\' OR show ILIKE $1 ESCAPE '\\' OR artist ILIKE $1 ESCAPE '\\' OR album_artist ILIKE $1 ESCAPE '\\' OR album ILIKE $1 ESCAPE '\\'
-                 ORDER BY (CASE WHEN title ILIKE $1 ESCAPE '\\' THEN 0 ELSE 1 END) ASC, LOWER(title) ASC",
+                 ORDER BY (CASE WHEN title ILIKE $1 ESCAPE '\\' THEN 0 ELSE 1 END) ASC, LOWER(title) ASC, items.id ASC",
                 from_clause(viewer)
             ),
             &[pattern.into()],
+            |r| {
+                if let Ok(it) = parse_item_row(r)
+                    && sees(&it)
+                {
+                    out.push(it);
+                }
+                Ok(out.len() < limit)
+            },
         )?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| parse_item_row(r).ok())
-            .filter(|it| sees(it))
-            .take(limit)
-            .collect())
+        Ok(out)
     }
 
     fn catalog_version(&self) -> Result<i64> {
@@ -1322,10 +1373,10 @@ impl<B: PgBackend> Store for PgStore<B> {
         viewer: i64,
         filter: &IptvChannelFilter<'_>,
     ) -> Result<(Vec<IptvChannel>, usize)> {
+        // Pass 1: ids (and groups) of every match, a few dozen bytes a row, so a big playlist
+        // stays far below wisp's result caps. The group match stays in Rust (`parse_groups`).
         let mut sql = String::from(
-            "SELECT c.id, c.source_id, c.tvg_id, c.name, c.group_name, c.logo, c.url,
-                    c.user_agent, c.referrer, c.position, c.updated_at,
-                    (f.channel_id IS NOT NULL) AS favorite
+            "SELECT c.id, c.group_name
              FROM iptv_channels c
              JOIN iptv_sources s ON s.id = c.source_id
              LEFT JOIN iptv_favorites f ON f.channel_id = c.id AND f.viewer_id = $1
@@ -1352,28 +1403,49 @@ impl<B: PgBackend> Store for PgStore<B> {
         }
         sql.push_str(" ORDER BY c.source_id ASC, c.position ASC, c.id ASC");
 
-        let rows = self.backend.query(&sql, &args)?;
-        let mut channels: Vec<IptvChannel> = rows
-            .iter()
-            .map(|r| parse_iptv_channel_row(r))
-            .collect::<Result<_>>()?;
-
-        if let Some(g) = filter.group.map(str::trim).filter(|g| !g.is_empty()) {
-            let target = g.to_lowercase();
-            channels.retain(|ch| {
-                parse_groups(&ch.group_name)
-                    .iter()
-                    .any(|tag| tag.to_lowercase() == target)
-            });
+        let group = filter.group.map(str::trim).filter(|g| !g.is_empty()).map(str::to_lowercase);
+        let mut ids = Vec::new();
+        for r in self.backend.query(&sql, &args)? {
+            if let Some(target) = &group
+                && !parse_groups(&col_str(&r, 1)?).iter().any(|tag| tag.to_lowercase() == *target)
+            {
+                continue;
+            }
+            ids.push(col_i64(&r, 0)?);
         }
 
-        let total = channels.len();
+        let total = ids.len();
         let start = filter.offset.unwrap_or(0).min(total);
         let end = match filter.limit {
             Some(lim) => start.saturating_add(lim).min(total),
             None => total,
         };
-        let page = channels.into_iter().skip(start).take(end - start).collect();
+
+        // Pass 2: full rows for the page only, in bounded chunks.
+        let mut page = Vec::with_capacity(end - start);
+        for chunk in ids[start..end].chunks(CHANNELS_PER_QUERY) {
+            let mut args: Vec<SqlValue> = vec![viewer.into()];
+            args.extend(chunk.iter().map(|id| SqlValue::from(*id)));
+            let rows = self.backend.query(
+                &format!(
+                    "SELECT c.id, c.source_id, c.tvg_id, c.name, c.group_name, c.logo, c.url,
+                            c.user_agent, c.referrer, c.position, c.updated_at,
+                            (f.channel_id IS NOT NULL) AS favorite
+                     FROM iptv_channels c
+                     LEFT JOIN iptv_favorites f ON f.channel_id = c.id AND f.viewer_id = $1
+                     WHERE c.id IN ({})",
+                    placeholders(2, chunk.len())
+                ),
+                &args,
+            )?;
+            let mut found: HashMap<i64, IptvChannel> = HashMap::with_capacity(rows.len());
+            for r in &rows {
+                let ch = parse_iptv_channel_row(r)?;
+                found.insert(ch.id, ch);
+            }
+            // A channel removed between the passes just drops out of the page.
+            page.extend(chunk.iter().filter_map(|id| found.remove(id)));
+        }
         Ok((page, total))
     }
 
@@ -1409,35 +1481,54 @@ impl<B: PgBackend> Store for PgStore<B> {
         Ok(())
     }
 
-    fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap> {
-        let rows = self.backend.query(
-            "SELECT e.source_id, e.channel_tvg_id, e.start, e.stop, e.title, e.description
-             FROM iptv_epg e
-             JOIN iptv_sources s ON s.id = e.source_id
-             WHERE s.enabled = TRUE AND e.stop > $1
-             ORDER BY e.source_id ASC, e.channel_tvg_id ASC, e.start ASC",
-            &[now.into()],
-        )?;
+    fn iptv_epg_now_next(&self, now: i64, channels: &[(i64, String)]) -> Result<IptvEpgNowNextMap> {
+        let mut keys: Vec<&(i64, String)> = channels.iter().filter(|(_, tvg)| !tvg.is_empty()).collect();
+        keys.sort();
+        keys.dedup();
         let mut map: IptvEpgNowNextMap = HashMap::new();
-        for r in rows {
-            let source_id = col_i64(&r, 0)?;
-            let tvg_id = col_str(&r, 1)?;
-            let start = col_i64(&r, 2)?;
-            let stop = col_i64(&r, 3)?;
-            let title = col_str(&r, 4)?;
-            let description = col_str(&r, 5)?;
-            let entry = map.entry((source_id, tvg_id)).or_insert((None, None));
-            if start <= now && stop > now {
-                if entry.0.is_none() {
-                    entry.0 = Some(IptvNow {
-                        title,
-                        description,
-                        start,
-                        stop,
-                    });
+        // At most two rows per channel: the earliest-starting programme on air, and the
+        // earliest one after `now`. Both walk `iptv_epg_lookup` per channel.
+        for chunk in keys.chunks(EPG_KEYS_PER_QUERY) {
+            let mut args: Vec<SqlValue> = vec![now.into()];
+            let mut values = Vec::with_capacity(chunk.len());
+            for (source_id, tvg_id) in chunk {
+                args.push((*source_id).into());
+                args.push(tvg_id.as_str().into());
+                values.push(format!("(${}::BIGINT, ${}::TEXT)", args.len() - 1, args.len()));
+            }
+            let values = values.join(", ");
+            let pick = |slot: i64, when: &str| {
+                format!(
+                    "SELECT * FROM (
+                       SELECT DISTINCT ON (e.source_id, e.channel_tvg_id)
+                              {slot}::BIGINT, e.source_id, e.channel_tvg_id, e.start, e.stop, e.title,
+                              {description}
+                       FROM iptv_epg e
+                       JOIN k ON k.source_id = e.source_id AND k.tvg_id = e.channel_tvg_id
+                       JOIN iptv_sources s ON s.id = e.source_id
+                       WHERE s.enabled = TRUE AND {when}
+                       ORDER BY e.source_id, e.channel_tvg_id, e.start, e.stop, e.title
+                     ) AS slot{slot}",
+                    description = if slot == 0 { "e.description" } else { "''::TEXT" },
+                )
+            };
+            let sql = format!(
+                "WITH k (source_id, tvg_id) AS (VALUES {values})
+                 {} UNION ALL {}",
+                pick(0, "e.start <= $1 AND e.stop > $1"),
+                pick(1, "e.start > $1"),
+            );
+            for r in self.backend.query(&sql, &args)? {
+                let slot = col_i64(&r, 0)?;
+                let key = (col_i64(&r, 1)?, col_str(&r, 2)?);
+                let (start, stop, title) = (col_i64(&r, 3)?, col_i64(&r, 4)?, col_str(&r, 5)?);
+                let entry = map.entry(key).or_insert((None, None));
+                if slot == 0 {
+                    let description = col_str(&r, 6)?;
+                    entry.0 = Some(IptvNow { title, description, start, stop });
+                } else {
+                    entry.1 = Some(IptvNext { title, start, stop });
                 }
-            } else if start > now && entry.1.is_none() {
-                entry.1 = Some(IptvNext { title, start, stop });
             }
         }
         Ok(map)

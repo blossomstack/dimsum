@@ -76,7 +76,9 @@ fn snapshot(db: &dyn Store, viewers: &[i64], libraries: &[&str]) -> String {
         out += &format!("iptv {v} {:?}\n", db.iptv_channels(v, &IptvChannelFilter::default()).unwrap());
     }
     out += &format!("{:?}\n", db.iptv_sources().unwrap());
-    let mut epg: Vec<_> = db.iptv_epg_now_next(1_700_000_500).unwrap().into_iter().collect();
+    let (channels, _) = db.iptv_channels(0, &IptvChannelFilter::default()).unwrap();
+    let keys: Vec<_> = channels.iter().map(|c| (c.source_id, c.tvg_id.clone())).collect();
+    let mut epg: Vec<_> = db.iptv_epg_now_next(1_700_000_500, &keys).unwrap().into_iter().collect();
     epg.sort_by(|a, b| a.0.cmp(&b.0));
     out += &format!("{epg:?}\n");
     out

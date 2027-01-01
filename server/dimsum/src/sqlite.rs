@@ -1037,37 +1037,45 @@ impl Store for Sqlite {
         Ok(())
     }
 
-    /// Return `(now, next)` EPG entries keyed by `(source_id, channel_tvg_id)` at `now` (unix secs).
-    fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap> {
+    fn iptv_epg_now_next(&self, now: i64, channels: &[(i64, String)]) -> Result<IptvEpgNowNextMap> {
         let conn = self.conn();
-        let mut st = conn.prepare(
-            "SELECT e.source_id, e.channel_tvg_id, e.start, e.stop, e.title, e.description
+        // Two indexed lookups per channel (`iptv_epg_lookup`): the earliest-starting
+        // programme on air, and the earliest one after `now`.
+        let mut on_air = conn.prepare_cached(
+            "SELECT e.start, e.stop, e.title, e.description
              FROM iptv_epg e
              JOIN iptv_sources s ON s.id = e.source_id
-             WHERE s.enabled = 1 AND e.stop > ?1
-             ORDER BY e.source_id ASC, e.channel_tvg_id ASC, e.start ASC",
+             WHERE s.enabled = 1 AND e.source_id = ?1 AND e.channel_tvg_id = ?2 AND e.start <= ?3 AND e.stop > ?3
+             ORDER BY e.start, e.stop, e.title
+             LIMIT 1",
         )?;
-        let mut map: std::collections::HashMap<(i64, String), (Option<IptvNow>, Option<IptvNext>)> =
-            std::collections::HashMap::new();
-        let rows = st.query_map([now], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (source_id, tvg_id, start, stop, title, description) = row?;
-            let entry = map.entry((source_id, tvg_id)).or_insert((None, None));
-            if start <= now && stop > now {
-                if entry.0.is_none() {
-                    entry.0 = Some(IptvNow { title, description, start, stop });
-                }
-            } else if start > now && entry.1.is_none() {
-                entry.1 = Some(IptvNext { title, start, stop });
+        let mut upcoming = conn.prepare_cached(
+            "SELECT e.start, e.stop, e.title
+             FROM iptv_epg e
+             JOIN iptv_sources s ON s.id = e.source_id
+             WHERE s.enabled = 1 AND e.source_id = ?1 AND e.channel_tvg_id = ?2 AND e.start > ?3
+             ORDER BY e.start, e.stop, e.title
+             LIMIT 1",
+        )?;
+        let mut map = IptvEpgNowNextMap::new();
+        for (source_id, tvg_id) in channels {
+            if tvg_id.is_empty() || map.contains_key(&(*source_id, tvg_id.clone())) {
+                continue;
+            }
+            let now_p = on_air
+                .query_map(params![source_id, tvg_id, now], |r| {
+                    Ok(IptvNow { start: r.get(0)?, stop: r.get(1)?, title: r.get(2)?, description: r.get(3)? })
+                })?
+                .next()
+                .transpose()?;
+            let next_p = upcoming
+                .query_map(params![source_id, tvg_id, now], |r| {
+                    Ok(IptvNext { start: r.get(0)?, stop: r.get(1)?, title: r.get(2)? })
+                })?
+                .next()
+                .transpose()?;
+            if now_p.is_some() || next_p.is_some() {
+                map.insert((*source_id, tvg_id.clone()), (now_p, next_p));
             }
         }
         Ok(map)
@@ -1458,7 +1466,7 @@ mod tests {
             IptvEpgProgram { channel_tvg_id: "bbc1.uk".into(), start: 900, stop: 1100, title: "Now Show".into(), description: "Live".into() },
             IptvEpgProgram { channel_tvg_id: "bbc1.uk".into(), start: 1100, stop: 1200, title: "Next Show".into(), description: "Later".into() },
         ]).unwrap();
-        let epg = db.iptv_epg_now_next(1000).unwrap();
+        let epg = db.iptv_epg_now_next(1000, &[(src.id, "bbc1.uk".into())]).unwrap();
         let (now, next) = epg.get(&(src.id, "bbc1.uk".into())).unwrap();
         assert_eq!(now.as_ref().unwrap().title, "Now Show");
         assert_eq!(next.as_ref().unwrap().title, "Next Show");
@@ -1470,7 +1478,7 @@ mod tests {
         // Deleting source cascades channels, EPG, and favorites.
         assert!(db.delete_iptv_source(src.id).unwrap());
         assert!(db.iptv_channels(v1, &IptvChannelFilter::default()).unwrap().0.is_empty());
-        assert!(db.iptv_epg_now_next(1000).unwrap().is_empty());
+        assert!(db.iptv_epg_now_next(1000, &[(src.id, "bbc1.uk".into())]).unwrap().is_empty());
     }
 
     #[test]

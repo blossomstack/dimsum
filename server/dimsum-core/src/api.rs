@@ -1214,7 +1214,8 @@ async fn iptv_channels(
             offset: query.offset,
         },
     )?;
-    let epg = app.db.iptv_epg_now_next(iptv::now_unix())?;
+    let keys: Vec<(i64, String)> = channels.iter().map(|ch| (ch.source_id, ch.tvg_id.clone())).collect();
+    let epg = app.db.iptv_epg_now_next(iptv::now_unix(), &keys)?;
     let proxy_enabled = app.media.iptv_has_proxy();
     let token_q = access.query();
     let out: Vec<IptvChannelOut> = channels
