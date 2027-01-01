@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/blossomstack/wisp/a56dc2848cbb815ecbca348473907a42abe9f51d/docs/app.schema.json",
   "name": "dimsum",
-  "component": "ghcr.io/blossomstack/dimsum-wisp@sha256:f865585bd4fb26027ac2121e6e191c9ed6a0df779baf0d7f7d733f33b096d6aa",
+  "component": "ghcr.io/blossomstack/dimsum-wisp@sha256:883fc4abd533e6e16cf8f48e5140ac0570194be98a57b2a45dd595a23eef8f4f",
   "routes": [{ "host": "dimsum.wisp.tthh.ca", "path_prefix": "/" }],
   "scheduling": { "nodes": ["homelab"] },
   "capabilities": {
