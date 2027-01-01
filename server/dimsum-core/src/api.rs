@@ -942,10 +942,19 @@ async fn clear_album_cover(_: Owner, State(app): Shared, Json(body): Json<AlbumC
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn instance_nonce() -> u64 {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        let _ = getrandom::fill(&mut buf);
+        u64::from_le_bytes(buf)
+    })
+}
+
 fn tempfile_in(dir: &std::path::Path) -> Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(dir.join(format!("tmp-{}-{n}.vtt", std::process::id())))
+    Ok(dir.join(format!("tmp-{:x}-{n}.vtt", instance_nonce())))
 }
 
 fn cache_dir(app: &App, name: &str) -> Result<PathBuf> {
