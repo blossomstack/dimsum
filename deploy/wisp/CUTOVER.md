@@ -149,9 +149,9 @@ Artifacts (from main CI, `<sha>` = the short commit):
    with `"component": "ghcr.io/blossomstack/dimsum-wisp@sha256:<digest>"`, matching the
    worker's `sha-<sha>`. A commit can't pin its own digest, because the OCI manifest
    records the commit as its revision annotation. Pin the digest of the commit the worker
-   image comes from instead. Today that is `7ff65e0`: the component
-   `sha256:f865585bd4fb26027ac2121e6e191c9ed6a0df779baf0d7f7d733f33b096d6aa` (tag
-   `sha-7ff65e0`) with the worker `sha-7ff65e0`; move both together. `scheduling.nodes` must name the node's `node_name`
+   image comes from instead. Today that is `3b38227`: the component
+   `sha256:883fc4abd533e6e16cf8f48e5140ac0570194be98a57b2a45dd595a23eef8f4f` (tag
+   `sha-3b38227`) with the worker `sha-3b38227`; move both together. `scheduling.nodes` must name the node's `node_name`
    (`homelab`). On homelab, `apps_dir` is `/etc/wispd/apps`, synced from ops `wisp-apps/`
    by `scripts/wisp/sync.sh`, so Infra adds the file there. wispd picks it up within `reload_interval_secs`, or send
    `SIGHUP`. A rejected reload is logged, and the running config stays.
@@ -254,7 +254,7 @@ Artifacts (from main CI, `<sha>` = the short commit):
 
     Rollback after the switch: put `"moved_to": "http://192.168.68.60:8097"` in
     `wisp.json` (under `dimsum`). This needs a component from `7ff65e0` or later (older
-    ones ignore the key); `dimsum.json` pins the `7ff65e0` component. Moved devices go back at their next launch with the same
+    ones ignore the key); `dimsum.json` pins `3b38227`, which has it. Moved devices go back at their next launch with the same
     token, since it came from `:8097` in the first place. Then on `:8097` remove
     `DIMSUM_MOVED_TO` and set `"announce": true`, drop the `discovery` block from the
     manifest, and continue with step 10 once the devices are back. Progress made on wisp
