@@ -34,6 +34,7 @@ fn test_store() -> Option<PgStore<NativePg>> {
                 "viewers",
                 "items",
                 "meta",
+                "login_throttle",
             ] {
                 tx.execute(&format!("TRUNCATE TABLE {tbl} RESTART IDENTITY CASCADE"), &[])?;
             }
@@ -370,4 +371,17 @@ fn postgres_store_full_parity() {
 
     db.delete_viewer(kid_id).unwrap();
     assert!(db.viewer(kid_id).unwrap().is_none());
+
+    // 9. Login throttle, shared by every instance
+    for _ in 0..5 {
+        assert!(db.login_attempt(1, 1000).unwrap(), "tries 1-5 go through");
+    }
+    assert!(!db.login_attempt(1, 1000).unwrap() && db.login_attempt(2, 1000).unwrap(), "the sixth is refused, before any check");
+    db.login_succeeded(1).unwrap();
+    for _ in 0..5 {
+        assert!(db.login_attempt(1, 1000).unwrap());
+    }
+    assert!(!db.login_attempt(1, 1059).unwrap(), "refusals don't extend the lock");
+    assert!(db.login_attempt(1, 1060).unwrap(), "the lock lifts after a minute");
+    assert!(db.login_attempt(1, 1060).unwrap(), "and counting starts over");
 }

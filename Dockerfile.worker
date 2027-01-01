@@ -1,0 +1,31 @@
+# dimsum-media-worker: the native half of Dimsum on wisp (ffmpeg/VAAPI, HLS, IPTV egress,
+# background jobs against Postgres). See deploy/wisp/CUTOVER.md.
+FROM rust:1-slim-trixie AS build
+WORKDIR /src
+COPY server/Cargo.toml server/Cargo.lock ./
+COPY server/dimsum-core/Cargo.toml dimsum-core/
+COPY server/dimsum-media-worker/Cargo.toml dimsum-media-worker/
+# The native server is a workspace member; its stub main stays so the workspace resolves.
+COPY server/dimsum/Cargo.toml dimsum/
+RUN mkdir dimsum-core/src dimsum-media-worker/src dimsum/src \
+    && touch dimsum-core/src/lib.rs dimsum-media-worker/src/lib.rs \
+    && echo 'fn main() {}' > dimsum-media-worker/src/main.rs \
+    && echo 'fn main() {}' > dimsum/src/main.rs \
+    && cargo build --release -p dimsum-media-worker \
+    && rm -rf dimsum-core/src dimsum-media-worker/src
+COPY server/dimsum-core/src dimsum-core/src
+COPY server/dimsum-media-worker/src dimsum-media-worker/src
+RUN touch dimsum-core/src/lib.rs dimsum-media-worker/src/lib.rs dimsum-media-worker/src/main.rs \
+    && cargo build --release -p dimsum-media-worker
+
+FROM debian:trixie-slim
+# ffmpeg plus the VAAPI drivers for AMD (mesa) and Intel GPUs, as in the main image.
+RUN set -eux; \
+    apt-get update; \
+    extra=""; [ "$(dpkg --print-architecture)" = amd64 ] && extra="intel-media-va-driver"; \
+    apt-get install -y --no-install-recommends ffmpeg mesa-va-drivers vainfo ca-certificates $extra; \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/dimsum-media-worker /usr/local/bin/dimsum-media-worker
+ENV DIMSUM_WORKER_LISTEN=0.0.0.0:8098
+EXPOSE 8098
+ENTRYPOINT ["dimsum-media-worker"]

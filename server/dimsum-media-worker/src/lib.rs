@@ -11,6 +11,7 @@ pub mod hls;
 pub mod iptv;
 pub mod iptv_worker;
 pub mod local;
+pub mod migrate;
 pub mod outbound;
 pub mod pg;
 pub mod probe;

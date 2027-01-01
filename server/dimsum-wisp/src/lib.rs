@@ -129,7 +129,6 @@ fn load_app() -> Result<Arc<App>> {
         signer,
         scanning: Default::default(),
         keyframe_index: Default::default(),
-        throttle: Default::default(),
     }))
 }
 

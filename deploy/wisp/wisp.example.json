@@ -5,7 +5,8 @@
     "fetch_covers": true,
     "libraries": [
       { "name": "Videos", "path": "/srv/dimsum/media/videos" },
-      { "name": "Music", "path": "/srv/dimsum/media/music" }
+      { "name": "Music", "path": "/srv/dimsum/media/music" },
+      { "name": "Family Videos", "path": "/srv/dimsum/media/family" }
     ]
   },
   "worker": { "url": "http://localhost:8098", "token": "change-me" },

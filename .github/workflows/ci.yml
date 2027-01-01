@@ -10,6 +10,8 @@ on:
 
 env:
   IMAGE: ghcr.io/blossomstack/dimsum
+  WORKER_IMAGE: ghcr.io/blossomstack/dimsum-media-worker
+  COMPONENT: ghcr.io/blossomstack/dimsum-wisp
 
 jobs:
   server:
@@ -101,9 +103,86 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.arch) || '' }}
 
+  worker-image:
+    needs: server
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ env.WORKER_IMAGE }}:sha-${{ github.sha }}-${{ matrix.arch }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=worker-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope=worker-{0}', matrix.arch) || '' }}
+
+  # The wisp component as an OCI artifact: wispd pulls `component` by digest and wants exactly
+  # one application/vnd.wasm.content.layer.v1+wasm layer (wisp v1 contract §4.1).
+  # Pull requests push to a throwaway local registry, so the packaging is checked before merge.
+  component:
+    needs: [server, wisp]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    services:
+      registry:
+        image: registry:2
+        ports: ["5000:5000"]
+    env:
+      OCI_FLAGS: ${{ github.event_name == 'push' && ' ' || '--plain-http' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dimsum-wisp
+      - uses: oras-project/setup-oras@v1
+      - if: github.event_name == 'push'
+        run: echo "$TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - if: github.event_name != 'push'
+        run: echo "COMPONENT=localhost:5000/dimsum-wisp" >> "$GITHUB_ENV"
+      - name: Push component
+        run: |
+          short=$(echo "$GITHUB_SHA" | cut -c1-7)
+          layer="sha256:$(sha256sum dimsum_wisp.wasm | cut -d' ' -f1)"
+          printf '{"architecture":"wasm","os":"wasip2","layerDigests":["%s"]}' "$layer" > config.json
+          oras push $OCI_FLAGS "$COMPONENT:sha-$short" \
+            --config config.json:application/vnd.wasm.config.v0+json \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            dimsum_wisp.wasm:application/vnd.wasm.content.layer.v1+wasm
+          oras tag $OCI_FLAGS "$COMPONENT:sha-$short" latest
+          digest=$(oras resolve $OCI_FLAGS "$COMPONENT:sha-$short")
+          # What wispd checks: an OCI manifest with exactly one wasm layer matching the file.
+          oras manifest fetch $OCI_FLAGS "$COMPONENT@$digest" > manifest.json
+          jq -e --arg l "$layer" '.mediaType == "application/vnd.oci.image.manifest.v1+json"
+            and ([.layers[] | select(.mediaType == "application/vnd.wasm.content.layer.v1+wasm")] | length == 1 and .[0].digest == $l)' manifest.json
+          echo "component: \`$COMPONENT@$digest\` (layer $layer)" >> "$GITHUB_STEP_SUMMARY"
+          echo "$COMPONENT@$digest"
+
   manifest:
     if: github.event_name == 'push'
-    needs: image
+    needs: [image, worker-image]
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -120,3 +199,6 @@ jobs:
           docker buildx imagetools create \
             -t "$IMAGE:sha-$short" -t "$IMAGE:latest" \
             "$IMAGE:sha-$GITHUB_SHA-amd64" "$IMAGE:sha-$GITHUB_SHA-arm64"
+          docker buildx imagetools create \
+            -t "$WORKER_IMAGE:sha-$short" -t "$WORKER_IMAGE:latest" \
+            "$WORKER_IMAGE:sha-$GITHUB_SHA-amd64" "$WORKER_IMAGE:sha-$GITHUB_SHA-arm64"

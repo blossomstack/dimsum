@@ -193,6 +193,11 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS login_throttle (
+        viewer_id BIGINT PRIMARY KEY,
+        tries BIGINT NOT NULL,
+        last BIGINT NOT NULL
+    )",
 ];
 
 const COLUMNS: &str = "items.id, library, kind, path, mtime, size, title, year, show, season, episode, artist, album, disc, track, duration, info, COALESCE(p.position, 0.0), COALESCE(p.watched, FALSE), album_artist, release_date, genre, label, composer, (f.item_id IS NOT NULL), COALESCE(items.added, 0)";
@@ -949,6 +954,25 @@ impl<B: PgBackend> Store for PgStore<B> {
             }
         }
         Ok(out)
+    }
+
+    fn login_attempt(&self, viewer: i64, now: i64) -> Result<bool> {
+        let rows = self.backend.query(
+            "INSERT INTO login_throttle (viewer_id, tries, last) VALUES ($1, 1, $2)
+             ON CONFLICT (viewer_id) DO UPDATE SET
+                 tries = CASE WHEN login_throttle.last <= $2::BIGINT - $4::BIGINT THEN 1 ELSE login_throttle.tries + 1 END,
+                 last = $2
+             WHERE login_throttle.last <= $2::BIGINT - $4::BIGINT OR login_throttle.tries < $3::BIGINT
+             RETURNING tries",
+            &[viewer.into(), now.into(), LOGIN_TRIES.into(), LOGIN_LOCK_SECS.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    fn login_succeeded(&self, viewer: i64) -> Result<()> {
+        self.backend
+            .execute("DELETE FROM login_throttle WHERE viewer_id = $1", &[viewer.into()])?;
+        Ok(())
     }
 
     fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()> {

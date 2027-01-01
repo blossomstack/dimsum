@@ -111,6 +111,11 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS login_throttle (
+    viewer_id INTEGER PRIMARY KEY,
+    tries INTEGER NOT NULL,
+    last INTEGER NOT NULL        -- unix seconds of the last counted try
+);
 ";
 
 /// Columns added after the first release, created on catalogs that predate them.
@@ -599,6 +604,28 @@ impl Store for Sqlite {
             })
         })?;
         Ok(rows.filter_map(|r| r.transpose()).collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn login_attempt(&self, viewer: i64, now: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "INSERT INTO login_throttle (viewer_id, tries, last) VALUES (?1, 1, ?2)
+             ON CONFLICT (viewer_id) DO UPDATE SET
+                 tries = CASE WHEN login_throttle.last <= ?2 - ?4 THEN 1 ELSE login_throttle.tries + 1 END,
+                 last = ?2
+             WHERE login_throttle.last <= ?2 - ?4 OR login_throttle.tries < ?3
+             RETURNING tries",
+                params![viewer, now, LOGIN_TRIES, LOGIN_LOCK_SECS],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn login_succeeded(&self, viewer: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM login_throttle WHERE viewer_id = ?1", [viewer])?;
+        Ok(())
     }
 
     fn add_session(&self, token_hash: &str, viewer: i64) -> Result<()> {
@@ -1483,5 +1510,21 @@ mod tests {
         db.update_viewer(1, "Chief", None, Some(&[])).unwrap();
         let owner = db.viewer(1).unwrap().unwrap();
         assert!(owner.libraries_scoped && owner.libraries.is_empty());
+    }
+
+    #[test]
+    fn login_throttle_locks_after_five_misses() {
+        let db = Sqlite::memory();
+        for _ in 0..5 {
+            assert!(db.login_attempt(1, 1000).unwrap(), "tries 1-5 go through");
+        }
+        assert!(!db.login_attempt(1, 1000).unwrap() && db.login_attempt(2, 1000).unwrap(), "the sixth is refused, before any check");
+        db.login_succeeded(1).unwrap();
+        for _ in 0..5 {
+            assert!(db.login_attempt(1, 1000).unwrap());
+        }
+        assert!(!db.login_attempt(1, 1059).unwrap(), "refusals don't extend the lock");
+        assert!(db.login_attempt(1, 1060).unwrap(), "the lock lifts after a minute");
+        assert!(db.login_attempt(1, 1060).unwrap(), "and counting starts over");
     }
 }

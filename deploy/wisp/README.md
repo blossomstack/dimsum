@@ -4,6 +4,10 @@
 `a56dc2848cbb815ecbca348473907a42abe9f51d`). `app.schema.json` is vendored from that commit;
 CI validates the manifest against it. Update both with the pinned wisp version.
 
+Homelab rollout: [CUTOVER.md](CUTOVER.md). CI publishes the worker image
+(`ghcr.io/blossomstack/dimsum-media-worker:sha-<sha>`, `Dockerfile.worker`) and the component
+as an OCI artifact (`ghcr.io/blossomstack/dimsum-wisp`, pinned by digest in `component`).
+
 ## Pieces
 
 - `dimsum_wisp.wasm`: `server/dimsum-wisp`, built with

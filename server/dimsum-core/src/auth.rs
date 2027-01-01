@@ -4,9 +4,7 @@
 //! A device signs in once and keeps a token. Players and image loaders can't add
 //! headers, so the token is also accepted as `?t=`, and HLS playlists carry it on.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use anyhow::Result;
 use argon2::Argon2;
@@ -43,36 +41,6 @@ pub fn token_hash(token: &str) -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Five wrong tries lock a viewer for a minute, so a 4-digit PIN can't be run through.
-#[derive(Default)]
-pub struct Throttle(Mutex<HashMap<i64, (u32, Instant)>>);
-
-impl Throttle {
-    const TRIES: u32 = 5;
-    const LOCK: Duration = Duration::from_secs(60);
-
-    /// Counts a try before the code is checked, so tries sent at once can't all
-    /// slip past the lock while the slow check runs. False while locked.
-    pub fn attempt(&self, viewer: i64) -> bool {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let e = map.entry(viewer).or_insert((0, Instant::now()));
-        if e.1.elapsed() >= Self::LOCK {
-            *e = (0, Instant::now());
-        }
-        if e.0 >= Self::TRIES {
-            return false;
-        }
-        e.0 += 1;
-        e.1 = Instant::now();
-        true
-    }
-
-    /// The right code: forget the misses.
-    pub fn succeeded(&self, viewer: i64) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&viewer);
-    }
 }
 
 /// The signed-in viewer of a request.
@@ -174,16 +142,4 @@ mod tests {
         assert_eq!((t.len(), hash), (64, token_hash(&t)));
     }
 
-    #[test]
-    fn throttle_locks_after_five_misses() {
-        let t = Throttle::default();
-        for _ in 0..5 {
-            assert!(t.attempt(1), "tries 1-5 go through");
-        }
-        assert!(!t.attempt(1) && t.attempt(2), "the sixth is refused, before any check");
-        t.succeeded(1);
-        assert!(t.attempt(1));
-        t.0.lock().unwrap().insert(3, (5, Instant::now() - Throttle::LOCK));
-        assert!(t.attempt(3), "the lock lifts after a minute");
-    }
 }
