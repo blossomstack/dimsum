@@ -1,12 +1,9 @@
 {
   "$schema": "https://raw.githubusercontent.com/blossomstack/wisp/a56dc2848cbb815ecbca348473907a42abe9f51d/docs/app.schema.json",
   "name": "dimsum",
-  "component": "dimsum_wisp.wasm",
+  "component": "ghcr.io/blossomstack/dimsum-wisp@sha256:30caca15f17fc50c518523697d3d439f133264f7b7907acf18d5e4c6f0a6f2f1",
   "routes": [{ "host": "dimsum.wisp.tthh.ca", "path_prefix": "/" }],
-  "scheduling": { "nodes": ["homelab-60"] },
-  "discovery": {
-    "mdns": { "service_type": "_dimsum._tcp", "name": "Dimsum", "txt": { "version": "0.1.0" } }
-  },
+  "scheduling": { "nodes": ["homelab"] },
   "capabilities": {
     "databases": { "main": { "database": "dimsum" } },
     "allowed_private_hosts": ["http://localhost:8098"],
