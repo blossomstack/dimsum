@@ -278,7 +278,7 @@ mod tests {
         let (chs, total) = db.iptv_channels(0, &dimsum_core::db::IptvChannelFilter::default()).unwrap();
         assert_eq!(total, 1);
         assert_eq!(chs[0].name, "Channel One");
-        let epg = db.iptv_epg_now_next(now).unwrap();
+        let epg = db.iptv_epg_now_next(now, &[(src.id, "ch1".into())]).unwrap();
         assert_eq!(epg.get(&(src.id, "ch1".into())).unwrap().0.as_ref().unwrap().title, "Live News");
 
         // Second refresh fails with HTTP 503: records last_error WITHOUT wiping existing channels.

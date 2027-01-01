@@ -336,7 +336,7 @@ fn postgres_store_full_parity() {
         ],
     )
     .unwrap();
-    let epg = db.iptv_epg_now_next(1500).unwrap();
+    let epg = db.iptv_epg_now_next(1500, &[(src.id, "ch1".into())]).unwrap();
     let (now_p, next_p) = epg.get(&(src.id, "ch1".into())).unwrap();
     assert_eq!(now_p.as_ref().unwrap().title, "Evening News");
     assert_eq!(next_p.as_ref().unwrap().title, "Late Show");

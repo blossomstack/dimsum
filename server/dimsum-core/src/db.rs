@@ -111,8 +111,10 @@ pub trait Store: Send + Sync {
     fn iptv_channel(&self, viewer: i64, id: i64) -> Result<Option<IptvChannel>>;
     fn add_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()>;
     fn remove_iptv_favorite(&self, viewer: i64, channel_id: i64) -> Result<()>;
-    /// Return `(now, next)` EPG entries keyed by `(source_id, channel_tvg_id)` at `now` (unix secs).
-    fn iptv_epg_now_next(&self, now: i64) -> Result<IptvEpgNowNextMap>;
+    /// `(now, next)` EPG entries at `now` (unix secs) for `channels`, given as
+    /// `(source_id, channel_tvg_id)`, keyed the same way. Reads at most two programmes per
+    /// channel; empty tvg ids and channels without a programme are left out.
+    fn iptv_epg_now_next(&self, now: i64, channels: &[(i64, String)]) -> Result<IptvEpgNowNextMap>;
 }
 
 /// Five wrong tries lock a viewer for a minute, so a 4-digit PIN can't be run through.
