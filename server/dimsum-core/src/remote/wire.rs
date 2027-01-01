@@ -1,11 +1,10 @@
-//! JSON wire protocol shared between `dimsum-media-worker`'s HTTP server and
-//! `RemoteMediaWorker` (and later `dimsum-wisp` over `wasi:http`).
+//! JSON wire protocol between `dimsum-media-worker`'s HTTP server and [`super::RemoteMediaWorker`].
 
 use std::path::PathBuf;
 
-use dimsum_core::db::Item;
-use dimsum_core::playback::{AudioMode, HlsPlan, VideoMode};
-use dimsum_core::probe::{Keyframes, MediaInfo};
+use crate::db::Item;
+use crate::playback::{AudioMode, HlsPlan, VideoMode};
+use crate::probe::{Keyframes, MediaInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,7 +35,7 @@ pub struct SubtitleVttRequest {
     pub dest: PathBuf,
 }
 
-/// Subset of `dimsum_core::db::Item` needed by media operations (includes `path` and
+/// Subset of `crate::db::Item` needed by media operations (includes `path` and
 /// `info`, which are `#[serde(skip)]` on the public API `Item`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerItem {
@@ -250,3 +249,8 @@ pub struct JobAcceptedResponse {
 pub struct ErrorResponse {
     pub error: String,
 }
+
+/// Status of the upstream IPTV response proxied by `/v1/iptv/get`.
+pub const HEADER_UPSTREAM_STATUS: &str = "x-upstream-status";
+/// Final upstream URL (after redirects) of `/v1/iptv/get`.
+pub const HEADER_UPSTREAM_URL: &str = "x-upstream-url";

@@ -1,0 +1,88 @@
+/// Host-mediated SQL for wisp apps (WASI 0.2, synchronous). v1 contract §5.
+///
+/// The guest names a connection from its manifest (`capabilities.databases`);
+/// it never sees a URL, host name, role or password. The host owns the pool,
+/// TLS, timeouts and result caps. Errors carry a generic code and, for
+/// database errors, only the five-character SQLSTATE, never server text.
+package wisp:sql@1.0.0;
+
+interface types {
+    variant value {
+        null,
+        boolean(bool),
+        int32(s32),
+        int64(s64),
+        float64(f64),
+        text(string),
+        bytes(list<u8>),
+        /// Microseconds since the Unix epoch, UTC (`timestamptz`).
+        timestamp(s64),
+    }
+
+    type row = list<value>;
+
+    record query-result {
+        columns: list<string>,
+        rows: list<row>,
+    }
+
+    enum error-code {
+        /// The name is not a connection configured for this app.
+        unknown-connection,
+        /// Wrong parameter count, or a value the column type cannot take.
+        invalid-params,
+        /// The database rejected the statement; see `sqlstate`.
+        query-failed,
+        /// The per-query timeout fired and the statement was cancelled.
+        timeout,
+        /// No pooled connection became free in time.
+        pool-exhausted,
+        /// The result exceeded the row or byte cap.
+        result-too-large,
+        /// A column type this interface does not map.
+        unsupported-type,
+        /// The database could not be reached.
+        unavailable,
+        /// The transaction failed earlier (only `rollback` works) or is over.
+        transaction-closed,
+    }
+
+    record error {
+        code: error-code,
+        /// Five-character SQLSTATE for `query-failed`, e.g. `23505`.
+        sqlstate: option<string>,
+    }
+}
+
+interface sql {
+    use types.{value, query-result, error};
+
+    /// One pooled session pinned from `begin` until `commit`, `rollback` or
+    /// drop. Dropping it (or the request ending) rolls back.
+    resource transaction {
+        query: func(statement: string, params: list<value>) -> result<query-result, error>;
+        execute: func(statement: string, params: list<value>) -> result<u64, error>;
+        commit: static func(this: transaction) -> result<_, error>;
+        rollback: static func(this: transaction) -> result<_, error>;
+    }
+
+    /// A named connection. Each autocommit call borrows a pooled session for
+    /// that statement only.
+    resource connection {
+        query: func(statement: string, params: list<value>) -> result<query-result, error>;
+        execute: func(statement: string, params: list<value>) -> result<u64, error>;
+        begin: func() -> result<transaction, error>;
+    }
+
+    open: func(name: string) -> result<connection, error>;
+}
+
+/// What guests import (alongside their `wasi:http` export).
+world sql-guest {
+    import sql;
+}
+
+/// What the host provides.
+world sql-host {
+    import sql;
+}

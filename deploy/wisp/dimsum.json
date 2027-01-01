@@ -1,0 +1,34 @@
+{
+  "$schema": "https://raw.githubusercontent.com/blossomstack/wisp/a56dc2848cbb815ecbca348473907a42abe9f51d/docs/app.schema.json",
+  "name": "dimsum",
+  "component": "dimsum_wisp.wasm",
+  "routes": [{ "host": "dimsum.wisp.tthh.ca", "path_prefix": "/" }],
+  "scheduling": { "nodes": ["homelab-60"] },
+  "discovery": {
+    "mdns": { "service_type": "_dimsum._tcp", "name": "Dimsum", "txt": { "version": "0.1.0" } }
+  },
+  "capabilities": {
+    "databases": { "main": { "database": "dimsum" } },
+    "allowed_private_hosts": ["http://localhost:8098"],
+    "allowed_hosts": [
+      "https://itunes.apple.com",
+      "https://musicbrainz.org",
+      "https://coverartarchive.org",
+      "https://archive.org",
+      "https://*.archive.org"
+    ],
+    "mounts": [
+      { "host_path": "/srv/dimsum/etc", "guest_path": "/etc/dimsum", "read_only": true },
+      { "host_path": "/srv/dimsum/media", "guest_path": "/srv/dimsum/media", "read_only": true },
+      { "host_path": "/srv/dimsum/data", "guest_path": "/srv/dimsum/data", "read_only": false }
+    ]
+  },
+  "limits": {
+    "memory_mb": 256,
+    "timeout_ms": 120000,
+    "stream_idle_timeout_secs": 600,
+    "max_concurrency": 64,
+    "idle_timeout_secs": 900,
+    "cpu_fuel": 0
+  }
+}

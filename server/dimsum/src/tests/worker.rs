@@ -16,7 +16,7 @@ use dimsum_core::db::{Db, IptvChannelInput, Item, Store};
 use dimsum_core::iptv::Signer;
 use dimsum_core::media::MediaWorker;
 use dimsum_core::scan;
-use dimsum_media_worker::client::RemoteMediaWorker;
+use dimsum_media_worker::client;
 use dimsum_media_worker::encoder::Encoder;
 use dimsum_media_worker::hls::Hls;
 use dimsum_media_worker::iptv::IptvClient;
@@ -188,7 +188,7 @@ async fn end_to_end_dimsum_core_via_remote_media_worker() {
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Connect `RemoteMediaWorker` and construct `dimsum-core` `App`.
-    let remote = Arc::new(RemoteMediaWorker::connect(&worker_base, Some(auth_token.into())).await.unwrap());
+    let remote = Arc::new(client::connect(&worker_base, Some(auth_token.into())).await.unwrap());
     assert_eq!(remote.encoder(), "software");
     assert!(!remote.iptv_has_proxy());
 

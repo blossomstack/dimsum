@@ -24,5 +24,6 @@ pub mod outbound;
 pub mod pg;
 pub mod playback;
 pub mod probe;
+pub mod remote;
 pub mod scan;
 pub mod subs;

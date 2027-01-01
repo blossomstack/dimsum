@@ -18,10 +18,8 @@ use serde::Deserialize;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::wire::*;
-
-pub const HEADER_UPSTREAM_STATUS: &str = "x-upstream-status";
-pub const HEADER_UPSTREAM_URL: &str = "x-upstream-url";
+pub use dimsum_core::remote::wire::{HEADER_UPSTREAM_STATUS, HEADER_UPSTREAM_URL};
+use dimsum_core::remote::wire::*;
 
 /// Pluggable callbacks for `/jobs/*` endpoints (wired to Postgres in Step 4, or local
 /// callbacks in tests).
