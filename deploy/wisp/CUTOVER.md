@@ -18,8 +18,8 @@ Artifacts (from main CI, `<sha>` = the short commit):
 | 3. `host.json` (`mount_roots`, `postgres` caps), Caddy route | Infra |
 | 4. Config files in `/srv/dimsum/etc` | Dimsum |
 | 5. Migration | Dimsum |
-| 6. Worker container (ops stack) | Dimsum (ops PR) |
-| 7. Manifest into `apps_dir` | Dimsum writes it, Infra places it |
+| 6. Worker container (ops stack `dimsum-worker`) | Infra (staged in ops `scripts/dimsum-wisp/worker-stack/`) |
+| 7. Manifest into `apps_dir` (ops `wisp-apps/dimsum.json`) | Dimsum writes it, Infra places it |
 | 8. Smoke checks | Dimsum |
 | 9.–10. Parallel run, rollback | Dimsum |
 
@@ -27,9 +27,13 @@ Artifacts (from main CI, `<sha>` = the short commit):
 
 1. **Postgres** (Infra). A database `dimsum` owned by a role `dimsum`. Both wispd and the
    worker connect as this role: the worker creates the tables, and the component queries
-   them. wispd connects with TLS (`sslmode: require`). The worker's client has no TLS, so
-   `pg_hba.conf` also needs a plain `host dimsum dimsum 127.0.0.1/32 scram-sha-256` line.
-   Put the password in wispd's `pgpass`.
+   them. Both dial `127.0.0.1:5432` from the host network. `postgres-01` publishes the port
+   through docker-proxy, so the server sees the source `172.18.0.1` (the `infra_default`
+   gateway), not `127.0.0.1`. The rule is therefore
+   `host dimsum dimsum 172.18.0.1/32 scram-sha-256`: plain `host`, because the worker's
+   client has no TLS (wispd still uses `sslmode: require`). The password is in Infisical
+   `ops-homelab` `/postgres/dimsum/PASSWORD` and in wispd's `pgpass`. The worker's URL and
+   token are in `ops-stacks` `/dimsum-worker` (`DIMSUM_POSTGRES_URL`, `DIMSUM_WORKER_TOKEN`).
 
 2. **Layout** (Infra). Every path below is the same on the host, in the worker and in the
    component, because the worker writes files the component serves:
@@ -49,8 +53,8 @@ Artifacts (from main CI, `<sha>` = the short commit):
    - `postgres.max_rows: 100000` and `postgres.max_result_kb: 65536`. The defaults
      (1000 rows, 1 MiB) are too small, because a library listing returns every item with
      its probe JSON.
-   - Make both ghcr packages `dimsum-wisp` and `dimsum-media-worker` public. wispd pulls
-     anonymously.
+   - Both ghcr packages, `dimsum-wisp` and `dimsum-media-worker`, are public (inherited
+     from the repo), so wispd can pull anonymously.
    - Caddy: route `dimsum.wisp.tthh.ca` to wispd's `listen`, with Caddy in
      `trusted_proxies`. Use `flush_interval -1` and long read/write timeouts, because
      playback streams for hours. Don't log query strings, because tokens travel as `?t=`.
@@ -58,7 +62,9 @@ Artifacts (from main CI, `<sha>` = the short commit):
 4. **Config** (Dimsum). Create both files with mode 0640, owned by root, group `wispd`:
    - `/srv/dimsum/etc/wisp.json`, for the component: copy `wisp.example.json`. Use the
      library names used today (`Videos`, `Music`, `Family Videos`, with paths under
-     `/srv/dimsum/media`) and a fresh worker token.
+     `/srv/dimsum/media`), and set `worker.token` to `DIMSUM_WORKER_TOKEN` from Infisical
+     `ops-stacks` `/dimsum-worker`; the worker stack gets the same value from there. Write
+     it from a 0600 temp file and don't echo it.
    - `/srv/dimsum/etc/worker.json`, for the worker, in the native config format:
      ```json
      {
@@ -79,20 +85,26 @@ Artifacts (from main CI, `<sha>` = the short commit):
 
 5. **Migration** (Dimsum). Run it before the worker's first start, because the target
    must be empty.
-   1. Take a consistent snapshot without stopping the server:
-      `sqlite3 /var/lib/docker/volumes/dimsum_dimsum-data/_data/dimsum.db ".backup /tmp/dimsum-migrate/dimsum.db"`.
-      Without `sqlite3`: `docker stop dimsum`, then
-      `docker cp dimsum:/data/dimsum.db /tmp/dimsum-migrate/`, then `docker start dimsum`.
-      That stops the server for a few seconds.
-   2. Copy. Mount the directory read-write so SQLite can create its `-shm` file. The file
-      itself is only read.
+   1. Take a consistent snapshot without stopping the server. On `.60` Docker's data root
+      is `/disk1/var/lib/docker/data`. The db is in WAL mode, so use SQLite's online backup
+      over a read-only connection, as root:
+      `sqlite3 'file:/disk1/var/lib/docker/data/volumes/dimsum_dimsum-data/_data/dimsum.db?mode=ro' ".backup /tmp/dimsum-migrate/dimsum.db"`.
+      The backup includes the WAL contents, and the live file is never written. Check it
+      with `sqlite3 /tmp/dimsum-migrate/dimsum.db "PRAGMA integrity_check"`.
+   2. Copy. Mount the directory read-write so SQLite can create its `-shm` file; the file
+      itself is only read. Pass the URL as `DIMSUM_POSTGRES_URL` from a 0600 env file, not
+      on the command line:
       ```
-      docker run --rm --network host -v /tmp/dimsum-migrate:/in \
+      docker run --rm --network host --env-file /tmp/dimsum-migrate/pg.env \
+        -v /tmp/dimsum-migrate:/in \
         ghcr.io/blossomstack/dimsum-media-worker:sha-<sha> migrate \
-        --from-sqlite /in/dimsum.db \
-        --postgres-url 'postgres://dimsum:<pw>@127.0.0.1:5432/dimsum' \
-        --map-path /media=/srv/dimsum/media
+        --from-sqlite /in/dimsum.db --map-path /media=/srv/dimsum/media
       ```
+      Use the host network, because the connection has to arrive as `172.18.0.1` (step 1).
+      Delete `/tmp/dimsum-migrate` afterwards. Catalogs from servers older than the
+      `meta` table (homelab runs `sha-7676501`) need a worker that includes the
+      missing-table fix from #Dimsum/42 5c. With `sha-8955864`, first add an empty
+      `meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)` to the snapshot copy.
       `--map-path` moves item paths from the old container's mounts to the new ones. That
       way ids, progress and favorites survive the first rescan. The command copies users,
       tokens, progress, favorites, the library index, IPTV and meta (including the IPTV
@@ -101,7 +113,9 @@ Artifacts (from main CI, `<sha>` = the short commit):
    3. If it fails, or you need to run it again, drop and recreate the database first. The
       migration refuses a target that isn't empty.
 
-6. **Worker** (Dimsum, as a new ops stack `stacks/dimsum-wisp`). Equivalent to:
+6. **Worker** (Infra: ops stack `dimsum-worker`, staged in
+   `scripts/dimsum-wisp/worker-stack/` and moved to `stacks/dimsum-worker/` after the
+   migration; secrets from `ops-stacks` `/dimsum-worker`). Equivalent to:
    ```
    docker run -d --name dimsum-worker --restart unless-stopped --network host \
      --user "$(id -u wispd):$(id -g wispd)" --group-add "$(getent group render | cut -d: -f3)" \
@@ -119,8 +133,12 @@ Artifacts (from main CI, `<sha>` = the short commit):
    EPG refresh and cover jobs.
 
 7. **Manifest** (Dimsum writes it, Infra places it). Start from `deploy/wisp/dimsum.json`
-   and set `"component": "ghcr.io/blossomstack/dimsum-wisp@sha256:<digest>"`. Place it as
-   `<apps_dir>/dimsum.json`. wispd picks it up within `reload_interval_secs`, or send
+   with `"component": "ghcr.io/blossomstack/dimsum-wisp@sha256:<digest>"`, matching the
+   worker's `sha-<sha>`. A commit can't pin its own digest, because the OCI manifest
+   records the commit as its revision annotation. Pin the digest of the commit the worker
+   image comes from instead. `scheduling.nodes` must name the node's `node_name`
+   (`homelab`). On homelab, `apps_dir` is `/etc/wispd/apps`, synced from ops `wisp-apps/`
+   by `scripts/wisp/sync.sh`, so Infra adds the file there. wispd picks it up within `reload_interval_secs`, or send
    `SIGHUP`. A rejected reload is logged, and the running config stays.
 
 8. **Smoke checks** (Dimsum):
@@ -136,10 +154,18 @@ Artifacts (from main CI, `<sha>` = the short commit):
 
 9. **Parallel run.** Keep `:8097` as is while the apps move (step 5b of #Dimsum/42). The
    two databases diverge after the snapshot. Progress recorded on `:8097` after the
-   migration isn't carried over. If that matters, rerun step 5 (fresh database) just
-   before the apps switch. Both servers announce `_dimsum._tcp` as "Dimsum". During the
-   parallel run, rename one of them, e.g. the manifest's `discovery.mdns.name` to
-   "Dimsum (wisp)".
+   migration isn't carried over. If that matters, rerun step 5 (fresh database, worker
+   stopped) just before the apps switch.
+
+   **mDNS is off on wisp during the parallel run**, so the manifest has no `discovery`
+   block. wispd would advertise its own `listen` (`192.168.68.60:8440`, plain HTTP), and
+   the app turns a Bonjour result into `http://<ip>:<port>` (`Discovery.swift`). That
+   request has no `dimsum.wisp.tthh.ca` Host header, so wispd can't route it, and the
+   Connect screen would list a second "Dimsum" that doesn't work. Only `:8097` announces
+   `_dimsum._tcp`. Before the switch, choose one:
+   - the app reads the URL from a TXT record (e.g. `url=https://dimsum.wisp.tthh.ca`), and
+     `discovery` comes back with that TXT;
+   - or the apps switch by URL, and `:8097`'s announcement stops.
 
 10. **Rollback.** Remove `<apps_dir>/dimsum.json` (wispd unroutes it at the next reload),
     then stop `dimsum-worker`. `:8097` never stopped serving and still has its own
