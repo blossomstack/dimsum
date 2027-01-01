@@ -121,6 +121,8 @@ struct RootView: View {
         needsSetup = false
         do {
             let info = try await api.serverInfo()
+            // Moving reloads everything against the new address (the task restarts).
+            if let movedTo = info.movedTo, await model.follow(movedTo: movedTo) { return }
             needsSetup = info.setup
             guard !info.setup, model.token != nil else { return }
             model.viewer = try await api.me()

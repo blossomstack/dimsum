@@ -25,16 +25,17 @@ pub struct Announcement {
     _daemon: ServiceDaemon,
 }
 
-pub fn announce(name: &str, port: u16) -> Result<Announcement> {
+/// `url`, when set, is the address apps should use instead of `http://<ip>:<port>`.
+pub fn announce(name: &str, port: u16, url: Option<&str>) -> Result<Announcement> {
     let daemon = ServiceDaemon::new()?;
     daemon.disable_interface(IfKind::IPv6)?;
     daemon.disable_interface(IfKind::Predicate(IfPredicate::new(|i| unreachable(&i.name))))?;
     let host = hostname();
-    let info = ServiceInfo::new(SERVICE, name, &format!("{host}.local."), (), port, &[("version", env!("CARGO_PKG_VERSION"))][..])?
-        .enable_addr_auto();
+    let records = Records { instance: name.to_string(), host, port, url: url.map(str::to_string) };
+    let txt = records.txt();
+    let info = ServiceInfo::new(SERVICE, name, &format!("{}.local.", records.host), (), port, &txt[..])?.enable_addr_auto();
     daemon.register(info)?;
 
-    let records = Records { instance: name.to_string(), host, port };
     let socket = direct_socket()?;
     std::thread::spawn(move || answer_directly(socket, records));
     Ok(Announcement { _daemon: daemon })
@@ -57,6 +58,18 @@ struct Records {
     instance: String,
     host: String,
     port: u16,
+    url: Option<String>,
+}
+
+impl Records {
+    /// The TXT entries: the version, and the address to use when one is set.
+    fn txt(&self) -> Vec<(&'static str, &str)> {
+        let mut out = vec![("version", env!("CARGO_PKG_VERSION"))];
+        if let Some(url) = &self.url {
+            out.push(("url", url));
+        }
+        out
+    }
 }
 
 /// Shares port 5353 with mdns-sd (and avahi, if running); every socket gets each multicast query.
@@ -127,7 +140,13 @@ fn reply(packet: &[u8], records: &Records, ip: Ipv4Addr) -> Option<Vec<u8>> {
         return None;
     }
 
-    let txt = format!("version={}", env!("CARGO_PKG_VERSION"));
+    let mut txt = Vec::new();
+    for (k, v) in records.txt() {
+        let entry = format!("{k}={v}");
+        let entry = &entry.as_bytes()[..entry.len().min(255)];
+        txt.push(entry.len() as u8);
+        txt.extend_from_slice(entry);
+    }
     let mut srv = Vec::new();
     srv.extend_from_slice(&[0, 0, 0, 0]);
     srv.extend_from_slice(&records.port.to_be_bytes());
@@ -135,7 +154,7 @@ fn reply(packet: &[u8], records: &Records, ip: Ipv4Addr) -> Option<Vec<u8>> {
     let answers = [
         record(&service, 12, false, &encode(&instance)),
         record(&instance, 33, true, &srv),
-        record(&instance, 16, true, &[&[txt.len() as u8][..], txt.as_bytes()].concat()),
+        record(&instance, 16, true, &txt),
         record(&host, 1, true, &ip.octets()),
     ];
     let mut out = vec![0, 0, 0x84, 0, 0, 0, 0, answers.len() as u8, 0, 0, 0, 0];
@@ -194,7 +213,30 @@ mod tests {
     use simple_dns::{CLASS, Name, Packet, Question, TYPE};
 
     fn records() -> Records {
-        Records { instance: "Dimsum Home".into(), host: "nas".into(), port: 8097 }
+        Records { instance: "Dimsum Home".into(), host: "nas".into(), port: 8097, url: None }
+    }
+
+    fn txt_of(reply: &[u8]) -> Vec<String> {
+        let p = Packet::parse(reply).unwrap();
+        let txt = p.answers.iter().find_map(|a| match &a.rdata {
+            RData::TXT(t) => Some(t.clone()),
+            _ => None,
+        });
+        let mut out: Vec<String> = txt.expect("a TXT record").attributes().into_iter().map(|(k, v)| format!("{k}={}", v.unwrap_or_default())).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn txt_carries_the_public_url_only_when_set() {
+        let ip = Ipv4Addr::new(192, 168, 68, 60);
+        let q = query(&[("_dimsum._tcp.local", TYPE::PTR, true)]);
+        let version = format!("version={}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(txt_of(&reply(&q, &records(), ip).unwrap()), vec![version.clone()]);
+
+        let moved = Records { url: Some("https://dimsum.wisp.tthh.ca".into()), ..records() };
+        assert_eq!(txt_of(&reply(&q, &moved, ip).unwrap()), vec!["url=https://dimsum.wisp.tthh.ca".to_string(), version]);
+        assert_eq!(moved.txt().last(), Some(&("url", "https://dimsum.wisp.tthh.ca")), "mdns-sd announces the same");
     }
 
     fn query(questions: &[(&str, TYPE, bool)]) -> Vec<u8> {

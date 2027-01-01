@@ -174,13 +174,18 @@ fn not_found(what: &str) -> Error {
 type Result<T> = std::result::Result<T, Error>;
 
 async fn server(State(app): Shared) -> Result<Json<serde_json::Value>> {
-    Ok(Json(json!({
+    let mut out = json!({
         "name": "dimsum",
         "version": env!("CARGO_PKG_VERSION"),
         "encoder": app.media.encoder(),
         // No owner yet: the first app to connect creates one.
         "setup": !app.db.has_owner()?,
-    })))
+    });
+    // Apps switch once their token works there; until then they stay here.
+    if let Some(url) = &app.config.moved_to {
+        out["moved_to"] = json!(url);
+    }
+    Ok(Json(out))
 }
 
 #[derive(Serialize)]

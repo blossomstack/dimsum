@@ -28,6 +28,12 @@ struct Args {
     /// Path to the TOML config file.
     #[arg(long, short, env = "DIMSUM_CONFIG", default_value = "dimsum.json")]
     config: PathBuf,
+    /// The address apps should use, announced on the local network (overrides `public_url`).
+    #[arg(long, env = "DIMSUM_PUBLIC_URL")]
+    public_url: Option<String>,
+    /// Tell apps this server has moved to this address (overrides `moved_to`).
+    #[arg(long, env = "DIMSUM_MOVED_TO")]
+    moved_to: Option<String>,
 }
 
 #[tokio::main]
@@ -36,8 +42,12 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=warn".into()))
         .init();
     let args = Args::parse();
-    let config = config::Config::load(&args.config)?;
+    let mut config = config::Config::load(&args.config)?;
+    config.apply_url_overrides(args.public_url.as_deref(), args.moved_to.as_deref())?;
     std::fs::create_dir_all(&config.data_dir)?;
+    if let Some(url) = &config.moved_to {
+        tracing::info!(moved_to = %url, "telling apps this server has moved");
+    }
 
     match &config.iptv_proxy {
         Some(url) => tracing::info!(proxy = %config::redact_proxy_url(url), "IPTV outbound proxy enabled"),
@@ -99,7 +109,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&app.config.listen).await?;
     tracing::info!("listening on {}", app.config.listen);
     let _announced = match discover::port(&app.config.listen).filter(|_| app.config.announce) {
-        Some(port) => match discover::announce(&app.config.name, port) {
+        Some(port) => match discover::announce(&app.config.name, port, app.config.public_url.as_deref()) {
             Ok(d) => Some(d),
             Err(e) => {
                 tracing::warn!("not announcing on the local network: {e:#}");

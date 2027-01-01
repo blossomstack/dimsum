@@ -30,6 +30,14 @@ pub struct Config {
     /// The registered folders. What's in them (films, episodes, music) is worked out per file.
     #[serde(default)]
     pub libraries: Vec<Library>,
+    /// The address apps should use (e.g. `https://dimsum.example`), announced on the local
+    /// network as TXT `url` so apps don't build `http://<ip>:<port>` themselves.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// This server has moved: `/api/server` reports it, and signed-in apps switch there once
+    /// their token works at the new address.
+    #[serde(default)]
+    pub moved_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -103,7 +111,18 @@ impl Config {
         }
         let env_proxy = std::env::var("DIMSUM_IPTV_PROXY").ok();
         config.apply_iptv_proxy_override(env_proxy.as_deref())?;
+        config.apply_url_overrides(None, None)?;
         Ok(config)
+    }
+
+    /// Normalize `public_url` and `moved_to` (empty means unset, no trailing `/`), let
+    /// non-empty overrides (CLI/env) win, and check both are http(s) URLs.
+    pub fn apply_url_overrides(&mut self, public_url: Option<&str>, moved_to: Option<&str>) -> Result<()> {
+        for (field, over, name) in [(&mut self.public_url, public_url, "public_url"), (&mut self.moved_to, moved_to, "moved_to")] {
+            let value = over.or(field.as_deref()).map(str::trim).filter(|s| !s.is_empty());
+            *field = value.map(|v| normalize_url(v, name)).transpose()?;
+        }
+        Ok(())
     }
 
     /// Normalize `iptv_proxy` (dropping empty/whitespace-only values), apply an
@@ -140,6 +159,21 @@ pub fn validate_iptv_proxy(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// `scheme://host[:port]`, http(s) only, with no path, query or credentials; short enough
+/// for an mDNS TXT entry.
+fn normalize_url(raw: &str, name: &str) -> Result<String> {
+    let u = url::Url::parse(raw).with_context(|| format!("invalid {name} URL"))?;
+    anyhow::ensure!(matches!(u.scheme(), "http" | "https"), "{name} must be an http or https URL");
+    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), "{name} must include a host");
+    anyhow::ensure!(
+        u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none() && u.fragment().is_none(),
+        "{name} must be just scheme://host[:port]"
+    );
+    let out = u.as_str().trim_end_matches('/').to_string();
+    anyhow::ensure!(out.len() <= 200, "{name} is too long");
+    Ok(out)
+}
+
 /// Format a proxy URL for logs without credentials, path, or query (`scheme://host[:port]`).
 pub fn redact_proxy_url(raw: &str) -> String {
     match url::Url::parse(raw) {
@@ -167,6 +201,7 @@ mod tests {
         assert!(!c.fetch_covers);
         assert_eq!(c.scan_interval_secs, 900);
         assert_eq!(c.iptv_proxy, None);
+        assert_eq!((c.public_url, c.moved_to), (None, None));
     }
 
     #[test]
@@ -199,6 +234,32 @@ mod tests {
 
         let mut bad_env: Config = serde_json::from_str(r#"{"data_dir": "/data"}"#).unwrap();
         assert!(bad_env.apply_iptv_proxy_override(Some("not a url")).is_err());
+    }
+
+    #[test]
+    fn public_url_and_moved_to_default_off_parse_override_and_validate() {
+        let mut cfg: Config = serde_json::from_str(r#"{"data_dir": "/data"}"#).unwrap();
+        cfg.apply_url_overrides(None, None).unwrap();
+        assert_eq!((cfg.public_url.as_deref(), cfg.moved_to.as_deref()), (None, None));
+
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"data_dir": "/data", "public_url": " https://Dimsum.Example/ ", "moved_to": ""}"#,
+        )
+        .unwrap();
+        cfg.apply_url_overrides(None, Some("  ")).unwrap();
+        assert_eq!(cfg.public_url.as_deref(), Some("https://dimsum.example"));
+        assert_eq!(cfg.moved_to, None, "empty means off");
+
+        // CLI/env values win over the file.
+        cfg.apply_url_overrides(Some("http://192.168.1.2:8097"), Some("https://new.example:8443/")).unwrap();
+        assert_eq!(cfg.public_url.as_deref(), Some("http://192.168.1.2:8097"));
+        assert_eq!(cfg.moved_to.as_deref(), Some("https://new.example:8443"));
+
+        for bad in ["ftp://x", "not a url", "https://x/path", "https://x/?q=1", "https://u:p@x", &format!("https://{}.example", "a".repeat(200))] {
+            let mut c: Config = serde_json::from_str(r#"{"data_dir": "/data"}"#).unwrap();
+            assert!(c.apply_url_overrides(None, Some(bad)).is_err(), "{bad}");
+            assert!(c.apply_url_overrides(Some(bad), None).is_err(), "{bad}");
+        }
     }
 
     #[test]

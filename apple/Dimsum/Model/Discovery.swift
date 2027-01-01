@@ -20,10 +20,16 @@ final class Discovery {
     func start() {
         guard browser == nil else { return }
         searching = true
-        let browser = NWBrowser(for: .bonjour(type: "_dimsum._tcp", domain: nil), using: .tcp)
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_dimsum._tcp", domain: nil), using: .tcp)
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             for r in results {
                 guard case .service(let name, _, _, _) = r.endpoint else { continue }
+                // A server behind a proxy (wisp) says where it is; the port it announces
+                // from doesn't route by itself.
+                if case .bonjour(let txt) = r.metadata, let url = Self.announcedURL(txt["url"]) {
+                    Task { @MainActor [weak self] in self?.add(Server(name: name, url: url)) }
+                    continue
+                }
                 Task { @MainActor [weak self] in
                     guard let url = try? await Self.resolve(r.endpoint) else { return }
                     self?.add(Server(name: name, url: url))
@@ -52,6 +58,17 @@ final class Discovery {
             servers.append(server)
             servers.sort { $0.name < $1.name }
         }
+    }
+
+    /// A TXT `url` entry, if it's an http(s) address with a host.
+    nonisolated static func announcedURL(_ text: String?) -> URL? {
+        guard let text, var parts = URLComponents(string: text.trimmingCharacters(in: .whitespaces)),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              parts.host?.isEmpty == false else { return nil }
+        parts.path = ""
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
     }
 
     /// The server's IPv4 address and port, by connecting to it once.

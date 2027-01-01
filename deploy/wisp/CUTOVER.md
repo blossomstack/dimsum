@@ -22,6 +22,7 @@ Artifacts (from main CI, `<sha>` = the short commit):
 | 7. Manifest into `apps_dir` (ops `wisp-apps/dimsum.json`) | Dimsum writes it, Infra places it |
 | 8. Smoke checks | Dimsum |
 | 9.–10. Parallel run, rollback | Dimsum |
+| 11. Switch the apps (`moved_to`, mDNS) | Dimsum; Infra places the manifest |
 
 ## Steps
 
@@ -156,6 +157,12 @@ Artifacts (from main CI, `<sha>` = the short commit):
      check that Continue Watching and favorites match `:8097`. Play one film directly
      (seek), one HLS transcode, one IPTV channel (through WARP) and one music track.
      Then check that the progress you made shows up after a reload.
+   - Files the component writes to `data_dir` (these fail with `os error 29` without
+     `ReadWritePaths`, step 2), all with a token:
+     `GET /api/items/<video id>/image?kind=still` (a generated still),
+     `GET /api/items/<track id>/image` (an album cover), and
+     `GET /api/items/<mkv id>/subtitles`, then `GET /api/items/<mkv id>/subtitles/e<n>.vtt`
+     for a text track (an extracted subtitle). Each returns 200.
    - Logs from wispd and Caddy show no `?t=` tokens.
 
 9. **Parallel run.** Keep `:8097` as is while the apps move (step 5b of #Dimsum/42). The
@@ -174,16 +181,65 @@ Artifacts (from main CI, `<sha>` = the short commit):
    `:8097` before the snapshot also works on wisp.
 
    **mDNS is off on wisp during the parallel run**, so the manifest has no `discovery`
-   block. wispd would advertise its own `listen` (`192.168.68.60:8440`, plain HTTP), and
-   the app turns a Bonjour result into `http://<ip>:<port>` (`Discovery.swift`). That
-   request has no `dimsum.wisp.tthh.ca` Host header, so wispd can't route it, and the
-   Connect screen would list a second "Dimsum" that doesn't work. Only `:8097` announces
-   `_dimsum._tcp`. Before the switch, choose one:
-   - the app reads the URL from a TXT record (e.g. `url=https://dimsum.wisp.tthh.ca`), and
-     `discovery` comes back with that TXT;
-   - or the apps switch by URL, and `:8097`'s announcement stops.
+   block. wispd advertises its own `listen` (`192.168.68.60:8440`, plain HTTP), which
+   doesn't route without the `dimsum.wisp.tthh.ca` Host header. Apps older than the switch
+   build turn every Bonjour result into `http://<ip>:<port>`, so they would list a second
+   "Dimsum" that doesn't work. Newer apps prefer the TXT `url` entry when there is one
+   (`Discovery.swift`). mDNS moves to wisp at the switch (step 11).
 
 10. **Rollback.** Remove `<apps_dir>/dimsum.json` (wispd unroutes it at the next reload),
     then stop `dimsum-worker`. `:8097` never stopped serving and still has its own
     database, so the apps keep working. To retry, drop the Postgres database and start
-    again at step 5.
+    again at step 5. After step 11, see the rollback there.
+
+11. **Switch the apps.** Two server settings drive it; both are off by default:
+    - `moved_to`: `/api/server` returns `"moved_to": "<url>"`. At launch, a signed-in app
+      calls `/api/me` at that address with its current token. On 200 it saves the new
+      address and carries on there. On anything else it stays where it is, so a device is
+      never stranded. Sessions are copied with their token hashes (step 9), so tokens
+      issued by `:8097` before the last snapshot work on wisp.
+    - `public_url`: the native server adds TXT `url=<public_url>` to its `_dimsum._tcp`
+      announcement. On wisp the announcement comes from the manifest instead
+      (`dimsum.switch.json`).
+
+    Native: `moved_to` / `public_url` in the config file, or `--moved-to` / `--public-url`,
+    or `DIMSUM_MOVED_TO` / `DIMSUM_PUBLIC_URL` (the flags and env win). On wisp: the same
+    keys under `dimsum` in `wisp.json`. Values are `scheme://host[:port]`, http or https.
+
+    Prerequisites:
+    - Every device runs an app build that has the move and TXT support (released through
+      `ops dimsum-ship.sh`, and installed from TestFlight on each device). Older builds
+      ignore `moved_to` and would list the wisp announcement as a broken second server.
+    - `:8097` runs a server image from the same commit or later; `sha-7676501` doesn't
+      know `moved_to`. Upgrading it applies the SQLite schema additions (`meta`,
+      `login_throttle`) in place. Take a `.backup` first (5.1).
+    - Steps 1–8 pass on wisp.
+
+    Switch day, in order:
+    1. Re-migrate (step 9), so the wisp copy is fresh. From here on, progress recorded on
+       `:8097` isn't carried over, so keep the gap to the next step short.
+    2. Enable mDNS on wisp: the manifest becomes `dimsum.json` merged with
+       `dimsum.switch.json` (JSON has no comments, so the block lives in its own file):
+       `jq -s '.[0] * .[1]' deploy/wisp/dimsum.json deploy/wisp/dimsum.switch.json`.
+       Infra places the result as ops `wisp-apps/dimsum.json` (CI validates the merge).
+       Check with `dns-sd -B _dimsum._tcp` and `dns-sd -L Dimsum _dimsum._tcp`: the TXT has
+       `url=https://dimsum.wisp.tthh.ca`.
+    3. On `:8097`, in one redeploy: the new image, `"announce": false` in its config
+       (stops its mDNS, so the Connect screen lists only wisp), and
+       `DIMSUM_MOVED_TO=https://dimsum.wisp.tthh.ca`. Check:
+       `curl -s http://192.168.68.60:8097/api/server` shows `moved_to`.
+    4. A test device: quit and relaunch the app. It comes back signed in on
+       `https://dimsum.wisp.tthh.ca` (Profile shows the same viewer, Continue Watching
+       matches). Play one item.
+    5. Each family device: open the app once (a relaunch, not a resume from background).
+       A device whose token was issued after the snapshot stays on `:8097`; sign it out and
+       in again on wisp from the Connect screen.
+    6. Keep `:8097` running until every device has moved. Its requests show which are left.
+       Then stop it, and keep its volume until wisp has run for a while.
+
+    Rollback after the switch: put `"moved_to": "http://192.168.68.60:8097"` in
+    `wisp.json` (under `dimsum`). Moved devices go back at their next launch with the same
+    token, since it came from `:8097` in the first place. Then on `:8097` remove
+    `DIMSUM_MOVED_TO` and set `"announce": true`, drop the `discovery` block from the
+    manifest, and continue with step 10 once the devices are back. Progress made on wisp
+    isn't copied back.

@@ -1,0 +1,9 @@
+{
+  "discovery": {
+    "mdns": {
+      "service_type": "_dimsum._tcp",
+      "name": "Dimsum",
+      "txt": { "url": "https://dimsum.wisp.tthh.ca" }
+    }
+  }
+}

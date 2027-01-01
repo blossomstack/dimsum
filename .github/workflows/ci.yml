@@ -66,6 +66,9 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release --target wasm32-wasip2
       - run: pipx run check-jsonschema --schemafile ../../deploy/wisp/app.schema.json ../../deploy/wisp/dimsum.json
+      # The switch-day manifest: dimsum.json plus the mDNS block (CUTOVER.md step 11).
+      - run: jq -s '.[0] * .[1]' ../../deploy/wisp/dimsum.json ../../deploy/wisp/dimsum.switch.json > /tmp/dimsum.switched.json
+      - run: pipx run check-jsonschema --schemafile ../../deploy/wisp/app.schema.json /tmp/dimsum.switched.json
       - uses: actions/upload-artifact@v4
         with:
           name: dimsum-wisp
