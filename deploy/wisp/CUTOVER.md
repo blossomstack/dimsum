@@ -47,13 +47,19 @@ Artifacts (from main CI, `<sha>` = the short commit):
    ```
    Use bind mounts in fstab, not symlinks: wispd resolves symlinks and then refuses paths
    outside `mount_roots`. `/srv/dimsum/data` must be writable by the `wispd` user, and the
-   worker runs as that user (step 6). `wispd.service` runs with `ProtectSystem=strict`, so
-   `/srv/dimsum/data` also has to be in its `ReadWritePaths`, set in a drop-in; this needs
-   a wispd restart. Without it the component's writes to `data_dir` (the image cache,
-   subtitle temp files) fail with `I/O error (os error 29)`, which is WASI `EIO` from
-   `EROFS`. To check, run
-   `nsenter -t $(systemctl show -p MainPID --value wispd) -m findmnt -T /srv/dimsum/data`;
-   it must not show `ro`.
+   worker runs as that user (step 6).
+
+   `wispd.service` is sandboxed, so it needs a drop-in (ops), and a wispd restart after
+   adding it:
+   - `ReadWritePaths` for every writable mount (`read_only: false` in the manifest; here
+     `/srv/dimsum/data`), because the unit runs with `ProtectSystem=strict`. Without it
+     the component's writes to `data_dir` (the image cache, subtitle temp files) fail
+     with `I/O error (os error 29)`, which is WASI `EIO` from `EROFS`. To check, run
+     `nsenter -t $(systemctl show -p MainPID --value wispd) -m findmnt -T /srv/dimsum/data`;
+     it must not show `ro`.
+   - `AF_NETLINK` in `RestrictAddressFamilies`, which mDNS needs to list the network
+     interfaces (step 11). Until #Random/59 ships it in wispd's own unit, it comes from
+     the ops drop-in (ops#664).
 
 3. **`host.json`** (Infra):
    - `"mount_roots": ["/srv/dimsum"]`
@@ -143,7 +149,9 @@ Artifacts (from main CI, `<sha>` = the short commit):
    with `"component": "ghcr.io/blossomstack/dimsum-wisp@sha256:<digest>"`, matching the
    worker's `sha-<sha>`. A commit can't pin its own digest, because the OCI manifest
    records the commit as its revision annotation. Pin the digest of the commit the worker
-   image comes from instead. `scheduling.nodes` must name the node's `node_name`
+   image comes from instead. Today that is `7ff65e0`: the component
+   `sha256:f865585bd4fb26027ac2121e6e191c9ed6a0df779baf0d7f7d733f33b096d6aa` (tag
+   `sha-7ff65e0`) with the worker `sha-7ff65e0`; move both together. `scheduling.nodes` must name the node's `node_name`
    (`homelab`). On homelab, `apps_dir` is `/etc/wispd/apps`, synced from ops `wisp-apps/`
    by `scripts/wisp/sync.sh`, so Infra adds the file there. wispd picks it up within `reload_interval_secs`, or send
    `SIGHUP`. A rejected reload is logged, and the running config stays.
@@ -214,31 +222,39 @@ Artifacts (from main CI, `<sha>` = the short commit):
       know `moved_to`. Upgrading it applies the SQLite schema additions (`meta`,
       `login_throttle`) in place. Take a `.backup` first (5.1).
     - Steps 1–8 pass on wisp.
+    - wisp runs the component from `7ff65e0` or later (pinned in `dimsum.json`), with the
+      worker on the matching `sha-<sha>`, so the reverse `moved_to` for rollback works.
 
     Switch day, in order:
     1. Re-migrate (step 9), so the wisp copy is fresh. From here on, progress recorded on
        `:8097` isn't carried over, so keep the gap to the next step short.
-    2. Enable mDNS on wisp: the manifest becomes `dimsum.json` merged with
+    2. On `:8097`, in one redeploy: the new image, `"announce": false` in its config
+       (stops its mDNS, so the Connect screen lists only wisp), and
+       `DIMSUM_MOVED_TO=https://dimsum.wisp.tthh.ca`. Check:
+       `curl -s http://192.168.68.60:8097/api/server` shows `moved_to`, and
+       `dns-sd -B _dimsum._tcp` lists no "Dimsum".
+    3. Only then enable mDNS on wisp. If `:8097` still announces "Dimsum" when wispd
+       (re)starts with the mDNS block, wispd loses the name conflict and comes up as
+       "Dimsum (2)"; if that happened, restart wispd once `:8097` is quiet. wispd needs
+       `AF_NETLINK` (the drop-in in step 2 of the setup). The manifest becomes `dimsum.json` merged with
        `dimsum.switch.json` (JSON has no comments, so the block lives in its own file):
        `jq -s '.[0] * .[1]' deploy/wisp/dimsum.json deploy/wisp/dimsum.switch.json`.
        Infra places the result as ops `wisp-apps/dimsum.json` (CI validates the merge).
-       Check with `dns-sd -B _dimsum._tcp` and `dns-sd -L Dimsum _dimsum._tcp`: the TXT has
-       `url=https://dimsum.wisp.tthh.ca`.
-    3. On `:8097`, in one redeploy: the new image, `"announce": false` in its config
-       (stops its mDNS, so the Connect screen lists only wisp), and
-       `DIMSUM_MOVED_TO=https://dimsum.wisp.tthh.ca`. Check:
-       `curl -s http://192.168.68.60:8097/api/server` shows `moved_to`.
+       Check with `dns-sd -B _dimsum._tcp` (exactly one "Dimsum") and
+       `dns-sd -L Dimsum _dimsum._tcp`: the TXT has `url=https://dimsum.wisp.tthh.ca`.
     4. A test device: quit and relaunch the app. It comes back signed in on
        `https://dimsum.wisp.tthh.ca` (Profile shows the same viewer, Continue Watching
        matches). Play one item.
     5. Each family device: open the app once (a relaunch, not a resume from background).
-       A device whose token was issued after the snapshot stays on `:8097`; sign it out and
-       in again on wisp from the Connect screen.
+       A device whose token was issued after the snapshot stays on `:8097`, and the app
+       doesn't say so. Move it by hand: Profile → Switch Viewer, then Change Server on the
+       picker, and pick "Dimsum" (`dimsum.wisp.tthh.ca`) on the Connect screen.
     6. Keep `:8097` running until every device has moved. Its requests show which are left.
        Then stop it, and keep its volume until wisp has run for a while.
 
     Rollback after the switch: put `"moved_to": "http://192.168.68.60:8097"` in
-    `wisp.json` (under `dimsum`). Moved devices go back at their next launch with the same
+    `wisp.json` (under `dimsum`). This needs a component from `7ff65e0` or later (older
+    ones ignore the key); `dimsum.json` pins the `7ff65e0` component. Moved devices go back at their next launch with the same
     token, since it came from `:8097` in the first place. Then on `:8097` remove
     `DIMSUM_MOVED_TO` and set `"announce": true`, drop the `discovery` block from the
     manifest, and continue with step 10 once the devices are back. Progress made on wisp
